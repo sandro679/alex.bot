@@ -724,14 +724,19 @@ export class Commands {
       it.ai = it.type === 'typed' && it.cmd === 'text' && !it.view;
       it.fresh = it.type === 'typed' && it.at != null && now - it.at <= FRESH_MS;
       // Sent while the bot was off (Telegram's time is in whole seconds; 2 s of slack for the clocks).
-      // A message sent after the bot started listening is handled as usual.
+      // A message sent after the bot started listening is handled as usual. Known limit: a message
+      // to the AI sent while the bot was off, within about 2 s before it started listening, is
+      // answered like a message sent while it was running. (Money commands don't use this: below.)
       it.whileOff = it.type === 'tap' || it.at == null || it.at < startedAt - 2000;
       if (it.type === 'tap') it.decision = { action: 'skip', reason: 'tap' };
       else if (it.interrupted) {
         it.decision = !RERUNNABLE.has(it.cmd) ? { action: 'skip', reason: 'interrupted' } : SAFETY[it.cmd] || it.fresh ? { action: 'run', reason: 'rerun' } : { action: 'skip', reason: 'old-interrupted' };
       } else if (it.ai && it.whileOff) it.decision = { action: 'skip', reason: 'ai' };
       else if (!it.fresh) it.decision = { action: 'skip', reason: 'old' };
-      else if (this.isMoneyCommand(it) && it.whileOff) it.decision = { action: 'ask', reason: 'fresh-confirm' };
+      // Money commands in a backlog plan always ask again, whatever their time: the first check after
+      // a start happens at once, so they were sent while the bot was off (or a moment after it
+      // started). No clock comparison decides whether a sale or the live switch runs (Stage F fix).
+      else if (this.isMoneyCommand(it)) it.decision = { action: 'ask', reason: 'fresh-confirm' };
       else it.decision = { action: 'run' };
     }
     const groups = new Map();

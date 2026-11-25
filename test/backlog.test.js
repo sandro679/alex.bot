@@ -47,6 +47,7 @@ async function world({ state = {}, positions = [], ai = null } = {}) {
       return app;
     },
     t: () => app.ctx.bot.trader,
+    bot: () => app.ctx.bot,
     disk: () => JSON.parse(fs.readFileSync(file, 'utf8')),
     /** Adds fields to the saved state before start() (e.g. an interrupted command's record). */
     writeState: (extra) => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), ...extra })),
@@ -377,5 +378,18 @@ test('outbox: a notice older than 24 hours is dropped (and written to the bot lo
     await sleep(500);
     assert.equal(k.sent(/TOO-OLD/).length, 0);
     assert.equal(k.disk().telegram.outbox.length, 0);
+  });
+});
+
+// ------------------------------------------------------------------ Stage F fix
+
+test('planner: money commands in the backlog ask again even when dated after the start (no clock decides a sale); other commands are unchanged', async () => {
+  await withWorld({ positions: ['COIN1'] }, async (k) => {
+    await k.start();
+    const now = Date.now();
+    const item = (u, cmd, args) => ({ update: { update_id: u }, type: 'typed', cmd, args, at: now + 5000 }); // "sent" 5 s after the start
+    const plan = k.bot().commands.planBacklog([item(1, 'sell', [k.mints[0]]), item(2, 'sell', ['all']), item(3, 'live', ['CONFIRM']), item(4, 'set', ['buy', '0.2']), item(5, 'status', [])], { now, startedAt: now - 1000 });
+    assert.deepEqual(plan.items.map((it) => it.decision.action), ['ask', 'ask', 'ask', 'run', 'run']);
+    assert.equal(k.t().positionsList('practice').length, 1, 'planning sells nothing');
   });
 });

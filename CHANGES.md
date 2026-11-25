@@ -212,3 +212,23 @@ Pause tap (R3). Plan: a command log in `state.json`, in stages A–F, each revie
 - **Measured here (Linux, 150 KB):** a save takes 1.6 ms (median) instead of 0.45 ms. During a burst
   at the bot's highest save rate, the wait for other work stayed under 5 ms worst-case, as before.
   **Windows not measured yet:** run the `.bat` on the PC.
+
+### Stage F fix: money commands from the backlog always ask again (`src/commands.js`)
+
+- **The defect, found by the 300-scenario random crash run** (8 of 300 scenarios broke rule 2:
+  seeds 17, 42, 73, 76, 162, 258, 276, 277). A `/sell ADDRESS` or `/sell all` sent while the bot
+  was down, within about 2 seconds before it started listening, was sold at once instead of asking
+  for a fresh confirmation. The cause: the Stage D planner decides "sent while the bot was off" by
+  comparing Telegram's time with the start time, with 2 seconds of slack for clock differences.
+- **The fix:** in a backlog plan, `/sell ADDRESS`, `/sell all` and `/live CONFIRM` **always** ask for a
+  fresh confirmation, whatever their time. No clock comparison decides whether a sale or the live
+  switch runs. The only cost: a money command typed in the first moment after the bot starts
+  listening gets one extra tap.
+- **Known limit, unchanged:** a message to the AI sent while the bot was off, within about 2 seconds
+  before it started listening, is answered like a message sent while it was running. The AI can
+  change settings but cannot sell (sales are buttons that ask first).
+- **Regression tests:**
+  - `telegram-crash.test.js`: `/sell ADDRESS`, `/sell all` and `/live CONFIRM` sent 0 s and 1 s
+    before an immediate restart. Nothing is sold, each asks again, and the bot stays in practice.
+  - `backlog.test.js`: a planner test where money commands dated after the start still ask.
+  - All three fail without the fix and pass with it.

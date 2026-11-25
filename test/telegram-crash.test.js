@@ -438,3 +438,25 @@ test('outbox: the bot dies before Telegram got the notice → it is delivered af
     assert.match(k.sent(/While I was off, you tapped/)[0].text, /may have sent this already/);
   });
 });
+
+// ------------------------------------------------------------------ Stage F fix: money commands right before a restart
+
+for (const ageSec of [0, 1]) {
+  test(`regression (Stage F): money commands sent ${ageSec} s before an immediate restart are never run, only asked about again`, async () => {
+    await withWorld({ positions: 2 }, async (k) => {
+      await k.start();
+      await k.kill(); // the bot is down
+      k.world.say(`/sell ${k.mints[0]}`, undefined, {}, { ageSec });
+      k.world.say('/sell all', undefined, {}, { ageSec });
+      k.world.say('/live CONFIRM', undefined, {}, { ageSec });
+      await k.start(); // restarted at once: their times are within the old 2-second slack
+      await waitFor(() => k.world.updates.length === 0, { what: 'backlog handled' });
+      await sleep(SETTLE);
+      assert.deepEqual(k.openCoins(), ['COIN1', 'COIN2'], 'nothing sold');
+      assert.ok(k.sent(/You sent this sale while I was off, so I haven't sold anything yet/).length, '/sell ADDRESS asks again');
+      assert.ok(k.sent(/You sent <code>\/sell all<\/code> while I was off, so I haven't sold anything/).length, '/sell all asks again');
+      assert.ok(k.sent(/so I didn't switch to live/).length, '/live CONFIRM asks again');
+      assert.equal(k.sent(/Live mode is ON/).length, 0);
+    });
+  });
+}
