@@ -89,7 +89,9 @@ test('setup screen → bot running → dashboard actions → restart keeps every
       return s.setup.candidate ? s : null;
     }, { what: 'candidate' });
     assert.deepEqual(st.setup.candidate, { id: '4242', name: 'Alex', username: 'alexg' });
-    assert.ok(world.sent.some((m) => /Got it!/.test(m.text) && m.chatId === 4242), 'bot answers the user in Telegram');
+    // The bot shows the candidate first and sends "Got it!" right after; wait (at most 5 s) for the
+    // message instead of checking at the same instant. Still fails if it never arrives.
+    await waitFor(() => world.sent.some((m) => /Got it!/.test(m.text) && m.chatId === 4242), { what: 'bot answers the user in Telegram', timeoutMs: 5000 });
     await assert.rejects(api.post('/api/setup/owner', { id: '999' }), /Send a message to your bot first/);
     await api.post('/api/setup/owner', { id: '4242' });
 
