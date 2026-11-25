@@ -18,8 +18,10 @@ export async function createFakeWorld({ token = 'TOKEN', ownerId = 4242 } = {}) 
     mints: new Map(), // mint -> { mintAuthority, freezeAuthority, extensions } (default: a clean token)
     sent: [], // { id, text, markup }
     edits: [], // { messageId, text?, markup }
-    updates: [],
+    updates: [], // not yet confirmed by the bot (see getUpdates below)
     nextUpdateId: 1,
+    getUpdatesCalls: [], // { at, offset }
+    intercept: null, // test hook: async (area, method, body) => 'drop' to never answer this request
     nextMessageId: 1,
     subs: new Map(), // subscription id -> address
     ws: null,
@@ -63,6 +65,7 @@ export async function createFakeWorld({ token = 'TOKEN', ownerId = 4242 } = {}) 
       return result('ok');
     }
     if (url.pathname === '/jup/order') {
+      if ((await w.intercept?.('jupiter', 'order', Object.fromEntries(url.searchParams))) === 'drop') return req.socket.destroy();
       if (req.headers['x-api-key'] === 'BAD') return json({ error: 'Invalid API key' }, 401);
       const amount = BigInt(url.searchParams.get('amount'));
       const input = url.searchParams.get('inputMint');
@@ -78,6 +81,7 @@ export async function createFakeWorld({ token = 'TOKEN', ownerId = 4242 } = {}) 
       const body = await readBody(req);
       if (tg[1] !== w.token) return json({ ok: false, description: 'Unauthorized' }, 401);
       const method = tg[2];
+      if ((await w.intercept?.('telegram', method, body)) === 'drop') return req.socket.destroy();
       if (method === 'getMe') return json({ ok: true, result: { id: 1, is_bot: true, username: 'alex_test_bot' } });
       if (method === 'sendMessage') {
         const id = w.nextMessageId++;
@@ -99,8 +103,18 @@ export async function createFakeWorld({ token = 'TOKEN', ownerId = 4242 } = {}) 
           res.writeHead(409, { 'content-type': 'application/json' });
           return res.end(JSON.stringify({ ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates request; make sure that only one bot instance is running' }));
         }
-        const batch = w.updates.filter((u) => u.update_id >= (body.offset ?? 0));
-        if (!batch.length) await new Promise((r) => setTimeout(r, 50));
+        // Like real Telegram: "An update is considered confirmed as soon as getUpdates is called with
+        // an offset higher than its update_id." Confirmed updates are deleted; unconfirmed ones are
+        // delivered again (for example to a copy of the bot that restarted).
+        const offset = body.offset ?? 0;
+        w.getUpdatesCalls.push({ at: Date.now(), offset });
+        if (offset > 0) w.updates = w.updates.filter((u) => u.update_id >= offset);
+        const pick = () => w.updates.filter((u) => u.update_id >= offset).slice(0, body.limit ?? 100);
+        let batch = pick();
+        if (!batch.length) {
+          await new Promise((r) => setTimeout(r, 50));
+          batch = pick();
+        }
         return json({ ok: true, result: batch });
       }
       return json({ ok: true, result: true });
@@ -135,16 +149,25 @@ export async function createFakeWorld({ token = 'TOKEN', ownerId = 4242 } = {}) 
     JUPITER_BASE_URL: `http://${w.base}/jup`,
   };
 
-  /** The user types a message. */
-  w.say = (text, from = ownerId, extra = {}) =>
-    w.updates.push({
+  /** The user types a message (`ageSec`: sent that many seconds ago). Returns the update. */
+  w.say = (text, from = ownerId, extra = {}, { ageSec = 0 } = {}) => {
+    const u = {
       update_id: w.nextUpdateId++,
-      message: { message_id: 9000 + w.nextUpdateId, text, date: Math.floor(Date.now() / 1000), from: { id: from, first_name: 'Alex', username: 'alexg', ...extra }, chat: { id: from, type: 'private' } },
-    });
+      message: { message_id: 9000 + w.nextUpdateId, text, date: Math.floor(Date.now() / 1000) - ageSec, from: { id: from, first_name: 'Alex', username: 'alexg', ...extra }, chat: { id: from, type: 'private' } },
+    };
+    w.updates.push(u);
+    return u;
+  };
 
-  /** The user taps a button under message `messageId`. */
-  w.tap = (data, messageId, from = ownerId) =>
-    w.updates.push({ update_id: w.nextUpdateId++, callback_query: { id: `cq${w.nextUpdateId}`, data, from: { id: from }, message: { message_id: messageId, chat: { id: from } } } });
+  /** The user taps a button under message `messageId`. Returns the update. */
+  w.tap = (data, messageId, from = ownerId) => {
+    const u = { update_id: w.nextUpdateId++, callback_query: { id: `cq${w.nextUpdateId}`, data, from: { id: from }, message: { message_id: messageId, chat: { id: from } } } };
+    w.updates.push(u);
+    return u;
+  };
+
+  /** True while Telegram still holds `u` (the bot has not confirmed it yet). */
+  w.unconfirmed = (u) => w.updates.some((x) => x.update_id === u.update_id);
 
   /** The WebSocket reports a new transaction mentioning `address`. */
   w.notifyLogs = (address, signature) => {
