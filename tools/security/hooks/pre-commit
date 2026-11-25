@@ -1,0 +1,11 @@
+#!/bin/sh
+# Blocks the commit if anything staged looks like a secret (key, token, .env, bot-wallet file).
+# Turned on once per copy of the repository with:  git config core.hooksPath tools/security/hooks
+repo=$(git rev-parse --show-toplevel) || exit 1
+node "$repo/tools/security/secret-scan.mjs" --staged "$repo"
+rc=$?
+if [ $rc -ne 0 ]; then
+  echo "pre-commit: secret scan failed (code $rc), commit blocked. Remove the secret, or unstage the file."
+  exit 1
+fi
+exit 0

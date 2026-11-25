@@ -1,5 +1,21 @@
 # Secrets: never upload or share these
 .env
+.env.local
+.env.*
+!.env.example
 bot-wallet.json
+bot-wallet*.json
+bot-wallet*
+*.key
+*.pem
+ai-history*.json
 data/
 node_modules/
+
+# Logs
+*.log
+
+# Backups and release archives: they are made outside this folder, never committed
+*.bundle
+*.zip
+backups/
