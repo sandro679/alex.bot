@@ -141,7 +141,9 @@ test('phone buttons: paste an address, copy it, sell from the alert, change sett
     world.tap(sellNow, alert.id);
     const confirm = await waitFor(() => world.edits.find((e) => e.messageId === alert.id && /Yes, sell/.test(JSON.stringify(e.markup))), { what: 'sell confirm' });
     const yesSell = confirm.markup.inline_keyboard[0][0].callback_data;
-    assert.equal(yesSell, `s!:p:a:${MINT}`);
+    // Stage C: a one-time confirmation bound to exactly this coin's address.
+    assert.match(yesSell, /^sc!:[\w-]{8}$/);
+    assert.deepEqual(bot.trader.state.telegram.confirms[yesSell.slice(4)].coins.map((c) => c.mint), [MINT]);
     world.tap(yesSell, alert.id);
     await waitFor(() => world.lastSent(/SOLD/), { what: 'sold alert' });
     assert.match(world.lastSent(/SOLD/).text, /you sold it from Telegram/);

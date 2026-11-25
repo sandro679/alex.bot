@@ -291,10 +291,15 @@ test('chat like Grok: add an AI key in the app, chat in the app and in Telegram,
     world.say('sell pepe');
     const sellMsg = await waitFor(() => world.lastSent(/Tap to sell/), { what: 'sell offer' });
     const yes = world.buttons(sellMsg).find((b) => /Sell \$PEPE/.test(b.text));
-    assert.equal(yes.callback_data, `s!:p:a:${MINT}`);
+    // Stage C: a one-time confirmation bound to exactly this coin's address.
+    assert.match(yes.callback_data, /^sc!:[\w-]{8}$/);
+    assert.deepEqual(bot.trader.state.telegram.confirms[yes.callback_data.slice(4)].coins.map((c) => c.mint), [MINT]);
+    assert.match(sellMsg.text, new RegExp(`sells exactly: \\$PEPE \\(<code>${MINT.slice(0, 4)}…${MINT.slice(-4)}</code>\\)`));
     assert.ok(bot.trader.book('practice')[MINT], 'not sold until tapped');
     world.tap(yes.callback_data, sellMsg.id);
     await waitFor(() => !bot.trader.book('practice')[MINT], { what: 'sold after tap' });
+    world.tap(yes.callback_data, sellMsg.id); // the same button again
+    await waitFor(() => world.lastSent(/already used, so I didn't sell anything/), { what: 'used button refused' });
 
     // v4.6 screens: a paused wallet comes back with one tap; the report card route answers; the state has
     // the copy cost, each wallet's real buy size, and the price history of open coins.

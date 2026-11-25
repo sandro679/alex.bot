@@ -24,7 +24,7 @@ process.on('exit', () => {
  * A bot folder with `positions` open practice coins (COIN1, COIN2, …, oldest first) and, if `ai` is
  * a fake AI server, chat turned on. `paused` / `mode` set the saved state before the first start.
  */
-export async function crashWorld({ positions = 0, ai = null, paused = false, failSavesFrom = null, failSavesDuring = null } = {}) {
+export async function crashWorld({ positions = 0, ai = null, paused = false, failSavesFrom = null, failSavesDuring = null, failSavesAtSell = false } = {}) {
   const world = await createFakeWorld({ token: TOKEN, ownerId: OWNER });
   const root = tmpDir();
   fs.copyFileSync(path.join(ROOT, '.env.example'), path.join(root, '.env.example'));
@@ -60,7 +60,7 @@ export async function crashWorld({ positions = 0, ai = null, paused = false, fai
     async start() {
       const before = records().length;
       // The ipc channel lets the child notice when this process is gone, so no copy is left running.
-      child = spawn(process.execPath, [CHILD, JSON.stringify({ root, env, logFile, failSavesFrom, failSavesDuring })], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+      child = spawn(process.execPath, [CHILD, JSON.stringify({ root, env, logFile, failSavesFrom, failSavesDuring, failSavesAtSell })], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
       live.add(child);
       child.once('exit', () => live.delete(child));
       let stderr = '';
@@ -121,4 +121,12 @@ export async function crashWorld({ positions = 0, ai = null, paused = false, fai
 export const confirms = (u) => (area, method, body) => area === 'telegram' && method === 'getUpdates' && (body.offset ?? 0) > u.update_id;
 /** True for a Telegram message the bot sends whose text matches `re`. */
 export const sends = (re) => (area, method, body) => area === 'telegram' && method === 'sendMessage' && re.test(String(body.text ?? ''));
+/** "/sell N": send it, wait for the question, return { ask, yes } (yes = the one-time button's data). */
+export async function askSell(k, text = '/sell 1', re = /Sell \$COIN1/) {
+  const { waitFor } = await import('./helpers.js');
+  const n = k.world.sent.length;
+  k.world.say(text);
+  const ask = await waitFor(() => k.world.sent.slice(n).find((m) => re.test(m.text)), { what: `question for ${text}` });
+  return { ask, yes: k.world.buttons(ask).find((b) => b.callback_data.startsWith('sc!')).callback_data };
+}
 export { sleep };

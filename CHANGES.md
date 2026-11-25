@@ -74,3 +74,49 @@ Pause tap (R3). Plan: a command log in `state.json`, in stages A–F, each revie
   441 run. So the machine was busy during that run; the stricter fake was not the cause. The
   likely cause, not provable because the machine restarted in between: Chrome left running by two
   earlier failed runs.
+
+### Stage C: sales are bound to exact coin addresses (`src/commands.js`, `src/telegram.js`, `src/index.js`)
+
+- **`/sell N` asks first.** It names the coin by symbol and address ("Sell $PEPE (Abc1…xyz9)?") and
+  says which list it means.
+  - N means #N on the **last positions list the bot showed you** in Telegram (saved as addresses,
+    per mode, in `state.telegram.shown`), or the current list if it hasn't shown one. It is never
+    counted again later.
+  - If that coin is already closed: "#1 on the list I showed you … was $COIN1, and it's already sold.
+    I didn't sell anything else."
+- **One-time "✅ Yes" buttons.** Every sell confirmation (🔴 Sell → Yes, `/sell N`, `/sell $SYMBOL`,
+  Sell all, AI-prepared sells) points to a record in `state.telegram.confirms` with the exact coin
+  addresses.
+  - A record works once. After it's used or you said "No", the button sells nothing and says so.
+    Records are kept for 24 hours; after that the button says it has expired and sells nothing.
+- **Sell all** lists the exact coins and sells only those. A coin bought after the question is not
+  included.
+- **`/sell $SYMBOL`** asks first (symbols aren't unique). If two open coins share the symbol, nothing
+  is sold and the list is shown.
+- **`/sell ADDRESS` and `/sell all`** still sell at once, by address.
+- **Before any sale begins**, the coin addresses are added to the command's "in progress" record and
+  saved to disk. If that save fails, the sale is refused with a message naming the coins, and
+  nothing is sold.
+- **A coin that is already closed** (sold elsewhere, or by a racing sale) is reported: "… was already
+  sold, so I didn't sell it again. Nothing else was sold." No other coin is ever tried instead.
+- **After a restart, an interrupted sale** is never repeated. The report names each coin (symbol and
+  address) with one of:
+  - **sold:** only when a sell of that coin is recorded after the command started;
+  - **still open:** comes with a 🔴 Sell button that asks first;
+  - **unknown:** no longer open but no recorded sell, or listed as open in live mode, where the sale
+    may have gone through on the chain.
+- **Buttons from before Stage C:** an old "Yes" (`s!`) still sells only the coin whose address it
+  holds. An old "Sell all" (`sa!`) sells nothing, because it can't say which coins it showed; it
+  shows the current list instead.
+- Not changed: `trader.js` (sales still go through `sellPosition` by address, as before), the
+  wallet, signing, Jupiter, the AI files and the dashboard.
+- Tests:
+  - `test/sell-binding.test.js` (14 new): a moved list, a stale button, reuse, No, expiry, Sell all
+    with a later coin, a racing sale, two taps in one batch, a repeated symbol, sale by address,
+    old-style buttons, and the restart report (sold / still open / unknown).
+  - The crash tests for sales use the confirmation flow, plus three save-failure tests (when
+    `/sell` arrives, when the Yes tap arrives, when the addresses are saved).
+  - The seven replay tests now check both ways: with the command log off, the command really runs
+    twice and gives the same result; with it on, it runs once.
+  - `app.test.js` and `e2e.test.js` now check that the Yes button is one-time and bound to exactly
+    the coin.

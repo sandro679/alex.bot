@@ -64,6 +64,24 @@ export class CommandLog {
     }
   }
 
+  /**
+   * Adds details to the running command's record (e.g. the exact coins a sale is for) and saves at
+   * once. Throws if it can't be saved (the added details are taken back). No-op without a running command.
+   */
+  annotate(extra) {
+    const o = this.data.open;
+    if (!o) return false;
+    const before = { ...o };
+    Object.assign(o, extra);
+    try {
+      this.store.saveNow();
+    } catch (e) {
+      this.data.open = before;
+      throw e;
+    }
+    return true;
+  }
+
   /** Marks the update handled in memory only (used when the log can't be saved). */
   remember(u) {
     this.data.handled.push({ u: u.update_id, k: updateIdentity(u), at: this.now() });
@@ -302,11 +320,18 @@ export class Telegram {
     }
     if (o.risk === 'view') return;
     this.log.warn(`Not running ${o.type === 'tap' ? `tap ${o.cmd}` : `/${o.cmd}`} again: the bot stopped while it was running`);
-    if (this.ownerId) {
-      await this.send(
-        `⚠️ I restarted while I was ${commandLabel(o).running}. It may or may not have finished, so I didn't do it again.\nCheck with /status or /positions, and send it again if you still want it.`,
-      ).catch(() => {});
+    if (!this.ownerId) return;
+    // A sale says exactly which coins, and what happened to each (commands.js).
+    let report = null;
+    try {
+      report = o.sale && this.describeInterrupted ? await this.describeInterrupted(o) : null;
+    } catch (e) {
+      this.log.error(`restart report: ${e.message}`);
     }
+    if (report) return this.send(report.text, { replyMarkup: report.markup ?? null }).catch(() => {});
+    await this.send(
+      `⚠️ I restarted while I was ${commandLabel(o).running}. It may or may not have finished, so I didn't do it again.\nCheck with /status or /positions, and send it again if you still want it.`,
+    ).catch(() => {});
   }
 
   /** Runs one command with the command log around it (see CommandLog). */

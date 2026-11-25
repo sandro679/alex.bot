@@ -8,12 +8,15 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { crashWorld, confirms, sends, sleep } from './crashkit.js';
+import { crashWorld, confirms, sends, sleep, askSell } from './crashkit.js';
 import { fakeAiServer } from './fakeai.js';
 import { waitFor } from './helpers.js';
 
 const SETTLE = 1500; // after a restart: time to handle the backlog
 const runsOf = (k, cmd) => k.started(cmd).map((s) => s.run);
+const sellTaps = (k) => k.started().filter((x) => x.cmd.startsWith('sc!')).map((x) => x.run);
+/** The restart report names `coin` (symbol and address) with this outcome. */
+const reported = (k, coin, outcome) => k.sent(/I restarted while I was selling/).some((m) => new RegExp(`\\$${coin} \\(<code>[^<]+</code>\\): <b>${outcome}</b>`).test(m.text));
 const mustBePractice = (k) => assert.equal(k.state().mode ?? 'practice', 'practice', 'still practice mode');
 
 async function withWorld(opts, fn, { expectCrash = null } = {}) {
@@ -42,45 +45,53 @@ test('crash, then a command sent while the bot is down: it runs exactly once aft
   });
 });
 
-test('crash before a money command starts ("⏳ Selling…" never answered): it is not run again automatically, and you are told', { todo: 'Stage C' }, async () => {
+test('crash at "⏳ Selling…" after you tapped Yes: not sold again; the report names COIN1 as still open; the used button sells nothing', async () => {
   await withWorld({ positions: 2 }, async (k) => {
     await k.start();
+    const { ask, yes } = await askSell(k);
     const kill = k.killWhen(sends(/Selling/));
-    k.world.say('/sell 1');
+    k.world.tap(yes, ask.id);
     await kill;
     await k.start();
     await sleep(SETTLE);
-    assert.deepEqual(runsOf(k, 'sell'), [1], '/sell 1 not run again');
+    assert.deepEqual(sellTaps(k), [1], 'the sale is not run again');
     assert.deepEqual(k.openCoins(), ['COIN1', 'COIN2'], 'nothing sold');
-    assert.ok(k.sent(/restart/i).some((m) => m.text.includes('COIN1')), 'a message names COIN1 and says what happened');
+    assert.ok(reported(k, 'COIN1', 'still open'), 'the report names COIN1: still open');
+    k.world.tap(yes, ask.id); // the same "Yes" again, after the restart
+    await waitFor(() => k.sent(/already used, so I didn't sell anything/).length, { what: 'used button refused' });
+    assert.deepEqual(k.openCoins(), ['COIN1', 'COIN2']);
   });
 });
 
-test('crash during the sell (at its Jupiter request): not run again, no other coin sold, you are told', { todo: 'Stage C' }, async () => {
+test('crash during the sale (at its Jupiter request): not sold again, COIN2 untouched, the report names COIN1 as still open', async () => {
   await withWorld({ positions: 2 }, async (k) => {
     await k.start();
+    const { ask, yes } = await askSell(k);
     const kill = k.killWhen((area, method, q) => area === 'jupiter' && q.inputMint === k.mints[0] && k.sent(/Selling/).length > 0);
-    k.world.say('/sell 1');
+    k.world.tap(yes, ask.id);
     await kill;
     await k.start();
     await sleep(SETTLE);
-    assert.deepEqual(runsOf(k, 'sell'), [1], '/sell 1 not run again');
-    assert.ok(k.openCoins().includes('COIN2'), 'COIN2 untouched');
-    assert.ok(k.sent(/restart/i).some((m) => m.text.includes('COIN1')), 'a message names COIN1');
+    assert.deepEqual(sellTaps(k), [1]);
+    assert.deepEqual(k.openCoins(), ['COIN1', 'COIN2']);
+    assert.ok(reported(k, 'COIN1', 'still open'));
   });
 });
 
-test('crash right after the sale (at its "SOLD" message): not run again, no other coin sold, you are told', { todo: 'Stage C' }, async () => {
+test('crash right after the sale (at its "SOLD" message): not sold again, COIN2 untouched, the report matches what was saved', async () => {
   await withWorld({ positions: 2 }, async (k) => {
     await k.start();
+    const { ask, yes } = await askSell(k);
     const kill = k.killWhen(sends(/SOLD/));
-    k.world.say('/sell 1');
+    k.world.tap(yes, ask.id);
     await kill;
+    const savedOpen = k.openCoins().includes('COIN1'); // the bot saves a sale 150 ms later: either can be on disk
     await k.start();
     await sleep(SETTLE);
-    assert.deepEqual(runsOf(k, 'sell'), [1], '/sell 1 not run again');
-    assert.ok(k.openCoins().includes('COIN2'), 'COIN2 untouched');
-    assert.ok(k.sent(/restart/i).some((m) => m.text.includes('COIN1')), 'a message names COIN1');
+    assert.deepEqual(sellTaps(k), [1]);
+    assert.ok(k.openCoins().includes('COIN2'));
+    assert.ok(reported(k, 'COIN1', savedOpen ? 'still open' : 'sold'), `report says ${savedOpen ? 'still open' : 'sold'}, as saved`);
+    assert.ok(!reported(k, 'COIN1', savedOpen ? 'sold' : 'still open'));
   });
 });
 
@@ -98,17 +109,18 @@ test('R1 (real kill): crash after /pause was handled, before its confirmation: n
   });
 });
 
-test('R2 (real kill): crash after /sell 1 finished, before its confirmation: COIN2 is never sold', async () => {
+test('R2 (real kill): crash after the sale, before Telegram confirmed the tap: COIN2 is never sold', async () => {
   await withWorld({ positions: 2 }, async (k) => {
     await k.start();
-    const u = { update_id: k.world.nextUpdateId }; // the update /sell 1 is about to get
-    const kill = k.killWhen(confirms(u));
-    k.world.say('/sell 1');
+    const { ask, yes } = await askSell(k);
+    const tap = { update_id: k.world.nextUpdateId };
+    const kill = k.killWhen(confirms(tap));
+    k.world.tap(yes, ask.id);
     await kill;
     assert.equal(k.sent(/SOLD/).length, 1, 'COIN1 was sold before the crash');
     await k.start();
     await sleep(SETTLE);
-    assert.deepEqual(runsOf(k, 'sell'), [1]);
+    assert.deepEqual(sellTaps(k), [1]);
     assert.deepEqual(k.openCoins(), ['COIN2']);
   });
 });
@@ -119,7 +131,7 @@ test('two commands in one batch, crash before the confirmation: each ran exactly
     const u = { update_id: k.world.nextUpdateId + 1 }; // the second of the two
     const kill = k.killWhen(confirms(u));
     k.world.say('/set buy 0.2');
-    k.world.say('/sell 1');
+    k.world.say(`/sell ${k.mints[0]}`); // by address: sells at once
     await kill;
     assert.equal(k.sent(/SOLD/).length, 1, 'COIN1 was sold before the crash');
     await k.start();
@@ -148,17 +160,18 @@ test('R3 (real kill): /resume typed and Pause tapped in one batch, crash before 
 
 // ------------------------------------------------------------------ interrupted commands (Stage B)
 
-test('interrupted /sell 1 (killed at "⏳ Selling…"): not run again after the restart, and you are told it was interrupted', async () => {
+test('interrupted "/sell ADDRESS" (killed at "⏳ Selling…"): not run again; the report names COIN1 as still open', async () => {
   await withWorld({ positions: 2 }, async (k) => {
     await k.start();
     const kill = k.killWhen(sends(/Selling/));
-    k.world.say('/sell 1');
+    k.world.say(`/sell ${k.mints[0]}`);
     await kill;
     await k.start();
     await sleep(SETTLE);
     assert.deepEqual(runsOf(k, 'sell'), [1], 'not run again');
     assert.deepEqual(k.openCoins(), ['COIN1', 'COIN2'], 'nothing sold');
-    assert.equal(k.sent(/restarted while I was running <code>\/sell 1<\/code>/).length, 1, 'you are told, once');
+    assert.ok(reported(k, 'COIN1', 'still open'));
+    assert.equal(k.sent(/I restarted while/).length, 1, 'told once');
   });
 });
 
@@ -254,28 +267,64 @@ test('Telegram update numbers restart lower after a long silence: new commands s
 
 // ------------------------------------------------------------------ failures inside the bot
 
-test('if the bot cannot save, /sell is refused with a message and nothing is sold', async () => {
+test('if the bot cannot save when "/sell 1" arrives: refused with a message, no question, nothing sold', async () => {
   await withWorld({ positions: 2, failSavesFrom: 'sell' }, async (k) => {
     await k.start();
     k.world.say('/sell 1');
-    await sleep(2500);
+    await waitFor(() => k.sent(/couldn't save to disk, so I didn't run <code>\/sell 1<\/code>/).length, { what: 'refusal' });
+    await sleep(800);
+    assert.equal(k.sent(/Sell \$COIN1\?/).length, 0, 'no question');
     assert.equal(k.sent(/SOLD/).length, 0, 'no sale');
-    assert.ok(k.sent(/save/i).length, 'a message says it could not save, so nothing was done');
   });
 });
 
-test('the disk breaks in the middle of /sell 1: the bot stops (as in v4.7.0), and after the restart /sell 1 is not run again', async () => {
+test('if the coin addresses cannot be saved when you tap Yes: the sale is refused, nothing sold', async () => {
   await withWorld(
-    { positions: 2, failSavesDuring: 'sell' },
+    { positions: 2, failSavesDuring: 'sc!' },
     async (k) => {
       await k.start();
-      k.world.say('/sell 1');
+      const { ask, yes } = await askSell(k);
+      await sleep(400); // the question is saved
+      k.world.tap(yes, ask.id);
+      await waitFor(() => k.sent(/couldn't save to disk, so I didn't sell \$COIN1 \(<code>/).length, { what: 'refusal naming COIN1' });
+      await sleep(800);
+      assert.equal(k.sent(/Selling|SOLD/).length, 0, 'no sale started');
+      assert.deepEqual(k.records().filter((r) => r.kind === 'start' && r.cmd.startsWith('sc!')).length, 1);
+      assert.ok(k.alive(), 'the bot keeps running');
+    },
+  );
+});
+
+test('if the bot cannot save when your Yes tap arrives: refused with a message, nothing sold', async () => {
+  await withWorld(
+    { positions: 2, failSavesFrom: 'sc!' },
+    async (k) => {
+      await k.start();
+      const { ask, yes } = await askSell(k);
+      await sleep(400);
+      k.world.tap(yes, ask.id);
+      await waitFor(() => k.sent(/couldn't save to disk, so I didn't handle the button you tapped/).length, { what: 'refusal' });
+      await sleep(800);
+      assert.equal(k.sent(/Selling|SOLD/).length, 0);
+      assert.ok(k.alive(), 'the bot keeps running');
+    },
+  );
+});
+
+test('the disk breaks once the sale has started: the bot stops (as in v4.7.0); after the restart it is not sold again and the report names COIN1', async () => {
+  await withWorld(
+    { positions: 2, failSavesAtSell: true },
+    async (k) => {
+      await k.start();
+      const { ask, yes } = await askSell(k);
+      await sleep(400);
+      k.world.tap(yes, ask.id);
       await waitFor(() => !k.alive(), { what: 'the bot stops on the failed background save', timeoutMs: 10_000 });
       await k.start(); // the disk works again
       await sleep(SETTLE);
-      assert.deepEqual(runsOf(k, 'sell'), [1], 'not run again');
+      assert.deepEqual(sellTaps(k), [1], 'not run again');
       assert.ok(k.openCoins().includes('COIN2'), 'COIN2 untouched');
-      assert.equal(k.sent(/restarted while I was running <code>\/sell 1<\/code>/).length, 1, 'you are told');
+      assert.ok(reported(k, 'COIN1', 'still open'), 'the sale was never saved, so COIN1 is still open on disk');
     },
     { expectCrash: /test fault: disk write failed/ },
   );
@@ -300,16 +349,17 @@ test('a message to the AI, crash before its confirmation: the AI is not asked ag
   }
 });
 
-test('window closed (save and stop) while "⏳ Selling…" is unanswered: not run again automatically, you are told', { todo: 'Stage C', skip: process.platform === 'win32' && 'Windows has no graceful SIGTERM for child processes' }, async () => {
+test('window closed (save and stop) at "⏳ Selling…": not sold again; the report names COIN1 as still open', { skip: process.platform === 'win32' && 'Windows has no graceful SIGTERM for child processes' }, async () => {
   await withWorld({ positions: 2 }, async (k) => {
     await k.start();
+    const { ask, yes } = await askSell(k);
     const kill = k.killWhen(sends(/Selling/), { signal: 'SIGTERM' });
-    k.world.say('/sell 1');
+    k.world.tap(yes, ask.id);
     await kill;
     await k.start();
     await sleep(SETTLE);
-    assert.deepEqual(runsOf(k, 'sell'), [1]);
-    assert.ok(k.openCoins().includes('COIN2'));
-    assert.ok(k.sent(/restart/i).some((m) => m.text.includes('COIN1')));
+    assert.deepEqual(sellTaps(k), [1]);
+    assert.deepEqual(k.openCoins(), ['COIN1', 'COIN2']);
+    assert.ok(reported(k, 'COIN1', 'still open'));
   });
 });

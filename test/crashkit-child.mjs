@@ -9,6 +9,7 @@ import { createApp } from '../src/app.js';
 import { Commands } from '../src/commands.js';
 import { Store } from '../src/store.js';
 import { Telegram } from '../src/telegram.js';
+import { CopyTrader } from '../src/trader.js';
 
 const cfg = JSON.parse(process.argv[2]);
 process.on('disconnect', () => process.exit(1)); // the test process is gone: stop too
@@ -27,7 +28,7 @@ const wrap = (name, kind) => {
   const orig = Commands.prototype[name];
   Commands.prototype[name] = async function (cmd, arg) {
     const args = kind === 'typed' ? (arg ?? []).join(' ') : '';
-    if (cfg.failSavesDuring && cmd === cfg.failSavesDuring) savesFail = true; // the disk breaks mid-command
+    if (cfg.failSavesDuring && String(cmd).startsWith(cfg.failSavesDuring)) savesFail = true; // the disk breaks mid-command
     rec({ kind: 'start', type: kind, cmd, args });
     const r = await orig.call(this, cmd, arg);
     rec({ kind: 'end', type: kind, cmd, args });
@@ -39,6 +40,12 @@ Telegram.prototype.handleUpdate = function (update) {
   const text = String(update.message?.text ?? update.callback_query?.data ?? '');
   if (cfg.failSavesFrom && (text === `/${cfg.failSavesFrom}` || text.startsWith(`/${cfg.failSavesFrom} `) || text.startsWith(`${cfg.failSavesFrom}:`))) savesFail = true;
   return origHandleUpdate.call(this, update);
+};
+// failSavesAtSell: the disk breaks at the moment the sale itself starts (after the coins were saved).
+const origSellPosition = CopyTrader.prototype.sellPosition;
+CopyTrader.prototype.sellPosition = function (...a) {
+  if (cfg.failSavesAtSell && /from Telegram|with \/sell/.test(String(a[3] ?? ''))) savesFail = true;
+  return origSellPosition.apply(this, a);
 };
 wrap('handle', 'typed');
 wrap('handleCallback', 'tap');

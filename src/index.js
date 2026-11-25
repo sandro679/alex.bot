@@ -107,6 +107,7 @@ export async function startBot(config, { log = makeLogger() } = {}) {
   // Remembers handled commands across restarts, so Telegram re-delivering one never runs it twice.
   tg.cmdLog = new CommandLog(store);
   tg.riskOf = riskOf;
+  tg.describeInterrupted = (o) => commands.describeInterrupted(o); // after a restart: what happened to each coin of a sale
 
   stream.setAddresses([...watch.keys()]);
   stream.start();

@@ -1,5 +1,6 @@
 // Everything you can do from Telegram: typed commands and tap buttons.
 
+import { randomBytes } from 'node:crypto';
 import { SETTINGS, parseSetting, VERSION } from './config.js';
 import { isAddress } from './base58.js';
 import { esc, short, fmtSol, fmtSigned, pct, ago, chartLink, accountLink, tokenName, modeLabel } from './format.js';
@@ -37,7 +38,16 @@ const KEYBOARD_COMMANDS = [
 // For the Telegram command log (telegram.js): commands that only show something. After a crash
 // they may be shown again; everything else ('action') is never repeated automatically.
 const VIEW_COMMANDS = new Set(['start', 'help', 'status', 'positions', 'wallets', 'settings', 'pnl', 'today', 'team', 'wallet']);
-const VIEW_TAPS = new Set(['v', 's?', 's-', 'x', 'live?', 'sa?', 'rm?']);
+const VIEW_TAPS = new Set(['v', 's?', 's-', 'x', 'live?', 'sa?', 'rm?', 'sc-']);
+
+// Sell confirmations (Stage C): each "✅ Yes, sell" button points to a record holding the exact coin
+// addresses it was created for. A record works once; after 24 hours it is gone.
+const CONFIRM_KEEP_MS = 24 * 60 * 60 * 1000;
+const CONFIRM_KEEP_MAX = 50;
+const coinOf = (p) => ({ mint: p.mint, ...(p.symbol ? { symbol: p.symbol } : {}) });
+/** "$PEPE (Abc1…xyz9)" in HTML: the symbol and the address, so the coin is unmistakable. */
+const coinName = (c) => `${c.symbol ? `$${esc(c.symbol)}` : 'a coin'} (<code>${short(c.mint)}</code>)`;
+const coinNames = (coins) => coins.map(coinName).join(', ');
 
 /** 'view' if the command only shows something, otherwise 'action'. type: 'typed' | 'tap'. */
 export function riskOf(type, cmd, args = []) {
@@ -175,7 +185,7 @@ export class Commands {
           break;
         }
         case 's?': {
-          // Sell button: ask first.
+          // Sell button: ask first. The "Yes" button is bound to this exact coin and works once.
           const [m, where, mint] = rest;
           const pos = t.book(MODE_OF[m])[mint];
           if (!pos) {
@@ -183,7 +193,37 @@ export class Commands {
             await this.reply('That position is already closed.');
             break;
           }
-          await buttons(inline([[btn(`✅ Yes, sell ${pos.symbol ? `$${pos.symbol}` : 'it'}`, `s!:${m}:${where}:${mint}`), btn('✖ No', `s-:${m}:${where}:${mint}`)]]));
+          const id = this.createConfirm({ mode: MODE_OF[m], coins: [coinOf(pos)], where });
+          await buttons(inline([[btn(`✅ Yes, sell ${pos.symbol ? `$${pos.symbol}` : 'it'}`, `sc!:${id}`), btn('✖ No', `sc-:${id}`)]]));
+          break;
+        }
+        case 'sc!': {
+          // "✅ Yes, sell": sells exactly the coins this confirmation was created for, once.
+          await buttons(null);
+          const c = this.confirms()[rest[0]];
+          if (!c) {
+            await this.reply("This sell button has expired, so I didn't sell anything. Open 📊 Positions to sell.");
+            break;
+          }
+          if (c.usedAt || c.cancelledAt) {
+            await this.reply(`${c.cancelledAt ? 'You said no to this sale' : 'This sell button was already used'}, so I didn't sell anything.`);
+            break;
+          }
+          c.usedAt = t.now(); // saved together with the coin addresses, before any sale begins
+          const res = await this.sellCoins(c.mode, c.coins, c.all ? 'you sold everything from Telegram' : 'you sold it from Telegram');
+          if (res.refused) delete c.usedAt; // nothing was saved and nothing sold: the button may be tried again
+          if (c.where === 'l') await edit(this.positionsView());
+          break;
+        }
+        case 'sc-': {
+          const c = this.confirms()[rest[0]];
+          if (c && !c.usedAt) {
+            c.cancelledAt = t.now();
+            t.store.save();
+          }
+          const one = c?.coins?.length === 1 && !c.all ? c.coins[0] : null;
+          if (c?.where === 'l') await edit(this.positionsView());
+          else await buttons(one && c.where === 'a' && t.book(c.mode)[one.mint] ? inline([[btn('🔴 Sell now', `s?:${modeKey(c.mode)}:a:${one.mint}`)]]) : null);
           break;
         }
         case 's-': {
@@ -193,22 +233,34 @@ export class Commands {
           break;
         }
         case 's!': {
+          // A "Yes" button from before Stage C: it names its coin's address, so it can only sell that coin.
           const [m, where, mint] = rest;
           await buttons(null);
-          await t.sellPosition(MODE_OF[m], mint, 1, 'you sold it from Telegram', { retries: 2 });
+          const pos = t.book(MODE_OF[m])[mint];
+          await this.sellCoins(MODE_OF[m], [pos ? coinOf(pos) : this.knownCoin(mint)], 'you sold it from Telegram');
           if (where === 'l') await edit(this.positionsView());
           break;
         }
         case 'sa?': {
-          const n = t.positionsList(MODE_OF[rest[0]]).length;
-          await buttons(inline([[btn(`✅ Yes, sell all ${n}`, `sa!:${rest[0]}`), btn('✖ No', 'v:pos')]]));
+          // "Sell all": the confirmation lists the exact coins and sells only those.
+          const mode = MODE_OF[rest[0]];
+          const coins = t.positionsList(mode).map(coinOf);
+          if (!coins.length) {
+            await this.reply(`No open ${mode} positions to sell.`);
+            break;
+          }
+          const id = this.createConfirm({ mode, coins, all: true, where: 'n' });
+          await this.reply(
+            `Sell all ${coins.length} ${mode} position${coins.length === 1 ? '' : 's'}?\n${coins.map((c) => `• ${coinName(c)}`).join('\n')}\n<i>Only these. A coin bought after this message is not included.</i>`,
+            inline([[btn(`✅ Yes, sell these ${coins.length}`, `sc!:${id}`), btn('✖ No', `sc-:${id}`)]]),
+          );
           break;
         }
         case 'sa!': {
-          const mode = MODE_OF[rest[0]];
+          // A "Sell all" button from before Stage C: it doesn't say which coins it showed, so it sells nothing.
           await buttons(null);
-          for (const p of t.positionsList(mode)) await t.sellPosition(mode, p.mint, 1, 'you sold everything from Telegram', { retries: 2 });
-          await edit(this.positionsView());
+          await this.reply("This \"Sell all\" button is from before an update, and I can't tell which coins it showed you, so I didn't sell anything. Here are your positions now:");
+          await this.show(this.positionsView());
           break;
         }
         case 'add':
@@ -330,6 +382,7 @@ export class Commands {
     const rows = [];
     for (const mode of [t.mode, ...MODES.filter((m) => m !== t.mode)]) {
       const list = t.positionsList(mode);
+      this.rememberShown(mode, list); // "/sell 2" means #2 on this list
       if (!list.length) {
         if (mode === t.mode) blocks.push(`<b>Open positions</b> · ${modeLabel(mode)}\nNone right now. The bot buys when a wallet you copy buys.`);
         continue;
@@ -543,6 +596,11 @@ export class Commands {
     await this.reply(text);
   }
 
+  /**
+   * /sell N asks first, naming the exact coin: N is #N on the last positions list the bot showed you
+   * (or the current list if it hasn't shown one), never re-counted later. /sell $SYMBOL asks too
+   * (symbols are not unique). /sell ADDRESS and /sell all sell at once, by address.
+   */
   async sell(args) {
     const t = this.trader;
     let mode = t.mode;
@@ -550,16 +608,143 @@ export class Commands {
     const list = t.positionsList(mode);
     if (!list.length) return this.reply(`No open ${mode} positions to sell.`);
     const arg = (args[0] ?? '').toLowerCase();
-    let targets;
-    if (arg === 'all') targets = list;
-    else if (/^\d+$/.test(arg) && list[Number(arg) - 1]) targets = [list[Number(arg) - 1]];
-    else {
-      const match = arg && list.find((p) => p.mint === args[0] || p.symbol?.toLowerCase() === arg.replace(/^\$/, ''));
-      if (!match) return this.show(this.positionsView());
-      targets = [match];
+    if (arg === 'all') return this.sellCoins(mode, list.map(coinOf), 'you sold it with /sell');
+    if (/^\d+$/.test(arg)) {
+      const n = Number(arg);
+      const shown = this.logData().shown?.[mode];
+      const seen = shown?.coins ?? list.map(coinOf);
+      const coin = seen[n - 1];
+      if (!coin) return this.show(this.positionsView());
+      const where = shown ? `#${n} on the list I showed you ${ago(t.now() - shown.at)} ago` : `#${n} on your list right now`;
+      const pos = t.book(mode)[coin.mint];
+      if (!pos) {
+        await this.reply(`${where[0].toUpperCase()}${where.slice(1)} was ${coinName(coin)}, and it's already sold. I didn't sell anything else.`);
+        return this.show(this.positionsView());
+      }
+      return this.askToSell(mode, coinOf(pos), where);
     }
-    await this.reply(`⏳ Selling ${targets.length === 1 ? tokenName(targets[0]) : `${targets.length} positions`}…`);
-    for (const p of targets) await t.sellPosition(mode, p.mint, 1, 'you sold it with /sell', { retries: 2 });
+    if (arg) {
+      const byAddress = list.find((p) => p.mint === args[0]);
+      if (byAddress) return this.sellCoins(mode, [coinOf(byAddress)], 'you sold it with /sell');
+      const matches = list.filter((p) => p.symbol?.toLowerCase() === arg.replace(/^\$/, ''));
+      if (matches.length === 1) return this.askToSell(mode, coinOf(matches[0]), `the open ${mode} coin called ${esc(args[0])}`);
+      if (matches.length > 1) {
+        await this.reply(`More than one open coin is called ${esc(args[0])}. Pick the one you mean from the list:`);
+        return this.show(this.positionsView());
+      }
+      await this.reply(`You have no open ${mode} position called ${esc(args[0])}.`);
+    }
+    return this.show(this.positionsView());
+  }
+
+  /** Sends "Sell $X (address)?" with a one-time "Yes" button bound to that coin's address. */
+  askToSell(mode, coin, where) {
+    const id = this.createConfirm({ mode, coins: [coin], where: 'n' });
+    return this.reply(
+      `Sell ${coinName(coin)}?\nThat's ${where}.${mode === 'live' ? '\n💰 <b>Live mode: real money.</b>' : ''}`,
+      inline([[btn(`✅ Yes, sell ${coin.symbol ? `$${coin.symbol}` : 'it'}`.slice(0, 60), `sc!:${id}`), btn('✖ No', `sc-:${id}`)]]),
+    );
+  }
+
+  /** A coin that may be closed already: its symbol from the trade history, if known. */
+  knownCoin(mint) {
+    const h = [...(this.trader.state.history ?? [])].reverse().find((x) => x.mint === mint && x.symbol);
+    return { mint, ...(h ? { symbol: h.symbol } : {}) };
+  }
+
+  /** state.telegram (shared with the command log in telegram.js). */
+  logData() {
+    const s = this.trader.state;
+    if (!s.telegram || typeof s.telegram !== 'object') s.telegram = { handled: [], open: null };
+    return s.telegram;
+  }
+
+  /** The numbering of the positions list just shown for `mode`. */
+  rememberShown(mode, list) {
+    const d = this.logData();
+    d.shown = { ...(d.shown && typeof d.shown === 'object' ? d.shown : {}), [mode]: { coins: list.map(coinOf), at: this.trader.now() } };
+    this.trader.store.save();
+  }
+
+  /** Sell confirmation records: { id: { mode, coins, all?, where, at, usedAt?, cancelledAt? } }. */
+  confirms() {
+    const d = this.logData();
+    if (!d.confirms || typeof d.confirms !== 'object') d.confirms = {};
+    return d.confirms;
+  }
+
+  createConfirm({ mode, coins, all = false, where = 'n' }) {
+    const list = this.confirms();
+    const now = this.trader.now();
+    const keep = Object.entries(list)
+      .filter(([, c]) => c && now - c.at < CONFIRM_KEEP_MS)
+      .sort((a, b) => a[1].at - b[1].at)
+      .slice(-(CONFIRM_KEEP_MAX - 1));
+    const id = randomBytes(6).toString('base64url');
+    this.logData().confirms = Object.fromEntries([...keep, [id, { mode, coins, ...(all ? { all: true } : {}), where, at: now }]]);
+    this.trader.store.save();
+    return id;
+  }
+
+  /**
+   * Sells exactly these coins (by address), after saving the addresses to the running command's
+   * record. If that save fails, nothing is sold. A coin that is already closed is reported, and no
+   * other coin is ever sold in its place.
+   */
+  async sellCoins(mode, coins, reason) {
+    const t = this.trader;
+    try {
+      if (!this.tg.cmdLog?.annotate({ sale: { mode, coins } })) t.store.saveNow();
+    } catch (e) {
+      this.log.error(`could not save before selling: ${e.message}`);
+      await this.reply(`⚠️ I couldn't save to disk, so I didn't sell ${coinNames(coins)}. Nothing was sold.\nCheck that the disk isn't full, then try again.`);
+      return { refused: true };
+    }
+    const open = coins.filter((c) => t.book(mode)[c.mint]);
+    const gone = coins.filter((c) => !t.book(mode)[c.mint]);
+    if (open.length) await this.reply(`⏳ Selling ${open.length === 1 ? coinName(open[0]) : `${open.length} positions`}…`);
+    const result = { sold: [], alreadyClosed: [...gone], notSold: [] };
+    for (const c of open) {
+      const r = await t.sellPosition(mode, c.mint, 1, reason, { retries: 2 });
+      if (r) result.sold.push(c);
+      else if (!t.book(mode)[c.mint]) result.alreadyClosed.push(c); // something else sold it first
+      else result.notSold.push(c);
+    }
+    if (result.alreadyClosed.length) {
+      const n = result.alreadyClosed.length;
+      await this.reply(`ℹ️ ${coinNames(result.alreadyClosed)} ${n === 1 ? 'was' : 'were'} already sold, so I didn't sell ${n === 1 ? 'it' : 'them'} again. Nothing else was sold.`);
+    }
+    return result;
+  }
+
+  /**
+   * After a restart, for a sale that was interrupted: what happened to each coin, from the saved
+   * positions and the trade history. Never claims a sale without a recorded sell.
+   */
+  describeInterrupted(o) {
+    const t = this.trader;
+    const { mode, coins } = o.sale ?? {};
+    if (!MODES.includes(mode) || !Array.isArray(coins) || !coins.length) return null;
+    const lines = [];
+    const rows = [];
+    for (const c of coins) {
+      const pos = t.book(mode)[c.mint];
+      const sell = [...(t.state.history ?? [])].reverse().find((h) => h.side === 'sell' && h.mode === mode && h.mint === c.mint && h.t >= o.at - 1000);
+      if (pos && mode === 'live') {
+        lines.push(`• ${coinName(c)}: <b>unknown</b>. It's still listed as open, but in live mode the sale may have gone through on the chain. The wallet check will tell you if it did.`);
+      } else if (pos) {
+        lines.push(`• ${coinName(c)}: <b>still open</b>. The sale didn't finish.`);
+        rows.push([btn(`🔴 Sell ${c.symbol ? `$${c.symbol}` : short(c.mint)}`.slice(0, 40), `s?:${modeKey(mode)}:a:${c.mint}`)]);
+      } else if (sell) {
+        lines.push(`• ${coinName(c)}: <b>sold</b> (${esc(sell.reason ?? 'sold')}): ${fmtSol(sell.sol)} SOL, ${fmtSigned(sell.pnlSol)}.`);
+      } else {
+        lines.push(`• ${coinName(c)}: <b>unknown</b>. It's no longer open, but I have no record of selling it.`);
+      }
+    }
+    return {
+      text: [`⚠️ I restarted while I was selling ${coinNames(coins)}. I didn't sell anything again automatically.`, ...lines, rows.length ? 'To sell a coin that is still open, tap its button (I will ask first).' : ''].filter(Boolean).join('\n'),
+      markup: rows.length ? inline(rows) : null,
+    };
   }
 
   async pause() {
@@ -673,10 +858,17 @@ export class Commands {
     } catch (e) {
       return this.reply(`🤖 I couldn't think right now: ${esc(e.message)}\nThe buttons below still work.`);
     }
-    const rows = r.actions.map((a) =>
-      a.kind === 'sell_all' ? [btn(`✅ ${a.label}`.slice(0, 60), `sa!:${modeKey(a.mode)}`)] : [btn(`✅ ${a.label}`.slice(0, 60), `s!:${modeKey(a.mode)}:a:${a.mint}`)],
-    );
+    // Each button is bound to the exact coins at this moment and works once (see 'sc!').
+    const notes = [];
+    const rows = [];
+    for (const a of r.actions) {
+      const coins = a.kind === 'sell_all' ? this.trader.positionsList(a.mode).map(coinOf) : [coinOf(this.trader.book(a.mode)[a.mint] ?? { mint: a.mint })];
+      if (!coins.length) continue;
+      const id = this.createConfirm({ mode: a.mode, coins, all: a.kind === 'sell_all', where: 'n' });
+      rows.push([btn(`✅ ${a.label}`.slice(0, 60), `sc!:${id}`)]);
+      notes.push(`<i>"${esc(a.label)}" sells exactly: ${coinNames(coins)}.</i>`);
+    }
     if (rows.length) rows.push([btn('✖ No', 'x')]);
-    await this.reply(esc(r.text), rows.length ? inline(rows) : undefined);
+    await this.reply([esc(r.text), ...notes].join('\n'), rows.length ? inline(rows) : undefined);
   }
 }

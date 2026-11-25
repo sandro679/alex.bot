@@ -19,10 +19,18 @@ import { ROOT } from '../src/config.js';
 import { tmpDir, quietLog, waitFor, randomAddress } from './helpers.js';
 import { createFakeWorld } from './fakeworld.js';
 import { Commands } from '../src/commands.js';
+import { Telegram } from '../src/telegram.js';
 
 // Count every command from the very first poll (the restarted bot handles its backlog immediately),
 // and simulate a crash: the copy stops right after handling, before its next getUpdates call.
-const hook = { handled: null, run: 0, crashAfter: null };
+const hook = { handled: null, run: 0, crashAfter: null, noLog: false };
+// noLog: start the bot without its command log (as v4.7.0), to test the commands themselves when
+// they really run twice.
+const origStart = Telegram.prototype.start;
+Telegram.prototype.start = function (...a) {
+  if (hook.noLog) this.cmdLog = null;
+  return origStart.apply(this, a);
+};
 const origHandle = Commands.prototype.handle;
 Commands.prototype.handle = async function (cmd, args = []) {
   hook.handled?.push({ run: hook.run, cmd, args: args.join(' '), kind: 'typed' });
@@ -65,11 +73,12 @@ async function setupWorld({ positions = 0 } = {}) {
   const handled = []; // every command any copy of the bot ran: { run, cmd, args }
   let run = 0;
   let app = null;
-  const start = async ({ crashAfter = null } = {}) => {
+  const start = async ({ crashAfter = null, noLog = false } = {}) => {
     run++;
     hook.handled = handled;
     hook.run = run;
     hook.crashAfter = crashAfter;
+    hook.noLog = noLog;
     app = await createApp({ rootDir: root, port: 0, env, log: quietLog, onQuit: () => {} });
     await waitFor(() => app.ctx.bot, { what: 'bot' });
     await waitFor(() => app.ctx.bot.tg.polledOnce, { what: 'first poll' });
@@ -197,23 +206,24 @@ test('PROTECTION: an unconfirmed typed command older than 2 minutes is not re-ru
 
 // ------------------------------------------------------------------ is a replay safe and consistent?
 
-async function replay(cmdText, cmdName, { positions = 0, before = null } = {}) {
+async function replay(cmdText, cmdName, { positions = 0, before = null, noLog = false } = {}) {
   const w = await setupWorld({ positions });
-  await w.start({ crashAfter: (c) => c === cmdName });
+  await w.start({ crashAfter: (c) => c === cmdName, noLog });
   if (before) await before(w);
   w.tg.say(cmdText);
   await waitFor(() => count(w.handled, cmdName) === 1, { what: `${cmdText} handled` });
   await sleep(1200); // let it finish (sells etc.)
   const once = snapshot(w);
   await w.stop();
-  await w.start();
-  await sleep(1500); // the restarted bot handles its backlog (today it replays the command; after Stage B it must not)
+  await w.start({ noLog });
+  if (noLog) await waitFor(() => count(w.handled, cmdName) === 2, { what: `${cmdText} run a second time`, timeoutMs: 5000 });
+  await sleep(1500); // the restarted bot handles its backlog
   const twice = snapshot(w);
   return { w, once, twice, runs: count(w.handled, cmdName) };
 }
 function snapshot(w) {
   const t = w.trader();
-  return { paused: t.state.paused, buySol: t.settings().buySol, wallets: Object.values(t.state.wallets).map((x) => x.name).sort(), open: t.positionsList('practice').map((p) => p.symbol).sort(), sells: t.state.stats.practice.sells };
+  return { mode: t.mode, paused: t.state.paused, buySol: t.settings().buySol, wallets: Object.values(t.state.wallets).map((x) => x.name).sort(), open: t.positionsList('practice').map((p) => p.symbol).sort(), sells: t.state.stats.practice.sells };
 }
 
 for (const [label, text, name, opts] of [
@@ -223,25 +233,58 @@ for (const [label, text, name, opts] of [
   ['/sell all', '/sell all', 'sell', { positions: 2 }],
   ['/add (same wallet twice)', null, 'add', {}],
   ['/remove', null, 'remove', {}],
+  ['/live CONFIRM (empty bot wallet)', '/live CONFIRM', 'live', {}],
 ]) {
-  test(`PROTECTION: replaying ${label} leaves the same result as running it once`, async () => {
+  const setup = () => {
     const addr = randomAddress();
     const cmdText = text ?? (name === 'add' ? `/add ${addr} king` : '/remove king');
     const before = name === 'remove' ? async (w) => { await w.trader().addWallet(addr, 'king'); } : opts.before;
-    const { w, once, twice } = await replay(cmdText, name, { ...opts, before });
+    return { cmdText, before };
+  };
+  // The command itself: really run twice (command log off), the result equals running it once.
+  test(`IDEMPOTENT (command log off): ${label} run twice gives the same result as once`, async () => {
+    const { cmdText, before } = setup();
+    const { w, once, twice, runs } = await replay(cmdText, name, { ...opts, before, noLog: true });
     try {
+      assert.equal(runs, 2, 'it really ran twice');
       assert.deepEqual(twice, once);
+      assert.equal(twice.mode, 'practice', 'practice mode');
+    } finally {
+      await w.close();
+    }
+  });
+  // The command log: the same crash, and the command runs only once.
+  test(`ONCE (command log on): ${label} delivered again after a crash runs only once, same result`, async () => {
+    const { cmdText, before } = setup();
+    const { w, once, twice, runs } = await replay(cmdText, name, { ...opts, before });
+    try {
+      assert.equal(runs, 1, 'it ran once');
+      assert.deepEqual(twice, once);
+      assert.equal(twice.mode, 'practice', 'practice mode');
     } finally {
       await w.close();
     }
   });
 }
 
-// R2 (fixed in Stage B by the command log). v4.7.0's replay sold COIN2 as well.
-test('R2 (fixed in Stage B): after a crash, "/sell 1" never sells a coin other than the one it named', async () => {
-  const { w, once, twice } = await replay('/sell 1', 'sell', { positions: 2 });
+// R2 (fixed in Stages B–C). v4.7.0's replay sold COIN2 as well. Since Stage C, "/sell 1" asks first
+// with a one-time button bound to COIN1's address; the sale happens on the tap.
+test('R2 (fixed in Stages B–C): after a crash, "/sell 1" never sells a coin other than the one it named', async () => {
+  const w = await setupWorld({ positions: 2 });
   try {
-    assert.deepEqual(once.open, ['COIN2'], 'the first run sold coin #1');
+    await w.start({ crashAfter: (c) => c.startsWith('sc!') });
+    w.tg.say('/sell 1');
+    const ask = await waitFor(() => w.world.lastSent(/Sell \$COIN1/), { what: 'the question naming COIN1' });
+    const yes = w.world.buttons(ask).find((b) => b.callback_data.startsWith('sc!'));
+    w.tg.tap(yes.callback_data, ask.id);
+    await waitFor(() => w.trader().positionsList('practice').length === 1, { what: 'COIN1 sold' });
+    await sleep(800);
+    const once = snapshot(w);
+    assert.deepEqual(once.open, ['COIN2'], 'the first run sold COIN1');
+    await w.stop();
+    await w.start();
+    await sleep(1500);
+    const twice = snapshot(w);
     assert.deepEqual(twice.open, ['COIN2'], 'COIN2 is still open: nobody asked to sell it');
     assert.equal(twice.sells, 1);
   } finally {
@@ -264,16 +307,6 @@ test('R3 (fixed in Stage B): /resume typed and Pause tapped in one batch, then a
     await w.start();
     await sleep(1500);
     assert.equal(w.trader().state.paused, true, 'still paused after the restart');
-  } finally {
-    await w.close();
-  }
-});
-
-test('PROTECTION (practice only): a replayed /live CONFIRM with an empty bot wallet stays in practice', async () => {
-  const { w, twice } = await replay('/live CONFIRM', 'live');
-  try {
-    assert.equal(w.trader().mode, 'practice');
-    assert.equal(twice.paused, false);
   } finally {
     await w.close();
   }
