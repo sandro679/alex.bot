@@ -1,0 +1,160 @@
+// Small Solana JSON-RPC client (Helius or any other RPC provider).
+
+import { netFetch } from './net.js';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export class RpcError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export class Rpc {
+  constructor(url, { log = console } = {}) {
+    this.url = url;
+    this.log = log;
+    this.id = 0;
+    // Solana "v1" transactions are live on mainnet since Sept 2026; reading them needs 1.
+    this.maxTxVersion = 1;
+  }
+
+  async call(method, params = [], { timeoutMs = 10_000 } = {}) {
+    const res = await netFetch('the Solana RPC (Helius)', this.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++this.id, method, params }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status === 429) throw new RpcError(`${method}: rate limited by RPC`, 429);
+    if (res.status === 401 || res.status === 403) throw new RpcError(`${method}: RPC rejected the API key (HTTP ${res.status})`, res.status);
+    const json = await res.json().catch(() => null);
+    if (!json) throw new RpcError(`${method}: bad response from RPC (HTTP ${res.status})`, res.status);
+    if (json.error) throw new RpcError(`${method}: ${json.error.message}`, json.error.code);
+    return json.result;
+  }
+
+  async getTransaction(signature) {
+    try {
+      return await this.call('getTransaction', [
+        signature,
+        { encoding: 'jsonParsed', commitment: 'confirmed', maxSupportedTransactionVersion: this.maxTxVersion },
+      ]);
+    } catch (e) {
+      // Very old RPCs don't accept version 1; fall back once.
+      if (e.code === -32602 && this.maxTxVersion === 1) {
+        this.maxTxVersion = 0;
+        return this.getTransaction(signature);
+      }
+      throw e;
+    }
+  }
+
+  /** Polls until the transaction is confirmed and readable, or gives up. */
+  // The feed tells us about a trade as soon as it's "processed"; it becomes readable once
+  // "confirmed" (usually under a second later), so we poll quickly until then.
+  async waitForTransaction(signature, { firstDelayMs = 150, intervalMs = 150, timeoutMs = 8000 } = {}) {
+    const started = Date.now();
+    await sleep(firstDelayMs);
+    while (Date.now() - started < timeoutMs) {
+      try {
+        const tx = await this.getTransaction(signature);
+        if (tx) return tx;
+      } catch (e) {
+        if (e.code === 429) await sleep(600);
+        else {
+          this.lastReadError = e.message;
+          this.lastReadErrorAt = Date.now();
+          this.log.warn(`getTransaction ${signature.slice(0, 8)}…: ${e.message}`);
+        }
+      }
+      await sleep(intervalMs);
+    }
+    return null;
+  }
+
+  async getBalanceLamports(address) {
+    const r = await this.call('getBalance', [address, { commitment: 'confirmed' }]);
+    return BigInt(r.value);
+  }
+
+  async getTokenAccounts(owner, mint) {
+    const r = await this.call('getTokenAccountsByOwner', [
+      owner,
+      { mint },
+      { encoding: 'jsonParsed', commitment: 'confirmed' },
+    ]);
+    return r.value ?? [];
+  }
+
+  /** Total balance of one token across all of the owner's token accounts (raw units). */
+  async getTokenBalance(owner, mint) {
+    const accounts = await this.getTokenAccounts(owner, mint);
+    let amount = 0n;
+    let decimals = null;
+    for (const a of accounts) {
+      const t = a.account?.data?.parsed?.info?.tokenAmount;
+      if (!t) continue;
+      amount += BigInt(t.amount);
+      decimals = t.decimals;
+    }
+    return { amount, decimals };
+  }
+
+  async getTokenAccountAddresses(owner, mint) {
+    return (await this.getTokenAccounts(owner, mint)).map((a) => a.pubkey);
+  }
+
+  /**
+   * Token name/symbol via Helius DAS. Returns null if unavailable. Names don't change, so they're
+   * remembered (misses are retried after 5 minutes), which saves Helius credits.
+   */
+  async getTokenInfo(mint) {
+    this.tokenInfoCache ??= new Map();
+    const hit = this.tokenInfoCache.get(mint);
+    if (hit && (hit.info || Date.now() - hit.at < 5 * 60_000)) return hit.info;
+    let info = null;
+    try {
+      const r = await this.call('getAsset', { id: mint }, { timeoutMs: 4000 });
+      const symbol = r?.token_info?.symbol || r?.content?.metadata?.symbol || null;
+      const name = r?.content?.metadata?.name || null;
+      info = symbol || name ? { symbol: String(symbol ?? '').trim().slice(0, 20) || null, name: String(name ?? '').trim().slice(0, 60) || null } : null;
+    } catch {
+      info = null;
+    }
+    this.tokenInfoCache.set(mint, { info, at: Date.now() });
+    if (this.tokenInfoCache.size > 2000) this.tokenInfoCache.delete(this.tokenInfoCache.keys().next().value);
+    return info;
+  }
+
+  /**
+   * Who controls a token: can someone still print more of it (mint authority) or freeze
+   * holders' tokens (freeze authority), and which Token-2022 extensions it uses.
+   * Returns null if the token account doesn't exist.
+   */
+  async getMintInfo(mint) {
+    const r = await this.call('getAccountInfo', [mint, { encoding: 'jsonParsed', commitment: 'confirmed' }], { timeoutMs: 4000 });
+    const v = r?.value;
+    if (!v) return null;
+    const info = v.data?.parsed?.info ?? {};
+    const exts = Array.isArray(info.extensions) ? info.extensions : [];
+    const fee = exts.find((e) => e?.extension === 'transferFeeConfig')?.state;
+    const feeBps = Number(fee?.newerTransferFee?.transferFeeBasisPoints ?? fee?.olderTransferFee?.transferFeeBasisPoints ?? 0) || 0;
+    return {
+      program: v.owner ?? null,
+      mintAuthority: info.mintAuthority ?? null,
+      freezeAuthority: info.freezeAuthority ?? null,
+      extensions: exts.map((e) => e?.extension).filter(Boolean),
+      transferFeeBps: feeBps,
+    };
+  }
+
+  async getSignaturesForAddress(address, limit = 20) {
+    return (await this.call('getSignaturesForAddress', [address, { limit, commitment: 'confirmed' }])) ?? [];
+  }
+
+  async getHealth() {
+    return this.call('getHealth', [], { timeoutMs: 5000 });
+  }
+}
