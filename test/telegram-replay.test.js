@@ -96,6 +96,12 @@ async function setupWorld({ positions = 0 } = {}) {
   return { world, tg, root, mints, handled, start, stop, trader, close, runs: () => handled };
 }
 const count = (handled, cmd) => handled.filter((h) => h.cmd === cmd).length;
+/**
+ * Waits until the running command is marked done in the command log. Stopping earlier means the
+ * command was interrupted mid-way, which Stage D treats differently (an interrupted /pause is
+ * re-applied), so tests about a *handled* command must wait for this.
+ */
+const commandDone = (w) => waitFor(() => (w.trader().state.telegram?.open ?? null) === null, { what: 'command marked done' });
 
 // ------------------------------------------------------------------ when is an update confirmed?
 
@@ -145,6 +151,7 @@ test('PROTECTION: after a normal restart, an already-confirmed command is not ru
     await w.start();
     w.tg.say('/pause');
     await waitFor(() => w.trader().state.paused, { what: 'paused' });
+    await commandDone(w);
     await sleep(600); // the next poll confirms it
     await w.stop();
     await w.start();
@@ -162,6 +169,7 @@ test('R1 (fixed in Stage B): a crash after handling a typed command but before t
     await w.start({ crashAfter: (c) => c === 'pause' });
     const u = w.tg.say('/pause');
     await waitFor(() => w.trader().state.paused, { what: 'paused' });
+    await commandDone(w);
     await sleep(500);
     assert.equal(w.tg.unconfirmed(u), true, 'never confirmed (the crash came before the next poll)');
     await w.stop();
@@ -179,6 +187,7 @@ test('PROTECTION: button taps are never re-run after a restart, even unconfirmed
     await w.start({ crashAfter: (c) => c === 'pause:1' });
     w.tg.tap('pause:1', 1);
     await waitFor(() => w.trader().state.paused, { what: 'paused by the tap' });
+    await commandDone(w);
     await w.stop();
     await w.start();
     await sleep(1500);
@@ -194,6 +203,7 @@ test('PROTECTION: an unconfirmed typed command older than 2 minutes is not re-ru
     await w.start({ crashAfter: (c) => c === 'pause' });
     const u = w.tg.say('/pause');
     await waitFor(() => w.trader().state.paused, { what: 'paused' });
+    await commandDone(w);
     await w.stop();
     u.message.date -= 130; // the restart took more than 2 minutes
     await w.start();
@@ -333,6 +343,7 @@ test('PROTECTION: /resume then Pause sent one poll apart, then a crash: after re
     await waitFor(() => !w.tg.unconfirmed(r), { what: '/resume confirmed' });
     w.tg.tap('pause:1', 1);
     await waitFor(() => w.trader().state.paused, { what: 'paused by the tap' });
+    await commandDone(w);
     await w.stop();
     await w.start();
     await sleep(1500);

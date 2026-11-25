@@ -3,6 +3,51 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+const RENAME_RETRIES = 5; // Windows: antivirus, the search indexer or OneDrive can hold the file for a moment
+const RENAME_WAIT_MS = 20;
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Writes `text` to `file` so that a crash or a power cut leaves either the old file or the new one,
+ * never a broken one: write a temp file, force it onto the disk (fsync), then rename it over the old
+ * file, then (Linux / macOS) force the folder entry onto the disk too. Throws if any step fails; the
+ * old file is then unchanged.
+ */
+export function writeFileDurable(file, text, { platform = process.platform } = {}) {
+  const tmp = `${file}.tmp`;
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeFileSync(fd, text);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(tmp, file);
+      break;
+    } catch (e) {
+      if (i < RENAME_RETRIES && ['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) {
+        sleepSync(RENAME_WAIT_MS);
+        continue;
+      }
+      throw e;
+    }
+  }
+  // Windows can't open a folder for this; there the rename is recorded by the file system's journal.
+  if (platform !== 'win32') {
+    let dir = null;
+    try {
+      dir = fs.openSync(path.dirname(file), 'r');
+      fs.fsyncSync(dir);
+    } catch {
+      // some file systems don't support it; the file itself is already on the disk
+    } finally {
+      if (dir !== null) fs.closeSync(dir);
+    }
+  }
+}
+
 const emptyStats = () => ({ realizedSol: 0, wins: 0, losses: 0, buys: 0, sells: 0, skipped: 0 });
 
 export function defaultState() {
@@ -84,8 +129,6 @@ export class Store {
 
   saveNow() {
     clearTimeout(this.timer);
-    const tmp = `${this.file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2));
-    fs.renameSync(tmp, this.file);
+    writeFileDurable(this.file, JSON.stringify(this.data, null, 2));
   }
 }

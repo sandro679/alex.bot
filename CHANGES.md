@@ -174,3 +174,41 @@ Pause tap (R3). Plan: a command log in `state.json`, in stages A–F, each revie
   - The 3 pending Stage D tests are no longer pending.
   - Test kit: the fake Telegram can answer with an error; the crash kit can let Telegram take a
     message just before the bot dies.
+
+### Stage E: forced disk saves (`src/store.js`)
+
+- **`saveNow()` now writes durably** (`writeFileDurable` in `src/store.js`):
+  1. write `state.json.tmp`;
+  2. force it onto the disk (`fsync`) and close it;
+  3. rename it over `state.json`;
+  4. on Linux / macOS, force the folder entry onto the disk too. Windows has no such call; its
+     file system journal records the rename.
+  - Before, a power cut could leave an empty or garbled `state.json`, and the bot would then start
+    with empty settings, wallets and positions.
+- **Windows rename retries.** If another program holds `state.json` for a moment (antivirus, the
+  search indexer, OneDrive), the rename is retried up to 5 times, 20 ms apart. Other errors, or a
+  rename still blocked after that, fail as before.
+- **Failures are unchanged.** Any failed step throws as before, and `state.json` stays as it was. So
+  the Stage B–D protections still apply (a command is refused if its "in progress" record can't be
+  saved).
+- **Not changed:** how often the bot saves (150 ms after a change), what it saves, how a broken
+  file is loaded, the daily backups, `.env` writing, and how `bot-wallet.json` is created.
+- **`tools/perf/save-cost.mjs` + `Measure disk saves.bat`:** measure the cost on your own PC (made-up
+  data in a temp folder only; no paths or names in the output). Results go to
+  `tools/perf/save-cost-results.txt` (in `.gitignore`).
+- **Tests:** `test/store-durability.test.js` (11 new):
+  - the order of the steps, Linux and Windows;
+  - the force-onto-disk step failing (an error, no rename, old file intact, the Stage B refusal
+    still works);
+  - a blocked rename retried, still blocked, or a different error;
+  - a half-written temp file ignored;
+  - 200 hard kills of a process saving non-stop: `state.json` was complete every time, and 76 of
+    the kills landed in the middle of a write;
+  - the measurement program itself.
+- `test/telegram-replay.test.js`: five tests now wait until the command is marked done before they
+  stop the bot. Stopping earlier means the command was interrupted, which Stage D handles
+  differently (an interrupted `/pause` is re-applied). One run failed that way once the slower
+  saves widened the gap.
+- **Measured here (Linux, 150 KB):** a save takes 1.6 ms (median) instead of 0.45 ms. During a burst
+  at the bot's highest save rate, the wait for other work stayed under 5 ms worst-case, as before.
+  **Windows not measured yet:** run the `.bat` on the PC.
