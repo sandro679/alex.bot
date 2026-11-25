@@ -38,7 +38,9 @@ const totals = results.reduce(
   (t, r) => ({ coins: t.coins + (r.facts.coins ?? 0), sold: t.sold + (r.facts.sold ?? 0), messages: t.messages + (r.facts.messages ?? 0), kills: { ...t.kills, [r.facts.kill]: (t.kills[r.facts.kill] ?? 0) + 1 } }),
   { coins: 0, sold: 0, messages: 0, kills: {} },
 );
-const report = { scenarios: count, firstSeed: from, scenariosWithProblems: bad, problems: results.filter((r) => r.violations.length), totals, guard: { processes: guard.filter((g) => g.kind === 'summary').length, outsideConnectionsOrKeyReads: guardHits.length }, minutes: (Date.now() - t0) / 60000 };
+// Bot copies killed with SIGKILL never write their guard summary line, so the process count is low;
+// a blocked connection or a real key read is written the moment it happens, so those are complete.
+const report = { scenarios: count, firstSeed: from, scenariosWithProblems: bad, problems: results.filter((r) => r.violations.length), totals, guard: { summaryLines: guard.filter((g) => g.kind === 'summary').length, note: 'killed bot copies write no summary line; blocks and key reads are recorded when they happen', outsideConnectionsOrKeyReads: guardHits.length }, minutes: (Date.now() - t0) / 60000 };
 const out = path.join(os.tmpdir(), `alex-bot-random-crash-${Date.now()}.json`);
 fs.writeFileSync(out, JSON.stringify(report, null, 1));
 console.log(`DONE ${JSON.stringify({ scenarios: count, withProblems: bad, totals, guardHits: guardHits.length, minutes: report.minutes.toFixed(1) })}`);

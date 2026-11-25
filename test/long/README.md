@@ -30,6 +30,14 @@ start, or to `GRAND_OUT` if set. The test refuses to write results inside the pr
   deliberate gap (the restart and the feed outages). Anything else is a violation.
 - Rules checked every second (positions, ladder sells, the state file and more).
 
+## Timing (Stage F)
+
+For each phase, the report (`report.json` → `timing`, and `TIMING` lines in the log) gives the
+dashboard reply times (median, slow = 95th percentile, worst) and the event-loop delay (95th
+percentile, worst), plus the 5 slowest dashboard replies with their time and phase. A **warning**
+is listed if a phase's dashboard slow time is over 100 ms or its event-loop delay over 500 ms.
+Warnings are reported, not counted as failures: a busy test machine alone can cause them.
+
 ## When it fails
 
 The run exits with code 1 if there is any violation, including any outside connection or real key

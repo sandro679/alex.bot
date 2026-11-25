@@ -7,6 +7,7 @@ import { tripView as vsTripView, vsSummary } from '../../src/vs.js';
 const tripCounts = {};
 import path from 'node:path';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createApp } from '../../src/app.js';
 import { ROOT } from '../../src/config.js';
@@ -22,7 +23,7 @@ if (!/no-network-guard\.mjs/.test(process.env.NODE_OPTIONS ?? '') || !GUARD_LOG)
   process.exit(2);
 }
 // Results go outside the project folder (a fresh temp folder unless GRAND_OUT says otherwise).
-const REPO = path.resolve(new URL('../..', import.meta.url).pathname);
+const REPO = path.resolve(fileURLToPath(new URL('../..', import.meta.url))); // (works on Windows too)
 const OUT = path.resolve(process.env.GRAND_OUT ?? fs.mkdtempSync(path.join(os.tmpdir(), 'alex-bot-long-')));
 if (OUT === REPO || OUT.startsWith(REPO + path.sep)) {
   console.error(`Refusing to run: results folder ${OUT} is inside the project folder.`);
@@ -620,12 +621,15 @@ async function telegramStep() {
 
 // ------------------------------------------------------------------ the dashboard, used like the app does
 const apiLat = [];
+// Stage F: every dashboard reply time and event-loop delay, with its time and phase.
+const timing = { api: [], lag: [] };
 let lastState = null;
 async function stateStep() {
   const t = Date.now();
   try {
     lastState = await call('/api/state');
     apiLat.push(Date.now() - t);
+    timing.api.push({ t: Date.now(), ms: Date.now() - t, phase: phase.name });
   } catch (e) {
     if (phase.name !== 'restart') violate('api', `/api/state failed: ${e.message}`);
   }
@@ -661,6 +665,7 @@ let lastTick = Date.now();
 const lagTimer = setInterval(() => {
   const now = Date.now();
   maxLag = Math.max(maxLag, now - lastTick - 200);
+  timing.lag.push({ t: now, ms: Math.max(0, now - lastTick - 200), phase: phase.name });
   if (now - lastTick - 200 > 2000) violate('lag', `event loop blocked for ${now - lastTick - 200} ms`);
   lastTick = now;
 }, 200);
@@ -935,6 +940,31 @@ for (const p of t.positionsList('live')) {
   const onChain = bal(`${botAddress}:${p.mint}`);
   if (onChain !== BigInt(p.amount)) violate('live', `position ${p.mint.slice(0, 6)}: bot thinks ${p.amount}, chain has ${onChain}`);
 }
+// ---- timing per phase (Stage F). Warnings are reported, not counted as failures: a busy machine
+// alone can cause them.
+const q = (xs, f) => {
+  const a = xs.slice().sort((x, y) => x - y);
+  return a.length ? a[Math.min(a.length - 1, Math.floor(a.length * f))] : null;
+};
+const timingByPhase = [];
+for (const name of [...new Set(timing.api.map((x) => x.phase).concat(timing.lag.map((x) => x.phase)))]) {
+  const api = timing.api.filter((x) => x.phase === name).map((x) => x.ms);
+  const lag = timing.lag.filter((x) => x.phase === name).map((x) => x.ms);
+  timingByPhase.push({ phase: name, dashboard: { replies: api.length, median: q(api, 0.5), p95: q(api, 0.95), max: api.length ? Math.max(...api) : null }, eventLoop: { p95: q(lag, 0.95), max: lag.length ? Math.max(...lag) : null } });
+}
+const slowestReplies = timing.api
+  .slice()
+  .sort((a, b) => b.ms - a.ms)
+  .slice(0, 5)
+  .map((x) => ({ ms: x.ms, at: `${((x.t - T0) / 60000).toFixed(2)}m`, phase: x.phase }));
+const timingWarnings = [];
+for (const p of timingByPhase) {
+  if ((p.dashboard.p95 ?? 0) > 100) timingWarnings.push(`dashboard slow (95%) ${p.dashboard.p95} ms in "${p.phase}"`);
+  if ((p.eventLoop.max ?? 0) > 500) timingWarnings.push(`event loop delayed ${p.eventLoop.max} ms in "${p.phase}"`);
+}
+for (const p of timingByPhase) log('TIMING phase', JSON.stringify(p));
+log('TIMING slowest dashboard replies', JSON.stringify(slowestReplies));
+log('TIMING warnings', JSON.stringify(timingWarnings));
 const lat = apiLat.slice().sort((a, b) => a - b);
 const pct = (q) => lat[Math.floor(lat.length * q)] ?? null;
 const uiFirst = uiMetrics[1] ?? uiMetrics[0];
@@ -965,6 +995,7 @@ const report = {
   telegramBusiestMinute: Math.max(...tgPerMinute.values()),
   apiStateMs: { median: pct(0.5), p95: pct(0.95), max: lat[lat.length - 1] },
   eventLoopMaxLagMs: maxLag,
+  timing: { byPhase: timingByPhase, slowestDashboardReplies: slowestReplies, warnings: timingWarnings },
   botHeapMB: { start: heap[1] ?? heap[0], end: heap[heap.length - 1] },
   screen: { first: uiFirst, last: uiLast, scriptErrors: uiErrors.length, samples: uiMetrics },
   buysPerPhase: phaseBuys.map(({ name, from, buys }) => ({ name, from, buys })),

@@ -232,3 +232,21 @@ Pause tap (R3). Plan: a command log in `state.json`, in stages A–F, each revie
     before an immediate restart. Nothing is sold, each asks again, and the bot stays in practice.
   - `backlog.test.js`: a planner test where money commands dated after the start still ask.
   - All three fail without the fix and pass with it.
+
+### Stage F.2: long-test timing per phase
+
+- `test/long/grand47.mjs` reports, for each phase, dashboard reply times (median, 95th percentile,
+  worst) and the event-loop delay (95th percentile, worst), plus the 5 slowest dashboard replies
+  with time and phase. Warnings (dashboard 95th percentile over 100 ms, or event-loop delay over
+  500 ms) are reported, not counted as failures.
+- The project-folder path now works on Windows too (`fileURLToPath`).
+- `test/long/random-crash.mjs`: its report explains why the guard's process count is low (bot
+  copies killed with SIGKILL write no summary line; blocked connections and real key reads are
+  recorded the moment they happen).
+- **Results (Linux):**
+  - 6, 12 and 20 minutes: 0 problems and 0 timing warnings. All four checks passed, and every buy
+    was accounted for.
+  - Dashboard: median 2–3 ms, 95th percentile 7–9 ms, slowest single reply 15 / 26 / 48 ms.
+  - Worst event-loop delay: 24 / 20 / 69 ms.
+  - Guard: 0 outside connections. Trap: self-check passed, only Chrome's own calls to Google were
+    caught (all refused).
