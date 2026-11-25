@@ -254,7 +254,7 @@ Pause tap (R3). Plan: a command log in `state.json`, in stages A–F, each revie
 ### Stage F.3: security tests on other systems; a Windows test runner
 
 - `tools/security/test/security.test.mjs`: checks that need git or unzip are skipped only off Linux
-  and only if the tool is missing ("missing tool on this computer: git"). The Chrome trap check is
+  and only if the tool is missing ("not available on this computer: git"). The Chrome trap check is
   skipped off Linux as "Linux-specific". Each skip shows its reason. **On Linux nothing is ever
   skipped:** a new first test fails if git, unzip or Chrome is missing. The scanner, guard, trap and
   hook code is unchanged.
@@ -267,3 +267,13 @@ Pause tap (R3). Plan: a command log in `state.json`, in stages A–F, each revie
   guard record of 0 outside connections and 0 real key or `.env` reads.
 - **Checked off Linux with a simulated Windows without git:** 7 security tests ran and 8 were
   skipped, each with its reason (7 for a missing tool, 1 Linux-specific).
+
+### Stage F.3b: the git checks also need a git copy of the project
+
+- The Windows test zip is not a git repository (`git archive` leaves out `.git`). With git
+  installed, the git-based security tests would have failed with "not a git repository". They
+  now also need "a git copy of the project": off Linux they are skipped with that reason
+  ("not available on this computer: a git copy of the project"). On Linux, a missing git copy is a
+  failure, never a skip.
+- Checked with a simulated Windows that has git, in an extracted zip: 7 ran, 8 were skipped, each
+  with its reason. On Linux: 15 of 15 ran, 0 skipped.

@@ -32,15 +32,17 @@ const has = (cmd, args = ['--version']) => {
 };
 const LINUX = process.platform === 'linux';
 const TOOLS = { git: has('git'), unzip: has('unzip', ['-v']), 'google-chrome': has('google-chrome') };
-/** false if the check can run here; otherwise why not ("missing tool …" or "Linux-specific …"). */
+// The git checks also need this folder to be a git copy of the project (a zip of it is not).
+TOOLS['a git copy of the project'] = TOOLS.git && has('git', ['-C', REPO, 'rev-parse', '--git-dir']);
+/** false if the check can run here; otherwise why not ("not available on this computer: …" or "Linux-specific …"). */
 function cannotRun({ needs = [], linuxOnly = null } = {}) {
   if (LINUX) return false;
   if (linuxOnly) return `Linux-specific, can't run on ${process.platform}: ${linuxOnly}`;
   const missing = needs.filter((t) => !TOOLS[t]);
-  return missing.length ? `missing tool on this computer: ${missing.join(', ')}` : false;
+  return missing.length ? `not available on this computer: ${missing.join(', ')}` : false;
 }
-const NEEDS_GIT = { skip: cannotRun({ needs: ['git'] }) };
-const NEEDS_GIT_UNZIP = { skip: cannotRun({ needs: ['git', 'unzip'] }) };
+const NEEDS_GIT = { skip: cannotRun({ needs: ['git', 'a git copy of the project'] }) };
+const NEEDS_GIT_UNZIP = { skip: cannotRun({ needs: ['git', 'a git copy of the project', 'unzip'] }) };
 
 test('environment: which security checks can run here (on Linux all must, so a missing tool fails)', (t) => {
   t.diagnostic(`platform ${process.platform}; tools: ${Object.entries(TOOLS).map(([k, v]) => `${k} ${v ? 'yes' : 'NO'}`).join(', ')}`);

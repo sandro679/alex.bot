@@ -15,7 +15,8 @@ record is part of the summary. The summary is printed and saved to `test-results
 `.gitignore`); it contains no file paths or user names.
 
 **Skipped security tests** are listed with their reason:
-- "missing tool on this computer: git" (or unzip): the check needs that tool, which isn't installed.
+- "not available on this computer: git" (or unzip, or "a git copy of the project"): the check needs
+  it and it isn't there. A zip of the project is not a git copy, so the git checks are skipped there.
 - "Linux-specific": the Chrome network trap is written for Linux.
 
 On Linux nothing is ever skipped: a missing tool is a failure.
