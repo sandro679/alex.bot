@@ -120,3 +120,57 @@ Pause tap (R3). Plan: a command log in `state.json`, in stages A–F, each revie
     twice and gives the same result; with it on, it runs once.
   - `app.test.js` and `e2e.test.js` now check that the Yes button is one-time and bound to exactly
     the coin.
+
+### Stage D: the backlog after a start is planned before anything runs (`src/telegram.js`, `src/commands.js`, `src/index.js`)
+
+- **The plan.** On its first check of Telegram after a start, the bot takes everything that piled
+  up, plus a command that was interrupted, and decides about each item before running any of it.
+  The decisions (skipped items marked handled, the interrupted record closed, safe defaults) are
+  saved first.
+  - "Sent while the bot was off" means dated before the Telegram part started, with 2 s of slack.
+    A message sent after that is handled as usual.
+  - While further checks come back full (100 messages), they are planned the same way.
+- **Groups.** Each command or tap belongs to what it changes: buying paused, mode, one setting
+  (setting names are normalised, so `/set buy` and the buy-size buttons match), a wallet's
+  existence, a wallet's size / pause / name. **Latest choice:** in each group only the newest item
+  counts; older ones are skipped and listed as replaced.
+  - If the newest is a tap (taps are still never run from the backlog), a typed command over
+    2 minutes old, or a command needing a fresh confirmation, nothing in that group runs. You're
+    told the current state and, for pause/resume, given a button.
+- **Money commands** sent while the bot was off (`/sell ADDRESS`, `/sell all`, `/live CONFIRM`)
+  never run from the backlog. They ask again with a fresh, one-time confirmation. `/live CONFIRM`
+  shows the live checklist and never switches mode by itself.
+- **AI messages** sent while the bot was off are not run. You're told the time and asked to send
+  them again; the text is never shown. Keyboard buttons (e.g. "📊 Positions") still open their screen.
+- **Typed commands older than 2 minutes** are still not run (as in v4.7.0), and are now listed with
+  their time instead of being dropped silently.
+- **Interrupted settings commands** (`/pause`, `/resume`, `/resume NAME`, `/set`, `/size`,
+  `/rename`, `/add`, `/remove`, `/practice`) run again only if nothing newer is in their group, and
+  if they are under 2 minutes old. `/pause` and `/practice` are re-applied at any age. You're told
+  each time.
+  - **Safe default:** if an interrupted `/pause` or `/practice` meets a newer conflicting choice
+    that can't be confirmed (a tap, an old command, or one needing a fresh confirmation), the bot
+    is paused / in practice, and you're told why. A newer choice that can be run wins.
+  - Everything else interrupted (sales, `/live CONFIRM`, `/check`, AI messages, taps) is never run
+    again, as in Stages B–C.
+- **The outbox.** Restart notices (interrupted commands and sales, the backlog summary) are saved
+  in `state.telegram.outbox` before they are sent, and removed once Telegram has them.
+  - A notice Telegram refuses or can't receive is retried every 15 seconds while the bot is
+    checking Telegram, for up to 24 hours, then written to the bot log and dropped.
+  - If the bot stops after Telegram may have taken a notice, the resent copy starts with "(I may
+    have sent this already.)".
+  - Refusals because the disk can't be saved are sent directly, because they can't be stored.
+- The old "While I was off, you tapped N buttons" message is kept word for word inside the notice.
+- Unchanged: trading, the wallet, signing, Jupiter, the AI files, the dashboard, `store.js`. The
+  new data is inside the existing `telegram` field, and v4.7.0 ignores it.
+- Tests:
+  - `test/backlog.test.js` (26 new): pause/resume, practice/live, money commands and AI messages
+    from the backlog, interrupted commands (re-applied, the newer choice wins, safe default, old,
+    from the saved record alone), wallet groups, and the outbox (refused then delivered, saved
+    before a crash, older than 24 hours).
+  - Five new hard-kill tests in `test/telegram-crash.test.js`, including the outbox's "possible
+    repeat" mark.
+  - "Run twice, same result" tests for `/size`, `/resume NAME`, `/rename` and `/practice`.
+  - The 3 pending Stage D tests are no longer pending.
+  - Test kit: the fake Telegram can answer with an error; the crash kit can let Telegram take a
+    message just before the bot dies.

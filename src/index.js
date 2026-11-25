@@ -108,6 +108,12 @@ export async function startBot(config, { log = makeLogger() } = {}) {
   tg.cmdLog = new CommandLog(store);
   tg.riskOf = riskOf;
   tg.describeInterrupted = (o) => commands.describeInterrupted(o); // after a restart: what happened to each coin of a sale
+  // Stage D: the backlog after a start is planned before anything runs (latest choice, fresh confirmations).
+  tg.isRerunnable = (cmd) => commands.isRerunnable(cmd);
+  tg.planBacklog = (items, opts) => commands.planBacklog(items, opts);
+  tg.applySafeDefault = (group) => commands.applySafeDefault(group);
+  tg.askFresh = (cmd, args) => commands.askFresh(cmd, args);
+  tg.describeBacklog = (plan) => commands.describeBacklog(plan);
 
   stream.setAddresses([...watch.keys()]);
   stream.start();

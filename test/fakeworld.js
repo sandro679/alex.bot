@@ -21,7 +21,7 @@ export async function createFakeWorld({ token = 'TOKEN', ownerId = 4242 } = {}) 
     updates: [], // not yet confirmed by the bot (see getUpdates below)
     nextUpdateId: 1,
     getUpdatesCalls: [], // { at, offset }
-    intercept: null, // test hook: async (area, method, body) => 'drop' to never answer this request
+    intercept: null, // test hook: async (area, method, body) => 'drop' (never answer) or { status, body } (answer with that)
     nextMessageId: 1,
     subs: new Map(), // subscription id -> address
     ws: null,
@@ -81,7 +81,9 @@ export async function createFakeWorld({ token = 'TOKEN', ownerId = 4242 } = {}) 
       const body = await readBody(req);
       if (tg[1] !== w.token) return json({ ok: false, description: 'Unauthorized' }, 401);
       const method = tg[2];
-      if ((await w.intercept?.('telegram', method, body)) === 'drop') return req.socket.destroy();
+      const hooked = await w.intercept?.('telegram', method, body);
+      if (hooked === 'drop') return req.socket.destroy();
+      if (hooked?.status) return json(hooked.body, hooked.status);
       if (method === 'getMe') return json({ ok: true, result: { id: 1, is_bot: true, username: 'alex_test_bot' } });
       if (method === 'sendMessage') {
         const id = w.nextMessageId++;

@@ -223,7 +223,7 @@ async function replay(cmdText, cmdName, { positions = 0, before = null, noLog = 
 }
 function snapshot(w) {
   const t = w.trader();
-  return { mode: t.mode, paused: t.state.paused, buySol: t.settings().buySol, wallets: Object.values(t.state.wallets).map((x) => x.name).sort(), open: t.positionsList('practice').map((p) => p.symbol).sort(), sells: t.state.stats.practice.sells };
+  return { mode: t.mode, paused: t.state.paused, buySol: t.settings().buySol, wallets: Object.values(t.state.wallets).map((x) => `${x.name}|${x.buySol ?? ''}|${x.paused ? 'paused' : ''}`).sort(), open: t.positionsList('practice').map((p) => p.symbol).sort(), sells: t.state.stats.practice.sells };
 }
 
 for (const [label, text, name, opts] of [
@@ -234,11 +234,23 @@ for (const [label, text, name, opts] of [
   ['/add (same wallet twice)', null, 'add', {}],
   ['/remove', null, 'remove', {}],
   ['/live CONFIRM (empty bot wallet)', '/live CONFIRM', 'live', {}],
+  // Stage D: these may run again after an interruption, so they must be safe to run twice too.
+  ['/size king 0.2', '/size king 0.2', 'size', { king: true }],
+  ['/resume king (one paused wallet)', '/resume king', 'resume', { king: 'paused' }],
+  ['/rename king queen', '/rename king queen', 'rename', { king: true }],
+  ['/practice', '/practice', 'practice', {}],
 ]) {
   const setup = () => {
     const addr = randomAddress();
     const cmdText = text ?? (name === 'add' ? `/add ${addr} king` : '/remove king');
-    const before = name === 'remove' ? async (w) => { await w.trader().addWallet(addr, 'king'); } : opts.before;
+    const before =
+      name === 'remove' || opts.king
+        ? async (w) => {
+            await w.trader().addWallet(addr, 'king');
+            if (opts.king === 'paused') w.trader().state.wallets[addr].paused = true;
+            if (opts.before) await opts.before(w);
+          }
+        : opts.before;
     return { cmdText, before };
   };
   // The command itself: really run twice (command log off), the result equals running it once.
@@ -333,7 +345,7 @@ test('PROTECTION: /resume then Pause sent one poll apart, then a crash: after re
 
 // ------------------------------------------------------------------ never silently discard (Stage D)
 
-test('REQUIRED (Stage D): a typed command older than 2 minutes is not run, and you are told which one', { todo: 'old-command notice: Stage D' }, async () => {
+test('REQUIRED (Stage D): a typed command older than 2 minutes is not run, and you are told which one', async () => {
   const w = await setupWorld({ positions: 1 });
   try {
     w.tg.say('/sell 1', 130); // sent while the bot was off, more than 2 minutes before it started

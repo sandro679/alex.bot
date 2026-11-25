@@ -14,6 +14,9 @@ const escHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').re
 
 const LOG_KEEP_MS = 24 * 60 * 60 * 1000; // Telegram keeps undelivered updates for up to 24 hours
 const LOG_KEEP_MAX = 500;
+const OUTBOX_KEEP_MS = 24 * 60 * 60 * 1000; // a notice that can't be delivered for a day is logged and dropped
+const OUTBOX_RETRY_MS = 15_000;
+const BATCH = 100; // getUpdates returns at most 100 updates; a full batch means more may be waiting
 
 /** The identity of an update besides its number: chat + message for a typed message, the tap's own id for a tap. */
 export function updateIdentity(u) {
@@ -95,6 +98,12 @@ export class CommandLog {
     this.prune();
     this.store.saveNow(); // may throw; the caller logs it
   }
+}
+
+/** An update-like object for a command known only from its log record (Telegram no longer has it). */
+function recordUpdate(o) {
+  const [, chat, message] = String(o.k ?? '').split(':');
+  return { update_id: o.u, message: { message_id: Number(message), chat: { id: Number(chat) }, date: Math.floor(o.at / 1000) } };
 }
 
 /** How the bot names a command in a message to you (HTML). */
@@ -232,6 +241,7 @@ export class Telegram {
 
   async start() {
     this.running = true;
+    this.startedAt = Date.now(); // messages dated before this were sent while the bot was off
     try {
       this.me = await this.api('getMe');
       this.log.info(`Telegram bot @${this.me.username} is ready`);
@@ -250,8 +260,9 @@ export class Telegram {
   async loop() {
     while (this.running) {
       try {
-        // The first call (timeout 0) only collects what piled up while the bot was off.
-        const backlog = !this.polledOnce;
+        // The first call (timeout 0) only collects what piled up while the bot was off (and the next
+        // ones too, while they come back full).
+        const backlog = !this.polledOnce || Boolean(this.backlogContinues);
         const updates = await this.api('getUpdates', { offset: this.offset, timeout: backlog ? 0 : 50, allowed_updates: ['message', 'callback_query'] }, 65_000);
         this.lastPollOkAt = Date.now();
         this.lastPollError = null;
@@ -260,6 +271,14 @@ export class Telegram {
         if (this.conflictAt && Date.now() - this.conflictAt > (this.conflictClearMs ?? 90_000)) {
           this.conflictAt = null;
           this.onConflictEnd?.();
+        }
+        if (backlog && this.cmdLog && this.planBacklog) {
+          // Stage D: plan everything that piled up (plus an interrupted command) before running any of it.
+          await this.handleBacklog(updates).catch((e) => this.log.error(`backlog: ${e.stack || e.message}`));
+          this.polledOnce = true;
+          this.backlogContinues = updates.length >= BATCH;
+          await this.flushOutbox();
+          continue;
         }
         let skippedTaps = 0;
         for (const u of updates) {
@@ -278,8 +297,10 @@ export class Telegram {
           }
           await this.handleUpdate(u).catch((e) => this.log.error(`command failed: ${e.stack || e.message}`));
         }
+        if (this.cmdLog?.data.outbox?.length && Date.now() >= (this.outboxRetryAt ?? 0)) await this.flushOutbox();
         if (backlog) {
           this.polledOnce = true;
+          this.backlogContinues = updates.length >= BATCH;
           if (skippedTaps && this.ownerId) {
             await this.send(`⏸ While I was off, you tapped ${skippedTaps} button${skippedTaps === 1 ? '' : 's'}. To be safe I didn't run ${skippedTaps === 1 ? 'it' : 'them'} now. Tap again if you still want ${skippedTaps === 1 ? 'it' : 'them'}.`).catch(() => {});
           }
@@ -310,6 +331,12 @@ export class Telegram {
     L.prune();
     const o = L.data.open;
     if (!o) return;
+    // A typed settings command that may run again (commands.js) waits for the backlog plan, which
+    // checks it against anything newer for the same thing.
+    if (o.risk !== 'view' && o.type === 'typed' && this.planBacklog && this.isRerunnable?.(o.cmd)) {
+      this.pendingInterrupted = o;
+      return;
+    }
     L.data.open = null;
     // A plain view is left for Telegram to deliver again; anything else is marked handled.
     if (o.risk !== 'view') L.data.handled.push({ u: o.u, k: o.k, at: L.now() });
@@ -328,10 +355,148 @@ export class Telegram {
     } catch (e) {
       this.log.error(`restart report: ${e.message}`);
     }
-    if (report) return this.send(report.text, { replyMarkup: report.markup ?? null }).catch(() => {});
-    await this.send(
-      `⚠️ I restarted while I was ${commandLabel(o).running}. It may or may not have finished, so I didn't do it again.\nCheck with /status or /positions, and send it again if you still want it.`,
-    ).catch(() => {});
+    if (report) return this.queueNotice(report);
+    this.queueNotice({
+      text: `⚠️ I restarted while I was ${commandLabel(o).running}. It may or may not have finished, so I didn't do it again.\nCheck with /status or /positions, and send it again if you still want it.`,
+    });
+  }
+
+  // ---------------------------------------------------------------- the backlog after a start (Stage D)
+
+  /**
+   * Everything that piled up while the bot was off, plus a command that was interrupted, is planned
+   * together (commands.js planBacklog: latest choice per thing changed, fresh confirmation for money
+   * commands, AI messages not run, taps never run). The decisions are saved before anything runs.
+   */
+  async handleBacklog(updates) {
+    const L = this.cmdLog;
+    const items = [];
+    for (const u of updates) {
+      this.offset = u.update_id + 1;
+      if (L.isHandled(u)) {
+        this.log.info(`Skipped Telegram update ${u.update_id}: it was already handled before a restart`);
+        continue;
+      }
+      const item = this.ownerItem(u);
+      if (item) items.push(item);
+      else await this.handleUpdate(u).catch((e) => this.log.error(`command failed: ${e.stack || e.message}`)); // not the owner's
+    }
+    // The interrupted command: from the backlog if Telegram delivered it again, else from its record.
+    const o = this.pendingInterrupted;
+    this.pendingInterrupted = null;
+    if (o) {
+      const again = items.find((i) => i.update.update_id === o.u && updateIdentity(i.update) === o.k);
+      if (again) again.interrupted = o;
+      else items.unshift({ update: recordUpdate(o), type: 'typed', cmd: o.cmd, args: o.args ?? [], at: o.at, interrupted: o });
+    }
+    if (!items.length) return;
+    items.sort((a, b) => a.update.update_id - b.update.update_id);
+    const plan = this.planBacklog(items, { now: Date.now(), startedAt: this.startedAt ?? Date.now() });
+    // Save the decisions first: skipped items are handled; the interrupted record is closed.
+    for (const it of items) if (it.decision.action === 'skip' || it.type === 'tap') L.remember(it.update);
+    if (o) L.data.open = null;
+    for (const g of plan.safeDefaults) this.applySafeDefault?.(g);
+    try {
+      L.prune();
+      L.store.saveNow();
+    } catch (e) {
+      this.log.error(`could not save the backlog plan: ${e.message}`);
+      await this.send("⚠️ I couldn't save to disk, so I didn't run anything you sent while I was off. Check that the disk isn't full, then send it again.").catch(() => {});
+      return;
+    }
+    for (const it of items) {
+      if (it.type === 'tap') {
+        await this.api('answerCallbackQuery', { callback_query_id: it.update.callback_query.id, text: 'I was off when you tapped this. Tap again if you still want it.' }).catch(() => {});
+        continue;
+      }
+      const run = it.decision.action === 'run' ? () => this.onCommand?.(it.cmd, it.args, it.update.message) : it.decision.action === 'ask' ? () => this.askFresh?.(it.cmd, it.args) : null;
+      if (!run) continue;
+      await this.runLogged(it.update, { type: 'typed', cmd: it.cmd, args: it.args }, run).catch((e) => this.log.error(`command failed: ${e.stack || e.message}`));
+    }
+    const notice = this.describeBacklog?.(plan);
+    if (notice) this.queueNotice(notice);
+  }
+
+  /** The owner's typed command or tap in a backlog update, or null (someone else, or nothing to run). */
+  ownerItem(u) {
+    if (!this.ownerId) return null;
+    const cq = u.callback_query;
+    if (cq) return String(cq.from?.id) === this.ownerId ? { update: u, type: 'tap', cmd: String(cq.data ?? ''), args: [] } : null;
+    const msg = u.message;
+    if (!msg?.text || !msg.from || String(msg.from.id) !== this.ownerId) return null;
+    const text = msg.text.trim();
+    const at = msg.date * 1000;
+    if (!text.startsWith('/')) return { update: u, type: 'typed', cmd: 'text', args: [text], at };
+    const [head, ...args] = text.split(/\s+/);
+    return { update: u, type: 'typed', cmd: head.slice(1).split('@')[0].toLowerCase(), args, at };
+  }
+
+  // ---------------------------------------------------------------- the outbox (Stage D)
+  // Notices about restarts are saved before they are sent and removed once Telegram has them, so a
+  // restart never loses one. If the bot stops after Telegram took a notice but before it was removed,
+  // it is sent again, marked "(I may have sent this already.)".
+
+  queueNotice({ text, markup = null }) {
+    const L = this.cmdLog;
+    if (!L || !this.ownerId) return this.send(text, { replyMarkup: markup }).catch(() => {});
+    const d = L.data;
+    if (!Array.isArray(d.outbox)) d.outbox = [];
+    d.outbox.push({ text, ...(markup ? { markup } : {}), at: L.now(), uncertain: false });
+    try {
+      L.store.saveNow();
+    } catch (e) {
+      this.log.error(`could not save a notice: ${e.message}`);
+    }
+    return this.flushOutbox();
+  }
+
+  async flushOutbox() {
+    const L = this.cmdLog;
+    if (!L || this.flushing || !this.ownerId) return;
+    this.flushing = true;
+    const save = () => {
+      try {
+        L.store.saveNow();
+      } catch (e) {
+        this.log.error(`could not save the outbox: ${e.message}`);
+      }
+    };
+    try {
+      for (;;) {
+        const d = L.data;
+        const item = Array.isArray(d.outbox) ? d.outbox[0] : null;
+        if (!item) break;
+        if (L.now() - item.at > OUTBOX_KEEP_MS) {
+          this.log.warn(`A notice could not be delivered for 24 hours and was dropped: ${String(item.text).replace(/<[^>]+>/g, '').slice(0, 200)}`);
+          d.outbox.shift();
+          save();
+          continue;
+        }
+        const text = `${item.uncertain ? '<i>(I may have sent this already.)</i>\n' : ''}${item.text}`;
+        item.uncertain = true; // until Telegram confirms: if the bot stops now, the resend is marked
+        save();
+        let ok = false;
+        try {
+          await this.api('sendMessage', { chat_id: this.ownerId, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...(item.markup ? { reply_markup: item.markup } : {}) });
+          ok = true;
+        } catch (e) {
+          if (e.status === 400) {
+            ok = await this.api('sendMessage', { chat_id: this.ownerId, text: text.replace(/<[^>]+>/g, ''), ...(item.markup ? { reply_markup: item.markup } : {}) }).then(() => true, () => false);
+          } else if (e.status) item.uncertain = false; // Telegram answered with an error: it was not delivered
+          if (!ok) this.log.warn(`Notice not delivered yet (will retry): ${e.message}`);
+        }
+        if (ok) {
+          d.outbox.shift();
+          save();
+          continue;
+        }
+        save();
+        this.outboxRetryAt = Date.now() + OUTBOX_RETRY_MS;
+        break;
+      }
+    } finally {
+      this.flushing = false;
+    }
   }
 
   /** Runs one command with the command log around it (see CommandLog). */

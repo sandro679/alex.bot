@@ -45,6 +45,8 @@ export async function crashWorld({ positions = 0, ai = null, paused = false, fai
     const r = rule;
     rule = null;
     kills.push({ area, method, signal: r.signal, at: Date.now() });
+    // deliverFirst: Telegram takes the message (it shows up in the chat), but the bot dies before it hears back.
+    if (r.deliverFirst && method === 'sendMessage') world.sent.push({ id: world.nextMessageId++, chatId: body.chat_id, text: body.text, markup: body.reply_markup ?? null });
     child.kill(r.signal);
     exited.then(() => r.resolve());
     return 'drop'; // this request is never answered
@@ -77,13 +79,13 @@ export async function crashWorld({ positions = 0, ai = null, paused = false, fai
       return child.pid;
     },
     /** Kill (SIGKILL by default) just before the fake world answers the first request matching `when`. */
-    killWhen(when, { signal = 'SIGKILL', timeoutMs = 15_000 } = {}) {
+    killWhen(when, { signal = 'SIGKILL', timeoutMs = 15_000, deliverFirst = false } = {}) {
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           rule = null;
           reject(new Error(`the kill point was never reached within ${timeoutMs} ms`));
         }, timeoutMs);
-        rule = { when, signal, resolve: () => (clearTimeout(timer), resolve()) };
+        rule = { when, signal, deliverFirst, resolve: () => (clearTimeout(timer), resolve()) };
       });
     },
     /** Stop the copy like closing the window (SIGTERM: save and stop). */

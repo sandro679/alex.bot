@@ -49,6 +49,12 @@ const coinOf = (p) => ({ mint: p.mint, ...(p.symbol ? { symbol: p.symbol } : {})
 const coinName = (c) => `${c.symbol ? `$${esc(c.symbol)}` : 'a coin'} (<code>${short(c.mint)}</code>)`;
 const coinNames = (coins) => coins.map(coinName).join(', ');
 
+// Stage D: what may run again after an interruption, and what only reduces risk.
+const RERUNNABLE = new Set(['pause', 'resume', 'set', 'size', 'rename', 'add', 'remove', 'practice']);
+const SAFETY = { pause: 'paused', practice: 'mode' }; // re-applied after an interruption even when old
+const FRESH_MS = 120_000; // typed commands older than this, sent while the bot was off, are not run
+const TAP_LABELS = { 'pause:1': '⏸ Pause buys', 'pause:0': '▶️ Resume buys', 'mode:p': '🧪 Back to practice', 'live!': '✅ Yes, use real money' };
+
 /** 'view' if the command only shows something, otherwise 'action'. type: 'typed' | 'tap'. */
 export function riskOf(type, cmd, args = []) {
   if (type === 'tap') return VIEW_TAPS.has(String(cmd).split(':')[0]) ? 'view' : 'action';
@@ -644,6 +650,179 @@ export class Commands {
       `Sell ${coinName(coin)}?\nThat's ${where}.${mode === 'live' ? '\n💰 <b>Live mode: real money.</b>' : ''}`,
       inline([[btn(`✅ Yes, sell ${coin.symbol ? `$${coin.symbol}` : 'it'}`.slice(0, 60), `sc!:${id}`), btn('✖ No', `sc-:${id}`)]]),
     );
+  }
+
+  // ------------------------------------------------------------ the backlog after a start (Stage D)
+
+  /** Typed commands that may run again after an interruption (each has a "run twice, same result" test). */
+  isRerunnable(cmd) {
+    return RERUNNABLE.has(cmd);
+  }
+
+  /** What a command changes: commands in the same group decide the same thing. null = nothing shared. */
+  groupOf({ type, cmd, args = [] }) {
+    const t = this.trader;
+    const wallet = (q) => t.findWallet(String(q ?? '').trim()) ?? `name:${String(q ?? '').trim().toLowerCase()}`;
+    const setting = (name) => `setting:${SETTINGS[String(name ?? '').toLowerCase()]?.key ?? String(name ?? '').toLowerCase()}`;
+    if (type === 'tap') {
+      const [k, ...r] = cmd.split(':');
+      if (k === 'pause') return 'paused';
+      if (k === 'mode' || k === 'live!') return 'mode';
+      if (k === 'set') return setting(r[0]);
+      if (k === 'add' || k === 'rm!') return `wallet:${r[0]}`;
+      if (k === 'wr!') return `wallet-paused:${r[0]}`;
+      return null;
+    }
+    switch (cmd) {
+      case 'pause':
+        return 'paused';
+      case 'resume':
+        return args.length ? `wallet-paused:${wallet(args.join(' '))}` : 'paused';
+      case 'practice':
+        return 'mode';
+      case 'live':
+        return String(args[0] ?? '').toUpperCase() === 'CONFIRM' ? 'mode' : null;
+      case 'set':
+        return args[0] ? setting(args[0]) : null;
+      case 'size':
+        return args.length >= 2 ? `wallet-size:${wallet(args.slice(0, -1).join(' '))}` : null;
+      case 'rename':
+        return args[0] ? `wallet-name:${wallet(args[0])}` : null;
+      case 'add':
+        return args[0] ? `wallet:${args[0]}` : null;
+      case 'remove':
+        return args.length ? `wallet:${wallet(args.join(' '))}` : null;
+      default:
+        return null;
+    }
+  }
+
+  /** A typed command that would sell or go live at once (from the backlog it asks again instead). */
+  isMoneyCommand({ cmd, args = [] }) {
+    if (cmd === 'live') return String(args[0] ?? '').toUpperCase() === 'CONFIRM';
+    if (cmd !== 'sell') return false;
+    const a = [...args];
+    if (MODES.includes(String(a[0] ?? '').toLowerCase())) a.shift();
+    return String(a[0] ?? '').toLowerCase() === 'all' || isAddress(String(a[0] ?? ''));
+  }
+
+  /**
+   * The plan for everything that piled up while the bot was off (items in Telegram order; one may be
+   * an interrupted command). Each item gets { action: 'run' | 'ask' | 'skip', reason, by }.
+   * - Taps are never run. AI messages are not run. Typed commands older than 2 minutes are not run.
+   * - Money commands (/sell ADDRESS, /sell all, /live CONFIRM) ask again with a fresh confirmation.
+   * - Latest choice: in each group only the newest item counts; older ones are replaced by it.
+   * - An interrupted settings command runs again only if nothing newer is in its group (and it's
+   *   under 2 minutes old, except /pause and /practice). If something newer is in its group but can't
+   *   be run or confirmed, an interrupted /pause or /practice is applied anyway (safe default).
+   */
+  planBacklog(items, { now = this.trader.now(), startedAt = now } = {}) {
+    const plan = { items, safeDefaults: [], unverified: [] };
+    for (const it of items) {
+      it.group = this.groupOf(it);
+      it.view = riskOf(it.type, it.cmd, it.args) === 'view';
+      it.ai = it.type === 'typed' && it.cmd === 'text' && !it.view;
+      it.fresh = it.type === 'typed' && it.at != null && now - it.at <= FRESH_MS;
+      // Sent while the bot was off (Telegram's time is in whole seconds; 2 s of slack for the clocks).
+      // A message sent after the bot started listening is handled as usual.
+      it.whileOff = it.type === 'tap' || it.at == null || it.at < startedAt - 2000;
+      if (it.type === 'tap') it.decision = { action: 'skip', reason: 'tap' };
+      else if (it.interrupted) {
+        it.decision = !RERUNNABLE.has(it.cmd) ? { action: 'skip', reason: 'interrupted' } : SAFETY[it.cmd] || it.fresh ? { action: 'run', reason: 'rerun' } : { action: 'skip', reason: 'old-interrupted' };
+      } else if (it.ai && it.whileOff) it.decision = { action: 'skip', reason: 'ai' };
+      else if (!it.fresh) it.decision = { action: 'skip', reason: 'old' };
+      else if (this.isMoneyCommand(it) && it.whileOff) it.decision = { action: 'ask', reason: 'fresh-confirm' };
+      else it.decision = { action: 'run' };
+    }
+    const groups = new Map();
+    for (const it of items) if (it.group) groups.set(it.group, [...(groups.get(it.group) ?? []), it]);
+    for (const [group, list] of groups) {
+      const latest = list[list.length - 1];
+      for (const it of list.slice(0, -1)) {
+        const had = it.decision;
+        it.decision = { action: 'skip', reason: 'replaced', by: latest, had: had.reason };
+      }
+      if (latest.decision.action === 'run') continue; // the newest choice is confirmed: it wins
+      const safety = list.find((x) => x.interrupted && SAFETY[x.cmd] === group);
+      if (safety && safety !== latest) {
+        plan.safeDefaults.push(group);
+        safety.decision = { action: 'skip', reason: 'safe-default', by: latest };
+      } else plan.unverified.push({ group, latest });
+    }
+    return plan;
+  }
+
+  /** Applies the safe state for a group: buying paused, or practice mode. */
+  applySafeDefault(group) {
+    const t = this.trader;
+    if (group === 'paused' && !t.state.paused) t.setPaused(true);
+    if (group === 'mode' && t.mode !== 'practice') t.setMode('practice');
+  }
+
+  /** A money command from the backlog: asks again with a fresh, one-time confirmation. Never sells or switches by itself. */
+  async askFresh(cmd, args = []) {
+    const t = this.trader;
+    if (cmd === 'live') {
+      await this.reply("🔐 You sent <code>/live CONFIRM</code> while I was off, so I didn't switch to live. If you still want it, confirm again here:");
+      return this.show(this.liveView());
+    }
+    const a = [...args];
+    let mode = t.mode;
+    if (MODES.includes(String(a[0] ?? '').toLowerCase())) mode = a.shift().toLowerCase();
+    const list = t.positionsList(mode);
+    if (String(a[0] ?? '').toLowerCase() === 'all') {
+      if (!list.length) return this.reply(`You sent <code>/sell all</code> while I was off. There are no open ${mode} positions now, so nothing was sold.`);
+      const coins = list.map(coinOf);
+      const id = this.createConfirm({ mode, coins, all: true, where: 'n' });
+      return this.reply(
+        `🔐 You sent <code>/sell all</code> while I was off, so I haven't sold anything. Sell these ${coins.length}?\n${coins.map((c) => `• ${coinName(c)}`).join('\n')}\n<i>Only these. A coin bought after this message is not included.</i>`,
+        inline([[btn(`✅ Yes, sell these ${coins.length}`, `sc!:${id}`), btn('✖ No', `sc-:${id}`)]]),
+      );
+    }
+    const pos = list.find((p) => p.mint === a[0]);
+    if (!pos) return this.reply(`You sent <code>/sell</code> for ${coinName(this.knownCoin(a[0]))} while I was off. It's no longer open, so I didn't sell anything.`);
+    await this.reply("🔐 You sent this sale while I was off, so I haven't sold anything yet.");
+    return this.askToSell(mode, coinOf(pos), 'the coin you asked to sell while I was off');
+  }
+
+  /** The notice after the backlog: what ran, what didn't and why, and the state now. null if nothing to say. */
+  describeBacklog(plan) {
+    const t = this.trader;
+    const hhmm = (ms) => new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: t.timezone }).format(ms);
+    const label = (it) => {
+      if (it.type === 'tap') return TAP_LABELS[it.cmd] ?? (it.cmd.startsWith('set:') ? 'a settings button' : 'a button');
+      const when = it.at != null ? ` (${hhmm(it.at)})` : '';
+      if (it.cmd === 'text') return `${it.ai ? 'a message to the AI' : 'a message'}${when}`; // never the text itself
+      return `<code>/${esc(it.cmd)}${it.args?.length ? ` ${esc(it.args.join(' '))}` : ''}</code>${when}`;
+    };
+    const why = (it) => (it.type === 'tap' ? 'it was a button tapped while I was off' : it.decision.action === 'ask' ? 'it needs a fresh confirmation' : 'it was sent more than 2 minutes before I started');
+    const lines = [];
+    const of = (reason) => plan.items.filter((it) => it.decision.reason === reason);
+    for (const it of of('rerun')) lines.push(`♻️ I restarted while running ${label(it)}, so I ran it again.`);
+    for (const it of of('safe-default')) {
+      const safe = it.group === 'paused' ? 'buying is ⏸ paused' : 'the bot is in 🧪 practice mode';
+      lines.push(`🛡 I restarted while running ${label(it)}. You chose ${label(it.decision.by)} after it, but I can't confirm that (${why(it.decision.by)}), so to be safe ${safe}.`);
+    }
+    for (const it of of('old-interrupted')) lines.push(`⏭ I restarted while running ${label(it)}. It's more than 2 minutes old, so I didn't run it again.`);
+    const replaced = of('replaced');
+    if (replaced.length) lines.push(`⏭ Not run, because you chose something newer for the same thing:\n${replaced.map((it) => `• ${label(it)} → ${label(it.decision.by)}`).join('\n')}`);
+    const old = of('old');
+    if (old.length) lines.push(`⏭ I didn't run these, because you sent them more than 2 minutes before I started: ${old.map(label).join(', ')}.`);
+    const ai = of('ai');
+    if (ai.length) lines.push(`💬 I didn't answer ${ai.length === 1 ? `your message from ${hhmm(ai[0].at)}` : `your ${ai.length} messages from ${ai.map((it) => hhmm(it.at)).join(', ')}`}: ${ai.length === 1 ? 'it was' : 'they were'} sent while I was off. Send ${ai.length === 1 ? 'it' : 'them'} again if you still want an answer.`);
+    const asked = of('fresh-confirm');
+    if (asked.length) lines.push(`🔐 You sent ${asked.map(label).join(', ')} while I was off. I didn't do it: I've asked you to confirm again.`);
+    const taps = plan.items.filter((it) => it.type === 'tap').length;
+    if (taps) lines.push(`⏸ While I was off, you tapped ${taps} button${taps === 1 ? '' : 's'}. To be safe I didn't run ${taps === 1 ? 'it' : 'them'} now. Tap again if you still want ${taps === 1 ? 'it' : 'them'}.`);
+    if (!lines.length) return null;
+    const touched = new Set(plan.items.map((it) => it.group));
+    const rows = [];
+    if (touched.has('paused') || touched.has('mode')) {
+      lines.push(`Now: buys ${t.state.paused ? '⏸ paused' : '▶️ on'} · ${modeLabel(t.mode)}.`);
+      const pausedOpen = plan.unverified.some((u) => u.group === 'paused') || plan.safeDefaults.includes('paused');
+      if (pausedOpen) rows.push([t.state.paused ? btn('▶️ Resume buys', 'pause:0') : btn('⏸ Pause buys', 'pause:1')]);
+    }
+    return { text: lines.join('\n\n'), markup: rows.length ? inline(rows) : null };
   }
 
   /** A coin that may be closed already: its symbol from the trade history, if known. */

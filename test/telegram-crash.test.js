@@ -213,7 +213,7 @@ test('if the bot cannot save, a view (/status) is still shown', async () => {
 
 // ------------------------------------------------------------------ messages sent while the bot was off
 
-test('bot off: /resume typed, then Pause tapped: the earlier /resume is not run, and you are asked', { todo: 'Stage D' }, async () => {
+test('bot off: /resume typed, then Pause tapped: the earlier /resume is not run, and you are asked', async () => {
   await withWorld({ paused: true }, async (k) => {
     k.world.say('/resume');
     k.world.tap('pause:1', 1);
@@ -225,7 +225,7 @@ test('bot off: /resume typed, then Pause tapped: the earlier /resume is not run,
   });
 });
 
-test('bot off: /live CONFIRM typed, then "Back to practice" tapped: /live CONFIRM is not run', { todo: 'Stage D' }, async () => {
+test('bot off: /live CONFIRM typed, then "Back to practice" tapped: /live CONFIRM is not run', async () => {
   await withWorld({}, async (k) => {
     k.world.say('/live CONFIRM');
     k.world.tap('mode:p', 1);
@@ -361,5 +361,80 @@ test('window closed (save and stop) at "⏳ Selling…": not sold again; the rep
     assert.deepEqual(sellTaps(k), [1]);
     assert.deepEqual(k.openCoins(), ['COIN1', 'COIN2']);
     assert.ok(reported(k, 'COIN1', 'still open'));
+  });
+});
+
+// ------------------------------------------------------------------ Stage D: interrupted safety commands, the outbox
+
+test('interrupted /pause (killed at its reply), nothing newer → after the restart it is re-applied: paused, and you are told', async () => {
+  await withWorld({}, async (k) => {
+    await k.start();
+    const kill = k.killWhen(sends(/Status/));
+    k.world.say('/pause');
+    await kill;
+    await k.start();
+    await waitFor(() => k.state().paused === true, { what: 'paused' });
+    await sleep(SETTLE);
+    assert.ok(k.sent(/I restarted while running <code>\/pause<\/code> \(\d\d:\d\d\), so I ran it again/).length);
+  });
+});
+
+test('interrupted /pause, then /resume sent while the bot was down → the newer choice wins: buying', async () => {
+  await withWorld({}, async (k) => {
+    await k.start();
+    const kill = k.killWhen(sends(/Status/));
+    k.world.say('/pause');
+    await kill;
+    k.world.say('/resume');
+    await k.start();
+    await sleep(SETTLE);
+    assert.equal(k.state().paused, false);
+    assert.deepEqual(runsOf(k, 'pause'), [1], '/pause not run again');
+    assert.deepEqual(runsOf(k, 'resume'), [2]);
+  });
+});
+
+test('interrupted /pause, then Resume tapped while the bot was down → to be safe, paused, and you are told why', async () => {
+  await withWorld({}, async (k) => {
+    await k.start();
+    const kill = k.killWhen(sends(/Status/));
+    k.world.say('/pause');
+    await kill;
+    k.world.tap('pause:0', 1);
+    await k.start();
+    await sleep(SETTLE);
+    assert.equal(k.state().paused, true);
+    assert.ok(k.sent(/You chose ▶️ Resume buys after it, but I can't confirm that/).length);
+  });
+});
+
+test('outbox: the bot dies after Telegram took a notice but before it was marked sent → sent again, marked as a possible repeat', async () => {
+  await withWorld({ paused: true }, async (k) => {
+    k.world.say('/resume');
+    k.world.tap('pause:1', 1);
+    const kill = k.killWhen(sends(/While I was off, you tapped/), { deliverFirst: true });
+    await k.start().catch(() => {}); // it may die before it reports itself ready
+    await kill;
+    await k.start();
+    await waitFor(() => k.sent(/While I was off, you tapped/).length === 2, { what: 'sent again' });
+    const [first, again] = k.sent(/While I was off, you tapped/);
+    assert.doesNotMatch(first.text, /may have sent this already/);
+    assert.match(again.text, /^<i>\(I may have sent this already.\)<\/i>\n/);
+    assert.equal(k.state().paused, true, 'the plan was not run a second time');
+    assert.deepEqual(runsOf(k, 'resume'), []);
+  });
+});
+
+test('outbox: the bot dies before Telegram got the notice → it is delivered after the restart (marked, as the bot cannot know)', async () => {
+  await withWorld({ paused: true }, async (k) => {
+    k.world.say('/resume');
+    k.world.tap('pause:1', 1);
+    const kill = k.killWhen(sends(/While I was off, you tapped/));
+    await k.start().catch(() => {});
+    await kill;
+    assert.equal(k.sent(/While I was off, you tapped/).length, 0, 'not delivered before the crash');
+    await k.start();
+    await waitFor(() => k.sent(/While I was off, you tapped/).length === 1, { what: 'delivered after the restart' });
+    assert.match(k.sent(/While I was off, you tapped/)[0].text, /may have sent this already/);
   });
 });
