@@ -61,7 +61,8 @@ function cloneWithHook() {
   git(dir, 'config', 'user.name', 'test');
   git(dir, 'config', 'user.email', 'test@example.invalid');
   git(dir, 'add', '-A');
-  git(dir, 'commit', '-q', '-m', 'working copy of the security tools');
+  // --allow-empty: once the tools are committed, the clone already has them and nothing changes
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'working copy of the security tools');
   return dir;
 }
 function tryCommit(dir, msg) {
