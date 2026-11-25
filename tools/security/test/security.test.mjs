@@ -18,6 +18,35 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 const git = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
+// ---- what this computer can run (Stage F)
+// Some checks need git or unzip, and the Chrome trap is written for Linux. Off Linux (e.g. on a
+// Windows PC) such a check is skipped, with the reason shown. On Linux nothing is ever skipped:
+// a missing tool is a failure.
+const has = (cmd, args = ['--version']) => {
+  try {
+    execFileSync(cmd, args, { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+};
+const LINUX = process.platform === 'linux';
+const TOOLS = { git: has('git'), unzip: has('unzip', ['-v']), 'google-chrome': has('google-chrome') };
+/** false if the check can run here; otherwise why not ("missing tool …" or "Linux-specific …"). */
+function cannotRun({ needs = [], linuxOnly = null } = {}) {
+  if (LINUX) return false;
+  if (linuxOnly) return `Linux-specific, can't run on ${process.platform}: ${linuxOnly}`;
+  const missing = needs.filter((t) => !TOOLS[t]);
+  return missing.length ? `missing tool on this computer: ${missing.join(', ')}` : false;
+}
+const NEEDS_GIT = { skip: cannotRun({ needs: ['git'] }) };
+const NEEDS_GIT_UNZIP = { skip: cannotRun({ needs: ['git', 'unzip'] }) };
+
+test('environment: which security checks can run here (on Linux all must, so a missing tool fails)', (t) => {
+  t.diagnostic(`platform ${process.platform}; tools: ${Object.entries(TOOLS).map(([k, v]) => `${k} ${v ? 'yes' : 'NO'}`).join(', ')}`);
+  if (LINUX) for (const [tool, ok] of Object.entries(TOOLS)) assert.ok(ok, `${tool} is needed for the security tests on Linux`);
+});
+
 // ---- fake secrets, made at run time
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const b58 = (buf) => {
@@ -109,7 +138,7 @@ test('scanner: real transaction signatures and the bot\'s own fake test tokens a
   assert.deepEqual(scanText('.env.example', 'HELIUS_API_KEY=\nAI_API_KEY=\n'), []);
 });
 
-test('scanner: the project files, what is staged and the whole git history are clean', () => {
+test('scanner: the project files, what is staged and the whole git history are clean', NEEDS_GIT, () => {
   const folder = scanFolder(REPO);
   assert.deepEqual(folder.hits, []);
   assert.ok(folder.scanned > 60);
@@ -121,7 +150,7 @@ test('scanner: the project files, what is staged and the whole git history are c
 
 // ---------------------------------------------------------------- .gitignore
 
-test('.gitignore: every secret-file pattern is ignored; .env.example and the code are not', () => {
+test('.gitignore: every secret-file pattern is ignored; .env.example and the code are not', NEEDS_GIT, () => {
   const ignored = ['.env', '.env.local', '.env.production', 'bot-wallet.json', 'bot-wallet-old.json', 'bot-wallet.backup.json', 'bot-wallet (1).json', 'bot-wallet.json.bak', 'my.key', 'id.pem', 'data/state.json', 'ai-history.json', 'alex-bot.zip', 'alex-bot-v4.7.0.bundle', 'backups/x.zip', 'alex-bot.log'];
   for (const f of ignored) {
     let ok = true;
@@ -139,7 +168,7 @@ test('.gitignore: every secret-file pattern is ignored; .env.example and the cod
 
 // ---------------------------------------------------------------- the pre-commit hook
 
-test('pre-commit: every fake secret file is blocked, even when forced past .gitignore', () => {
+test('pre-commit: every fake secret file is blocked, even when forced past .gitignore', NEEDS_GIT, () => {
   const dir = cloneWithHook();
   const kp = fakeKeypair();
   const files = {
@@ -162,7 +191,7 @@ test('pre-commit: every fake secret file is blocked, even when forced past .giti
   }
 });
 
-test('pre-commit: a secret pasted inside an ordinary file is blocked', () => {
+test('pre-commit: a secret pasted inside an ordinary file is blocked', NEEDS_GIT, () => {
   const dir = cloneWithHook();
   for (const text of [`key: ${b58(fakeKeypair())}`, FAKE.claude, FAKE.telegram, FAKE.unlock]) {
     fs.writeFileSync(path.join(dir, 'notes.md'), `# notes\n${text}\n`);
@@ -171,7 +200,7 @@ test('pre-commit: a secret pasted inside an ordinary file is blocked', () => {
   }
 });
 
-test('pre-commit: a normal change still commits', () => {
+test('pre-commit: a normal change still commits', NEEDS_GIT, () => {
   const dir = cloneWithHook();
   fs.writeFileSync(path.join(dir, 'notes.md'), '# notes\nnothing secret here\n');
   git(dir, 'add', 'notes.md');
@@ -180,7 +209,7 @@ test('pre-commit: a normal change still commits', () => {
 
 // ---------------------------------------------------------------- backups
 
-test('backups: written outside the project, scanned, and equal to the tracked files', () => {
+test('backups: written outside the project, scanned, and equal to the tracked files', NEEDS_GIT_UNZIP, () => {
   const out = tmp('sec-backups-');
   const r = makeBackup({ repo: REPO, outDir: out, ref: 'v4.7.0', stamp: 'test' });
   assert.equal(r.ok, true, r.hits.join('; '));
@@ -197,7 +226,7 @@ test('backups: refused inside the project folder', () => {
   fs.rmSync(path.join(REPO, 'backups'), { recursive: true, force: true });
 });
 
-test('backups: an archive that contains a secret is rejected and deleted', () => {
+test('backups: an archive that contains a secret is rejected and deleted', NEEDS_GIT_UNZIP, () => {
   const dir = cloneWithHook();
   fs.writeFileSync(path.join(dir, 'leak.txt'), FAKE.telegram);
   git(dir, 'add', 'leak.txt');
@@ -229,7 +258,7 @@ test('separation: the bot never loads anything from tools/, and npm scripts are 
 
 // ---------------------------------------------------------------- Chrome network trap
 
-test('chrome trap: an outside request is caught and refused, a local one works (real Chrome)', { timeout: 90_000 }, async () => {
+test('chrome trap: an outside request is caught and refused, a local one works (real Chrome)', { timeout: 90_000, skip: cannotRun({ linuxOnly: 'the trap starts Linux Chrome ("google-chrome") with a Linux temp folder' }) }, async () => {
   const r = await selfCheck();
   assert.equal(r.probeCaught, true, 'the trap saw the outside request');
   assert.equal(r.pageSaw, 'outside blocked', 'the page saw it fail');

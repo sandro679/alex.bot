@@ -22,3 +22,6 @@ backups/
 
 # Results of tools/perf/save-cost.mjs (made on your PC; send them, do not commit them)
 tools/perf/*-results.txt
+
+# Results of tools/windows/run-tests.mjs (made on your PC; send them, do not commit them)
+tools/windows/*-results.txt

@@ -250,3 +250,20 @@ Pause tap (R3). Plan: a command log in `state.json`, in stages A–F, each revie
   - Worst event-loop delay: 24 / 20 / 69 ms.
   - Guard: 0 outside connections. Trap: self-check passed, only Chrome's own calls to Google were
     caught (all refused).
+
+### Stage F.3: security tests on other systems; a Windows test runner
+
+- `tools/security/test/security.test.mjs`: checks that need git or unzip are skipped only off Linux
+  and only if the tool is missing ("missing tool on this computer: git"). The Chrome trap check is
+  skipped off Linux as "Linux-specific". Each skip shows its reason. **On Linux nothing is ever
+  skipped:** a new first test fails if git, unzip or Chrome is missing. The scanner, guard, trap and
+  hook code is unchanged.
+- `tools/windows/Run tests.bat` + `run-tests.mjs` (+ README): run every bot test, 30 random crash
+  scenarios (seeds 1001–1030) and the security tests, all under the network guard. The summary
+  (counts, failures, skips with reasons, the guard's record; no paths or user names) goes to
+  `tools/windows/test-results.txt` (in `.gitignore`).
+- **Linux check:** the security tests ran 15 of 15 with 0 skipped. The runner reported 250 of 250
+  bot tests, 30 of 30 scenarios with 0 problems, 15 of 15 security tests with 0 skipped, and a
+  guard record of 0 outside connections and 0 real key or `.env` reads.
+- **Checked off Linux with a simulated Windows without git:** 7 security tests ran and 8 were
+  skipped, each with its reason (7 for a missing tool, 1 Linux-specific).
