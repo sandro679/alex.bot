@@ -742,6 +742,12 @@ const chromePort = 9600 + Math.floor(Math.random() * 50);
 const { launchTrappedChrome } = await import('../../tools/security/chrome-trap.mjs');
 const trapped = await launchTrappedChrome({ args: [`--remote-debugging-port=${chromePort}`, '--window-size=1920,1080', '--user-data-dir=/tmp/chrome-grand-' + Date.now(), 'about:blank'] });
 const chrome = trapped.chrome;
+// Close Chrome however this run ends, including failures (a leftover Chrome slows later runs).
+process.on('exit', () => {
+  try {
+    chrome.kill('SIGKILL');
+  } catch {}
+});
 log('chrome trap self-check', JSON.stringify({ ok: trapped.check.ok, page: trapped.check.pageSaw, probeCaught: trapped.check.probeCaught, local: trapped.check.local }));
 let targets;
 for (let i = 0; i < 60; i++) {

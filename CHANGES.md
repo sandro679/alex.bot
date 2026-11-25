@@ -65,3 +65,12 @@ Pause tap (R3). Plan: a command log in `state.json`, in stages A–F, each revie
 - Unchanged: trading, the wallet, signing, Jupiter, the AI files, the dashboard, settings and limits.
 - Known, not changed here: a disk error in the bot's own background saves still stops the bot, as
   in v4.7.0. After the restart the interrupted command is not run again (tested). Saves are Stage E.
+
+### Long test: Chrome is always closed
+
+- `test/long/grand47.mjs` closes its Chrome however the run ends, failures included.
+- Why: the 6-minute run after Stage A produced 441 buys instead of 548–566. The same code on a
+  clean machine produced 548, and its event-loop delay was at most 53 ms against 1,367 ms in the
+  441 run. So the machine was busy during that run; the stricter fake was not the cause. The
+  likely cause, not provable because the machine restarted in between: Chrome left running by two
+  earlier failed runs.
