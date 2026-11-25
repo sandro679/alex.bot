@@ -1,0 +1,58 @@
+!!! FAULT INJECTION: resume-ignored
+[0.0m] app ready at http://localhost:3796/ bot wallet Sq4crE
+[0.1m] chrome trap self-check {"ok":true,"page":"outside blocked","probeCaught":true,"local":true}
+[0.2m] CHECK {"check":"copy: start","mode":"practice","sent":5,"copied":5,"signedAndSent":0,"problems":[],"botBefore":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":0,"dailyLimit":60,"dayPnl":0,"lossLimit":0,"feedOpen":true}}
+[0.2m] running for 3 minutes
+[0.2m] progress · phase "defaults" · practice · open 5 · buys 5 sells 0 skipped 0 · paused wallets - · telegram 8 · violations 0
+[0.6m] settings {"ladder":40,"autopause":3,"smartsize":1,"maxcoin":0.15,"trail":30,"sl":50,"buy":0.1}
+[1.2m] progress · phase "pause check" · practice · open 0 · buys 21 sells 26 skipped 3 · paused wallets trader0 · telegram 70 · violations 0
+[1.3m] VIOLATION pause check {"check":"pause/resume","boughtBeforePause":false,"pausedBy":"/pause typed in Telegram","rejectedWhilePaused":0,"sellCopiedWhilePaused":false,"resumedBy":"Resume button tapped in Telegram","copiedAfterResume":0,"problems":["Timed out waiting for coin bought before the pause"]}
+[1.3m] CHECK {"check":"pause/resume","boughtBeforePause":false,"pausedBy":"/pause typed in Telegram","rejectedWhilePaused":0,"sellCopiedWhilePaused":false,"resumedBy":"Resume button tapped in Telegram","copiedAfterResume":0,"problems":["Timed out waiting for coin bought before the pause"]}
+[1.4m] app stopped; starting again
+[1.4m] VIOLATION restart state changed across restart: {"before":{"practice":["CG3oQWzqrbZLyUUxCtqNeezbQkw3CAMvPHgJxFoJdFPu","EB5H58MqeGR5jAD5TcjsGdpFBwnhogN6G3gkAxWwUtho","Gjf7gtoRx9XCcUEfwJp5ZumopceeQAbQpJw82Xv458RP"],"live":[]},"after":{"practice":["CG
+[1.4m] restart ok: false (3 practice positions kept)
+[1.7m] VIOLATION copy check after restart: {"check":"copy: after restart","mode":"practice","sent":5,"copied":4,"signedAndSent":0,"problems":["d277: rejected by a rule: wallet auto-paused after losses"],"botBefore":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":2.35,"dailyLimit":60,"dayPnl":-0.086,"lossLimit":0,"feedOpen":true}}
+[1.7m] CHECK {"check":"copy: after restart","mode":"practice","sent":5,"copied":4,"signedAndSent":0,"problems":["d277: rejected by a rule: wallet auto-paused after losses"],"botBefore":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":2.35,"dailyLimit":60,"dayPnl":-0.086,"lossLimit":0,"feedOpen":true}}
+[2.1m] report card: grade D, 2 finished trades
+[2.2m] progress · phase "live" · practice · open 8 · buys 34 sells 32 skipped 7 · paused wallets trader3 · telegram 121 · violations 3
+[2.3m] LIVE mode on (fake money, real signing)
+[2.4m] CHECK {"check":"copy: live mode (fake chain)","mode":"live","sent":5,"copied":5,"signedAndSent":5,"problems":[],"botBefore":{"mode":"live","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":0,"dailyLimit":60,"dayPnl":0,"lossLimit":0,"feedOpen":true}}
+[2.4m] feed connection dropped
+[2.4m] feed back after 1.0 s
+[2.6m] feed connection dropped
+[2.7m] feed back after 1.0 s
+[2.9m] feed connection dropped
+[2.9m] feed back after 1.0 s
+[3.2m] another copy of the bot "starts" (Telegram conflict on)
+[3.2m] conflict over
+[3.2m] settings {"ladder":0,"maxcoin":0}
+[3.2m] panic sell try 1 {"sold":6,"tried":6}
+[3.3m] trading stopped; letting the bot settle
+[3.5m] chrome trap caught (all refused, none left the computer) {"count":10,"requests":["CONNECT accounts.google.com:443","CONNECT android.clients.google.com:443"]}
+[3.5m] ACCOUNTING {"generated":206,"received":198,"decisionRecorded":73,"decisionDerivedFromState":125,"copied":45,"rejected":152,"dataUnavailable":1,"deliberateGaps":{"restart (bot deliberately stopped)":3,"feed outage (deliberate)":5},"problems":[]}
+[3.5m] CHECK RESULT {"check":"copy: start","mode":"practice","sent":5,"copied":5,"signedAndSent":0,"problems":[],"botBefore":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":0,"dailyLimit":60,"dayPnl":0,"lossLimit":0,"feedOpen":true}}
+[3.5m] CHECK RESULT {"check":"pause/resume","boughtBeforePause":false,"pausedBy":"/pause typed in Telegram","rejectedWhilePaused":0,"sellCopiedWhilePaused":false,"resumedBy":"Resume button tapped in Telegram","copiedAfterResume":0,"problems":["Timed out waiting for coin bought before the pause"]}
+[3.5m] CHECK RESULT {"check":"copy: after restart","mode":"practice","sent":5,"copied":4,"signedAndSent":0,"problems":["d277: rejected by a rule: wallet auto-paused after losses"],"botBefore":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":2.35,"dailyLimit":60,"dayPnl":-0.086,"lossLimit":0,"feedOpen":true}}
+[3.5m] CHECK RESULT {"check":"copy: live mode (fake chain)","mode":"live","sent":5,"copied":5,"signedAndSent":5,"problems":[],"botBefore":{"mode":"live","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":0,"dailyLimit":60,"dayPnl":0,"lossLimit":0,"feedOpen":true}}
+[3.5m] DIAG phase {"name":"copy check: start","from":"0.13","seconds":5,"start":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":0,"dailyLimit":60,"dayPnl":0,"lossLimit":0,"feedOpen":true},"buys":{"generated":5,"notified":5,"decoded":5,"categories":{"copied":5},"reasons":{"copied":5}},"trapCaught":1}
+[3.5m] DIAG phase {"name":"defaults","from":"0.22","seconds":23,"start":{"mode":"practice","open":5,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":0.5,"dailyLimit":60,"dayPnl":0,"lossLimit":0,"feedOpen":true},"buys":{"generated":35,"notified":35,"decoded":35,"categories":{"copied":9,"rejected by a rule":26},"reasons":{"copied":9,"max open positions (8+0 of 8)":24,"max open positions (8+1 of 8)":1,"price ran up (no chasing)":1}},"trapCaught":2}
+[3.5m] DIAG phase {"name":"features on","from":"0.61","seconds":22,"start":{"mode":"practice","open":7,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":1.4,"dailyLimit":60,"dayPnl":-0.036,"lossLimit":0,"feedOpen":true},"buys":{"generated":31,"notified":31,"decoded":31,"categories":{"copied":7,"rejected by a rule":23,"data unavailable":1},"reasons":{"copied":7,"price ran up (no chasing)":1,"max open positions (8+0 of 8)":16,"scam filter":1,"max open positions (8+1 of 8)":2,"couldn't copy: Jupiter: Too many requests":1,"wallet auto-paused after losses":3}},"trapCaught":1}
+[3.5m] DIAG phase {"name":"pause check","from":"0.98","seconds":18,"start":{"mode":"practice","open":7,"pending":1,"maxpos":8,"paused":false,"blocked":null,"spent":2.1,"dailyLimit":60,"dayPnl":-0.14,"lossLimit":0,"feedOpen":true},"buys":{"generated":1,"notified":1,"decoded":1,"categories":{"rejected by a rule":1},"reasons":{"wallet auto-paused after losses":1}},"trapCaught":1}
+[3.5m] DIAG phase {"name":"features on (after pause check)","from":"1.28","seconds":5,"start":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":2.1,"dailyLimit":60,"dayPnl":-0.084,"lossLimit":0,"feedOpen":true},"buys":{"generated":8,"notified":8,"decoded":8,"categories":{"rejected by a rule":5,"copied":3},"reasons":{"wallet auto-paused after losses":3,"scam filter":1,"copied":3,"price ran up (no chasing)":1}},"trapCaught":0}
+[3.5m] DIAG phase {"name":"restart","from":"1.35","seconds":3,"start":{"mode":"practice","open":3,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":2.35,"dailyLimit":60,"dayPnl":-0.084,"lossLimit":0,"feedOpen":true},"buys":{"generated":3,"notified":3,"decoded":0,"categories":{"monitoring":3},"reasons":{"notified, but the bot never decoded it":3}},"trapCaught":0}
+[3.5m] DIAG phase {"name":"copy check: after restart","from":"1.39","seconds":21,"start":{"mode":"practice","open":3,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":2.35,"dailyLimit":60,"dayPnl":-0.084,"lossLimit":0,"feedOpen":true},"buys":{"generated":5,"notified":5,"decoded":5,"categories":{"copied":4,"rejected by a rule":1},"reasons":{"copied":4,"wallet auto-paused after losses":1}},"trapCaught":0}
+[3.5m] DIAG phase {"name":"after restart","from":"1.74","seconds":0,"start":{"mode":"practice","open":4,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":2.65,"dailyLimit":60,"dayPnl":-0.086,"lossLimit":0,"feedOpen":true},"buys":null,"trapCaught":0}
+[3.5m] DIAG phase {"name":"live","from":"1.74","seconds":31,"start":{"mode":"practice","open":4,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":2.65,"dailyLimit":60,"dayPnl":-0.086,"lossLimit":0,"feedOpen":true},"buys":{"generated":55,"notified":55,"decoded":55,"categories":{"copied":6,"rejected by a rule":49},"reasons":{"copied":6,"scam filter":2,"wallet auto-paused after losses":11,"max open positions (8+0 of 8)":36}},"trapCaught":1}
+[3.5m] DIAG phase {"name":"copy check: live mode (fake chain)","from":"2.26","seconds":6,"start":{"mode":"live","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":0,"dailyLimit":60,"dayPnl":0,"lossLimit":0,"feedOpen":true},"buys":{"generated":5,"notified":5,"decoded":5,"categories":{"copied":5},"reasons":{"copied":5}},"trapCaught":0}
+[3.5m] DIAG phase {"name":"live (random traffic)","from":"2.37","seconds":0,"start":{"mode":"live","open":5,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":0.5,"dailyLimit":60,"dayPnl":0,"lossLimit":0,"feedOpen":true},"buys":null,"trapCaught":0}
+[3.5m] DIAG phase {"name":"feed outages","from":"2.37","seconds":48,"start":{"mode":"live","open":5,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":0.5,"dailyLimit":60,"dayPnl":0,"lossLimit":0,"feedOpen":true},"buys":{"generated":58,"notified":58,"decoded":53,"categories":{"monitoring":5,"copied":6,"rejected by a rule":47},"reasons":{"notified, but the bot never decoded it":5,"copied":6,"max open positions (8+0 of 8)":40,"max open positions (8+1 of 8)":4,"price ran up (no chasing)":1,"max open positions (7+1 of 8)":2}},"trapCaught":1}
+[3.5m] DIAG phase {"name":"two copies","from":"3.17","seconds":0,"start":{"mode":"live","open":8,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":1.1,"dailyLimit":60,"dayPnl":-0.006,"lossLimit":0,"feedOpen":true},"buys":null,"trapCaught":0}
+[3.5m] DIAG phase {"name":"practice again","from":"3.17","seconds":0,"start":{"mode":"practice","open":6,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":3.15,"dailyLimit":60,"dayPnl":-0.048,"lossLimit":0,"feedOpen":true},"buys":null,"trapCaught":0}
+[3.5m] DIAG phase {"name":"panic sell","from":"3.17","seconds":8,"start":{"mode":"practice","open":6,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":3.15,"dailyLimit":60,"dayPnl":-0.048,"lossLimit":0,"feedOpen":true},"buys":null,"trapCaught":0}
+[3.5m] DIAG phase {"name":"end","from":"3.31","seconds":10,"start":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":3.15,"dailyLimit":60,"dayPnl":0.019,"lossLimit":0,"feedOpen":true},"buys":null,"trapCaught":0}
+[3.5m] DIAG pause 0.0m resumed (phase defaults; last user msg: null)
+[3.5m] DIAG pause 3.2m PAUSED (phase panic sell; last user msg: "3.0m says /set buy 0.1")
+[3.5m] DIAG pause 3.3m resumed (phase end; last user msg: "3.0m says /set buy 0.1")
+[3.5m] DIAG browser network {"localOk":103,"localBad":0,"localFailed":1,"localFailedList":["1.4m [phase restart] net::ERR_CONNECTION_REFUSED http://localhost:3796/api/state canceled=false"],"outside":0,"outsideFailed":[]}
+[3.5m] DONE {"violations":3}
+exit 0

@@ -1,0 +1,39 @@
+[0.0m] app ready at http://localhost:3796/ bot wallet B93jh5
+[0.0m] chrome trap self-check {"ok":true,"page":"outside blocked","probeCaught":true,"local":true}
+[0.1m] running for 12 minutes
+[0.1m] progress · phase "defaults" · practice · open 0 · buys 0 sells 0 skipped 0 · paused wallets - · telegram 3 · violations 0
+[1.1m] progress · phase "defaults" · practice · open 8 · buys 21 sells 14 skipped 5 · paused wallets - · telegram 59 · violations 0
+[2.0m] report card: grade A, 7 finished trades
+[2.1m] progress · phase "defaults" · practice · open 3 · buys 23 sells 24 skipped 6 · paused wallets - · telegram 92 · violations 0
+[2.4m] settings {"ladder":40,"autopause":3,"smartsize":1,"maxcoin":0.15,"trail":30,"sl":50,"buy":0.1}
+[3.1m] progress · phase "features on" · practice · open 8 · buys 33 sells 30 skipped 13 · paused wallets - · telegram 134 · violations 0
+[3.8m] report card: grade D, 1 finished trades
+[4.1m] progress · phase "features on" · practice · open 5 · buys 38 sells 41 skipped 14 · paused wallets trader4 · telegram 172 · violations 0
+[5.1m] progress · phase "features on" · practice · open 6 · buys 42 sells 44 skipped 18 · paused wallets trader4,trader5 · telegram 201 · violations 0
+[5.4m] app stopped; starting again
+[5.4m] restart ok: true (5 practice positions kept)
+[5.7m] report card: grade D, 1 finished trades
+[6.1m] progress · phase "live" · practice · open 1 · buys 42 sells 49 skipped 18 · paused wallets trader4 · telegram 263 · violations 0
+[6.5m] LIVE mode on (fake money, real signing)
+[7.1m] progress · phase "live" · live · open 0 · buys 1 sells 1 skipped 2 · paused wallets - · telegram 309 · violations 0
+[7.6m] report card: grade D, 1 finished trades
+[8.1m] progress · phase "live" · live · open 8 · buys 21 sells 15 skipped 4 · paused wallets trader3,trader5 · telegram 378 · violations 0
+[8.4m] feed connection dropped
+[8.4m] feed back after 1.0 s
+[8.7m] feed connection dropped
+[8.7m] feed back after 1.0 s
+[8.9m] feed connection dropped
+[9.0m] feed back after 1.0 s
+[9.1m] progress · phase "feed outages" · live · open 8 · buys 26 sells 22 skipped 5 · paused wallets trader3,trader5 · telegram 411 · violations 0
+[9.3m] another copy of the bot "starts" (Telegram conflict on)
+[9.5m] report card: grade ?, 0 finished trades
+[10.1m] progress · phase "two copies" · practice · open 1 · buys 52 sells 62 skipped 21 · paused wallets trader3,trader5 · telegram 424 · violations 0
+[10.2m] conflict over
+[10.2m] settings {"ladder":0,"maxcoin":0}
+[11.1m] progress · phase "practice again" · practice · open 0 · buys 52 sells 63 skipped 21 · paused wallets - · telegram 455 · violations 0
+[11.3m] report card: grade ?, 0 finished trades
+[12.1m] VIOLATION liveness no buys were copied during "after restart"
+[12.1m] trading stopped; letting the bot settle
+[12.3m] chrome trap caught (all refused, none left the computer) {"count":12,"requests":["CONNECT accounts.google.com:443","CONNECT android.clients.google.com:443"]}
+[12.3m] DONE {"violations":1}
+exit 0

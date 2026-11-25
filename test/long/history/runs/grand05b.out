@@ -1,0 +1,31 @@
+[0.0m] app ready at http://localhost:3796/ bot wallet 6HWmwY
+[0.0m] chrome trap self-check {"ok":true,"page":"outside blocked","probeCaught":true,"local":true}
+[0.1m] running for 6 minutes
+[0.1m] progress · phase "defaults" · practice · open 0 · buys 0 sells 0 skipped 0 · paused wallets - · telegram 3 · violations 0
+[1.1m] progress · phase "defaults" · practice · open 8 · buys 17 sells 11 skipped 2 · paused wallets - · telegram 55 · violations 0
+[1.2m] settings {"ladder":40,"autopause":3,"smartsize":1,"maxcoin":0.15,"trail":30,"sl":50,"buy":0.1}
+[2.0m] report card: grade D, 5 finished trades
+[2.1m] progress · phase "features on" · practice · open 8 · buys 25 sells 22 skipped 5 · paused wallets trader5 · telegram 99 · violations 0
+[2.7m] app stopped; starting again
+[2.7m] restart ok: true (6 practice positions kept)
+[3.1m] progress · phase "live" · practice · open 4 · buys 26 sells 27 skipped 5 · paused wallets trader5 · telegram 161 · violations 0
+[3.5m] LIVE mode on (fake money, real signing)
+[3.8m] report card: grade D, 2 finished trades
+[4.1m] progress · phase "live" · live · open 8 · buys 9 sells 1 skipped 0 · paused wallets - · telegram 200 · violations 0
+[4.2m] feed connection dropped
+[4.2m] feed back after 1.0 s
+[4.5m] feed connection dropped
+[4.5m] feed back after 1.0 s
+[4.7m] feed connection dropped
+[4.8m] feed back after 1.0 s
+[5.0m] another copy of the bot "starts" (Telegram conflict on)
+[5.1m] conflict over
+[5.1m] settings {"ladder":0,"maxcoin":0}
+[5.1m] progress · phase "practice again" · practice · open 3 · buys 27 sells 30 skipped 5 · paused wallets - · telegram 232 · violations 0
+[5.7m] report card: grade ?, 0 finished trades
+[5.8m] panic sell try 1 {"sold":1,"tried":1}
+[6.1m] VIOLATION liveness no buys were copied during "after restart"
+[6.1m] trading stopped; letting the bot settle
+[6.3m] chrome trap caught (all refused, none left the computer) {"count":12,"requests":["CONNECT accounts.google.com:443","CONNECT android.clients.google.com:443"]}
+[6.3m] DONE {"violations":1}
+exit 0

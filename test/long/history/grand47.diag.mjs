@@ -1,0 +1,814 @@
+// 20-minute grand test: the whole app (bot + Telegram + dashboard) against a chaotic fake Solana, with a real
+// headless browser clicking the screen and a fake Telegram user poking commands and buttons. Phases: defaults →
+// all v4.6 trading features on → restart → live mode with real signing → feed outages → two-copies conflict →
+// back to practice → panic sell. Rules ("invariants") are checked every second; everything odd is written down.
+import fs from 'node:fs';
+import { tripView as vsTripView, vsSummary } from '/home/claude/alex-bot/src/vs.js';
+const tripCounts = {};
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { createApp } from '/home/claude/alex-bot/src/app.js';
+import { ROOT } from '/home/claude/alex-bot/src/config.js';
+import * as b58 from '/home/claude/alex-bot/src/base58.js';
+import { makeTx, tb, randomAddress, tmpDir, quietLog, waitFor, buildUnsignedTx, verifySignatureAt } from '/home/claude/alex-bot/test/helpers.js';
+import { createFakeWorld, USDC_MINT, SOL_MINT } from '/home/claude/alex-bot/test/fakeworld.js';
+
+const MINUTES = Number(process.argv[2] ?? 20);
+const OUT = '/home/claude/scratch/grand47diag';
+fs.mkdirSync(OUT, { recursive: true });
+const T0 = Date.now();
+const at = (min) => T0 + min * 60_000 * (MINUTES / 20); // phase times scale with the run length
+const elapsed = () => ((Date.now() - T0) / 60_000).toFixed(1);
+const logf = fs.createWriteStream(path.join(OUT, 'grand.log'));
+const log = (...a) => {
+  const line = `[${elapsed()}m] ${a.join(' ')}`;
+  logf.write(line + '\n');
+  console.log(line);
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// ---- DIAGNOSTICS (harness only): every bot log line, with a snapshot of the bot's state
+let diagHook = null;
+const diagLines = [];
+const diagLog = {
+  info: (...a) => { const text = a.map(String).join(' '); diagLines.push({ t: Date.now(), level: 'info', text }); diagHook?.('info', text); },
+  warn: (...a) => { const text = a.map(String).join(' '); diagLines.push({ t: Date.now(), level: 'warn', text }); diagHook?.('warn', text); },
+  error: (...a) => { const text = a.map(String).join(' '); diagLines.push({ t: Date.now(), level: 'error', text }); diagHook?.('error', text); },
+};
+const SOL = 1e9;
+const RENT = 2_039_280;
+const USD_PER_SOL = 200;
+
+const violations = [];
+const seenViolation = new Set();
+const violate = (kind, detail) => {
+  const key = `${kind}:${detail}`.slice(0, 160);
+  if (seenViolation.has(key)) return;
+  seenViolation.add(key);
+  violations.push({ t: elapsed(), kind, detail });
+  log('VIOLATION', kind, detail);
+};
+process.on('unhandledRejection', (e) => violate('unhandledRejection', String(e?.stack || e).slice(0, 300)));
+process.on('uncaughtException', (e) => violate('uncaughtException', String(e?.stack || e).slice(0, 300)));
+
+// ------------------------------------------------------------------ the fake world, with chaos
+const TOKEN = '123456789:AAHfakeTokenFakeTokenFakeToken12';
+const world = await createFakeWorld({ token: TOKEN });
+const price = new Map(); // mint -> lamports per raw unit
+const priceOf = (m) => {
+  if (!price.has(m)) price.set(m, 60 + Math.random() * 140);
+  return price.get(m);
+};
+const pending = new Map(); // live orders: requestId -> { taker, inputMint, outputMint, inAmount, outAmount }
+let reqN = 0;
+const stats = { orders: 0, executes: 0, badSignatures: 0, execFail: 0, droppedAfterLanding: 0, rpc429: 0, jup429: 0, netErrors: 0 };
+const sigsByWallet = new Map(); // trader -> [{ signature, blockTime, err }]
+const bal = (k) => BigInt(world.balances.get(k) ?? '0');
+const setBal = (k, v) => (v > 0n ? world.balances.set(k, v.toString()) : world.balances.delete(k));
+let botAddress = null;
+
+let chaosOn = false; // switched on once setup is done
+const realFetch = globalThis.fetch;
+const jsonRes = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
+globalThis.fetch = async (url, opts = {}) => {
+  const u = new URL(String(url));
+  if (u.host === world.base && u.pathname === '/jup/order') {
+    await sleep(Math.random() * 150);
+    if (chaosOn && Math.random() < 0.04) return stats.jup429++, jsonRes({ error: 'Too many requests' }, 429);
+    if (chaosOn && Math.random() < 0.015) throw (stats.netErrors++, new TypeError('fetch failed'));
+    stats.orders++;
+    const amount = BigInt(u.searchParams.get('amount'));
+    const input = u.searchParams.get('inputMint');
+    const output = u.searchParams.get('outputMint');
+    const taker = u.searchParams.get('taker');
+    let out;
+    if (input === SOL_MINT && output === USDC_MINT) out = (amount * BigInt(USD_PER_SOL)) / 1000n;
+    else if (input === SOL_MINT) out = BigInt(Math.max(1, Math.floor(Number(amount) / priceOf(output))));
+    else out = BigInt(Math.floor(Number(amount) * priceOf(input)));
+    const o = { inAmount: amount.toString(), outAmount: out.toString(), router: 'metis', transaction: null };
+    if (taker) {
+      o.transaction = buildUnsignedTx([taker]).base64;
+      o.requestId = `req${++reqN}`;
+      pending.set(o.requestId, { taker, inputMint: input, outputMint: output, inAmount: amount, outAmount: out });
+    }
+    return jsonRes(o);
+  }
+  if (u.host === world.base && u.pathname === '/jup/execute') {
+    await sleep(100 + Math.random() * 400);
+    stats.executes++;
+    const { signedTransaction, requestId } = JSON.parse(opts.body);
+    const p = pending.get(requestId);
+    pending.delete(requestId);
+    if (!p) return jsonRes({ status: 'Failed', code: -1, error: 'unknown request' });
+    if (!verifySignatureAt(signedTransaction, 0, b58.decode(p.taker))) {
+      stats.badSignatures++;
+      violate('live', `bad signature on ${requestId}`);
+      return jsonRes({ status: 'Failed', code: -2 });
+    }
+    if (Math.random() < 0.03) return stats.execFail++, jsonRes({ status: 'Failed', code: -1000, error: 'failed to land' });
+    // It lands: move the balances like the chain would.
+    if (p.inputMint === SOL_MINT) {
+      world.lamports -= Number(p.inAmount);
+      setBal(`${p.taker}:${p.outputMint}`, bal(`${p.taker}:${p.outputMint}`) + p.outAmount);
+    } else {
+      const left = bal(`${p.taker}:${p.inputMint}`) - p.inAmount;
+      if (left < 0n) violate('live', `sold more ${p.inputMint.slice(0, 6)} than the bot holds`);
+      setBal(`${p.taker}:${p.inputMint}`, left);
+      world.lamports += Number(p.outAmount);
+    }
+    if (world.lamports < 0) violate('live', 'SOL balance went negative');
+    // Sometimes the connection drops after the swap landed: the bot must not buy twice.
+    if (p.inputMint === SOL_MINT && Math.random() < 0.01) throw (stats.droppedAfterLanding++, new TypeError('fetch failed'));
+    return jsonRes({ status: 'Success', code: 0, signature: `sig_${requestId}`, totalInputAmount: p.inAmount.toString(), totalOutputAmount: p.outAmount.toString() });
+  }
+  if (u.host === world.base && u.pathname === '/rpc') {
+    if (chaosOn && Math.random() < 0.025) return stats.rpc429++, new Response('busy', { status: 429 });
+    const body = JSON.parse(opts.body ?? '{}');
+    if (body.method === 'getSignaturesForAddress') {
+      const list = (sigsByWallet.get(body.params[0]) ?? []).slice(-(body.params[1]?.limit ?? 45)).reverse();
+      return jsonRes({ jsonrpc: '2.0', id: body.id, result: list });
+    }
+  }
+  return realFetch(url, opts);
+};
+
+// ------------------------------------------------------------------ the app, set up like a new user would
+const root = tmpDir();
+fs.copyFileSync(path.join(ROOT, '.env.example'), path.join(root, '.env.example'));
+const PORT = 3796;
+const env = { TELEGRAM_API_BASE: world.env.TELEGRAM_API_BASE, JUPITER_BASE_URL: world.env.JUPITER_BASE_URL, RPC_URL: world.env.RPC_URL, WS_URL: world.env.WS_URL, MAX_OPEN_POSITIONS: '8', DAILY_LIMIT_SOL: '60', DAILY_SUMMARY_HOUR: '-1' };
+const startApp = () => createApp({ rootDir: root, port: PORT, env, log: diagLog, rpcUrlForKey: () => world.env.RPC_URL, onQuit: () => {} });
+let app = await startApp();
+const call = async (p, body) => {
+  const r = await realFetch(`http://localhost:${PORT}${p}`, { method: body ? 'POST' : 'GET', headers: { 'X-Alex-Bot': '1', 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  return j;
+};
+await call('/api/setup/telegram', { token: TOKEN });
+world.say('hi', 4242, { first_name: 'Leqso' });
+await waitFor(async () => (await call('/api/state')).setup.candidate, { what: 'candidate' });
+await call('/api/setup/owner', { id: '4242' });
+await call('/api/setup/helius', { key: 'good-helius-key-123' });
+await call('/api/setup/jupiter', { key: 'jup-key-1' });
+await call('/api/setup/finish', {});
+await waitFor(() => app.ctx.bot, { what: 'bot started' });
+botAddress = app.ctx.bot.keypair.address;
+const trader = () => app.ctx.bot.trader;
+log('app ready at', app.url, 'bot wallet', botAddress.slice(0, 6));
+
+const traders = [];
+for (let i = 0; i < 6; i++) {
+  const a = randomAddress();
+  const usdc = randomAddress();
+  world.usdcAccounts.set(a, [usdc]);
+  await call('/api/wallets/add', { address: a, name: `trader${i}` });
+  traders.push({ a, u: usdc, holding: new Map(), dumper: i === 5 });
+}
+await sleep(1500);
+chaosOn = true;
+
+// ------------------------------------------------------------------ traders: buy, sell (some missed), fees, junk
+let sigN = 0;
+const counts = { buy: 0, sell: 0, partial: 0, missedSell: 0, fee: 0, junk: 0, pumpBeforeCopy: 0, scam: 0 };
+const addSig = (tr, signature) => {
+  const list = sigsByWallet.get(tr.a) ?? [];
+  list.push({ signature, blockTime: Math.floor(Date.now() / 1000), err: null });
+  if (list.length > 200) list.shift();
+  sigsByWallet.set(tr.a, list);
+};
+const usdcRaw = (sol) => Math.round(sol * USD_PER_SOL * 1e6);
+const diag = { buys: new Map(), notifyFail: 0, phaseOf: () => phase?.name ?? 'setup' };
+let lastUserAction = null;
+{ const say = world.say, tap = world.tap;
+  world.say = (text, ...r) => { lastUserAction = `${elapsed()}m says ${text}`; return say(text, ...r); };
+  world.tap = (data, ...r) => { lastUserAction = `${elapsed()}m taps ${data}`; return tap(data, ...r); }; }
+const diagSnapshot = () => {
+  const t = app?.ctx?.bot?.trader;
+  if (!t) return { bot: 'not running' };
+  const s = t.settings();
+  const mode = t.mode;
+  const pending = [...t.inFlight.keys()].filter((k) => k.startsWith(`${mode}:`)).length;
+  return { mode, open: Object.keys(t.book(mode)).length, pending, maxpos: s.maxOpenPositions, paused: !!t.state.paused, blocked: t.blockedReason ?? null, spent: Math.round(t.daily().spent[mode] * 1000) / 1000, dailyLimit: s.dailyLimitSol, dayPnl: Math.round(t.daily().pnl[mode] * 1000) / 1000, lossLimit: s.dailyLossLimitSol, feedOpen: app.ctx.bot.stream.isOpen() };
+};
+async function traderStep() {
+  const tr = traders[Math.floor(Math.random() * traders.length)];
+  const sig = `g${sigN++}`;
+  const r = Math.random();
+  let notify = true;
+  if (r < 0.3) {
+    const mint = randomAddress();
+    if (Math.random() < 0.1) (world.mints.set(mint, { freezeAuthority: randomAddress() }), counts.scam++);
+    const units = 1_000_000;
+    const spentSol = (priceOf(mint) * units) / SOL;
+    tr.holding.set(mint, units);
+    world.balances.set(`${tr.a}:${mint}`, String(units));
+    world.txs.set(sig, makeTx({ keys: [randomAddress(), tr.u, randomAddress()], pre: [3 * SOL, RENT, 0], post: [3 * SOL - 5000 - RENT, RENT, RENT], preTok: [tb(1, USDC_MINT, tr.a, 500_000_000)], postTok: [tb(1, USDC_MINT, tr.a, 500_000_000 - usdcRaw(spentSol)), tb(2, mint, tr.a, units)] }));
+    counts.buy++;
+    diag.buys.set(sig, { sig, mint, trader: tr.a, name: `trader${traders.indexOf(tr)}`, phase: diag.phaseOf(), genAt: Date.now(), notified: null, decoded: null, outcome: null, scam: world.mints.has(mint) });
+    if (Math.random() < 0.1) (price.set(mint, priceOf(mint) * 1.35), counts.pumpBeforeCopy++); // ran up before we could copy
+    if (tr.dumper) setTimeout(() => price.set(mint, priceOf(mint) * 0.4), 4000 + Math.random() * 4000);
+  } else if (r < 0.5 && tr.holding.size) {
+    const mints = [...tr.holding.keys()];
+    const mint = mints[Math.floor(Math.random() * mints.length)];
+    const held = tr.holding.get(mint);
+    const partial = Math.random() < 0.25 && held > 400_000;
+    const sold = partial ? Math.floor(held / 2) : held;
+    const left = held - sold;
+    const gotSol = (priceOf(mint) * sold) / SOL;
+    world.txs.set(sig, makeTx({ keys: [randomAddress(), tr.u, randomAddress()], pre: [3 * SOL, RENT, RENT], post: [3 * SOL - 5000, RENT, RENT], preTok: [tb(1, USDC_MINT, tr.a, 100_000_000), tb(2, mint, tr.a, held)], postTok: [tb(1, USDC_MINT, tr.a, 100_000_000 + usdcRaw(gotSol)), tb(2, mint, tr.a, left)] }));
+    if (left > 0) (tr.holding.set(mint, left), world.balances.set(`${tr.a}:${mint}`, String(left)), counts.partial++);
+    else (tr.holding.delete(mint), world.balances.delete(`${tr.a}:${mint}`));
+    counts.sell++;
+    if (Math.random() < 0.05) (notify = false, counts.missedSell++); // the bot never hears about it: the missed-sell checker must catch it
+  } else if (r < 0.88) {
+    world.txs.set(sig, makeTx({ keys: [randomAddress(), tr.u], pre: [SOL, RENT], post: [SOL - 5000, RENT], preTok: [tb(1, USDC_MINT, tr.a, 5_000_000), tb(2, randomAddress(), 'Someone', 9)], postTok: [tb(1, USDC_MINT, tr.a, 5_522_500), tb(2, randomAddress(), 'Someone', 99)] }));
+    counts.fee++;
+  } else {
+    world.txs.set(sig, { meta: { err: null, preTokenBalances: [{ owner: tr.a, mint: 5, uiTokenAmount: { amount: 'x' } }], postBalances: 'nope' }, transaction: { message: { accountKeys: 'junk' } } });
+    counts.junk++;
+  }
+  addSig(tr, sig);
+  if (notify) {
+    try {
+      world.notifyLogs(tr.u, sig);
+      if (diag.buys.has(sig)) diag.buys.get(sig).notified = true;
+    } catch (e) {
+      diag.notifyFail++;
+      if (diag.buys.has(sig)) Object.assign(diag.buys.get(sig), { notified: false, notifyError: e.message });
+    }
+  }
+}
+// Prices move every second; sometimes a coin pumps or dumps hard.
+const priceTimer = setInterval(() => {
+  const keys = [...price.keys()].slice(-400);
+  for (const m of keys) {
+    let p = price.get(m) * Math.exp((Math.random() - 0.48) * 0.08);
+    if (Math.random() < 0.004) p *= 1.8;
+    if (Math.random() < 0.004) p *= 0.45;
+    price.set(m, Math.min(5000, Math.max(5, p)));
+  }
+}, 1000);
+
+// ------------------------------------------------------------------ phases
+const phaseBuys = []; // [{ name, from, buysAtStart }]
+const totalBuys = () => { const t = app.ctx.bot?.trader; return t ? t.state.stats.practice.buys + t.state.stats.live.buys : 0; };
+const phase = { name: 'defaults', maxcoinOn: null, maxcoinOff: null, conflictOn: null, conflictOff: null, restartOk: null, panicOk: null };
+const pauses = new Map(); // address -> [{ from, to }]
+let liveSeen = false;
+
+async function setSettings(values) {
+  await call('/api/settings', { values });
+  log('settings', JSON.stringify(values));
+}
+
+function startPhase(name) {
+  const last = phaseBuys[phaseBuys.length - 1];
+  if (last) last.buys = totalBuys() - last.buysAtStart;
+  phaseBuys.push({ name, from: elapsed(), fromMs: Date.now(), buysAtStart: totalBuys(), snapAtStart: diagSnapshot() });
+  phase.name = name;
+}
+// ---- DIAGNOSTICS: link bot log lines and saved records to each generated buy
+const byMint = new Map();
+let lastDecoded = null;
+diagHook = (level, text) => {
+  const m = text.match(/^(\S+) buy (\S+) \((\S+)…\)$/);
+  if (m) {
+    const b = byMint.get(m[2]) ?? [...diag.buys.values()].find((x) => x.mint === m[2]);
+    if (b) {
+      byMint.set(b.mint, b);
+      b.decoded = { at: Date.now(), snap: diagSnapshot() };
+      lastDecoded = b;
+    }
+    return;
+  }
+  if (lastDecoded && Date.now() - lastDecoded.decoded.at < 50) {
+    if (/^Paused: not copying buys/.test(text)) lastDecoded.early = 'paused (whole bot)';
+    else if (/is paused \(too many losses/.test(text)) lastDecoded.early = 'wallet auto-paused after losses';
+    else if (/^Not copying buys:/.test(text)) lastDecoded.early = `blocked: ${text.slice(19)}`;
+    else if (/^Already holding/.test(text)) lastDecoded.early = 'already holding this coin';
+    else if (/below the .* minimum/.test(text)) lastDecoded.early = 'trader buy below minimum';
+  }
+  const g = text.match(/^Gave up loading transaction (\S+)/);
+  if (g && diag.buys.has(g[1])) diag.buys.get(g[1]).readFailed = true;
+};
+const copiedSigs = new Set();
+const skippedSigs = new Map();
+const diagPoll = setInterval(() => {
+  const t = app?.ctx?.bot?.trader;
+  if (!t) return;
+  if (diag.lastPaused !== t.state.paused) { (diag.pauseLog ??= []).push(`${elapsed()}m ${t.state.paused ? 'PAUSED' : 'resumed'} (phase ${phase.name}; last user msg: ${JSON.stringify(lastUserAction)})`); diag.lastPaused = t.state.paused; }
+  for (const h of t.state.history.slice(-60)) if (h.side === 'buy' && h.traderSig) copiedSigs.add(h.traderSig);
+  for (const k of (t.state.skips ?? []).slice(-40)) if (k.traderSig) skippedSigs.set(k.traderSig, k.reason);
+}, 300);
+function classify(b) {
+  if (copiedSigs.has(b.sig)) return ['copied', 'copied'];
+  if (skippedSigs.has(b.sig)) {
+    const r = skippedSigs.get(b.sig);
+    return ['rejected by a rule', /scam filter/.test(r) ? 'scam filter' : /higher than what they paid/.test(r) ? 'price ran up (no chasing)' : r.slice(0, 60)];
+  }
+  const fail = world.sent.find((x) => x.text.includes(b.mint) && /Couldn.t copy/.test(x.text));
+  if (fail) return ['data unavailable', `couldn't copy: ${(fail.text.match(/Reason: (.*)/) ?? [])[1]?.slice(0, 60)}`];
+  if (b.notified === false) return ['monitoring', `notification not delivered (${b.notifyError})`];
+  if (b.readFailed) return ['data unavailable', 'bot could not read the transaction'];
+  if (!b.decoded) return [b.notified ? 'monitoring' : 'test generation', b.notified ? 'notified, but the bot never decoded it' : 'never notified'];
+  if (b.early) return [/paused|holding|minimum|auto-paused|blocked/.test(b.early) ? 'rejected by a rule' : 'other', b.early];
+  const s = b.decoded.snap;
+  if (s.open + s.pending >= s.maxpos) return ['rejected by a rule', `max open positions (${s.open}+${s.pending} of ${s.maxpos})`];
+  if (s.lossLimit > 0 && -s.dayPnl >= s.lossLimit) return ['rejected by a rule', 'daily loss limit'];
+  if (s.spent + 0.15 > s.dailyLimit) return ['rejected by a rule', 'daily spending limit'];
+  return ['unexplained', `decoded, no record (snap ${JSON.stringify(s)})`];
+}
+const schedule = [
+  [at(4), async () => {
+    startPhase('features on');
+    await setSettings({ ladder: 40, autopause: 3, smartsize: 1, maxcoin: 0.15, trail: 30, sl: 50, buy: 0.1 });
+    phase.maxcoinOn = Date.now();
+  }],
+  [at(9), async () => {
+    startPhase('restart');
+    const t = trader();
+    const before = { pos: { practice: Object.keys(t.book('practice')).sort(), live: Object.keys(t.book('live')).sort() }, stats: JSON.stringify(t.state.stats), wallets: JSON.stringify(Object.entries(t.state.wallets).map(([a, w]) => [a, w.name, !!w.paused, w.buySol ?? null])) };
+    // let in-flight trades finish first, like closing the app normally
+    await waitFor(() => t.inFlight.size === 0, { what: 'quiet moment', timeout: 20000 }).catch(() => log('restart: trades still in flight, stopping anyway'));
+    const b2 = { pos: { practice: Object.keys(t.book('practice')).sort(), live: Object.keys(t.book('live')).sort() }, stats: JSON.stringify(t.state.stats) };
+    await app.stop();
+    log('app stopped; starting again');
+    await sleep(2500);
+    app = await startApp();
+    await waitFor(() => app.ctx.bot, { what: 'bot after restart' });
+    const t2 = trader();
+    const after = { pos: { practice: Object.keys(t2.book('practice')).sort(), live: Object.keys(t2.book('live')).sort() }, stats: JSON.stringify(t2.state.stats), wallets: JSON.stringify(Object.entries(t2.state.wallets).map(([a, w]) => [a, w.name, !!w.paused, w.buySol ?? null])) };
+    const same = JSON.stringify(b2.pos) === JSON.stringify(after.pos) && b2.stats === after.stats && before.wallets === after.wallets;
+    phase.restartOk = same;
+    if (!same) violate('restart', `state changed across restart: ${JSON.stringify({ before: b2.pos, after: after.pos }).slice(0, 200)}`);
+    log('restart ok:', same, `(${after.pos.practice.length} practice positions kept)`);
+    startPhase('after restart');
+  }],
+  [at(10), async () => {
+    startPhase('live');
+    world.lamports = 25 * SOL;
+    await sleep(31_000); // the bot reads its balance every 30 s
+    await call('/api/mode', { mode: 'live', confirm: true });
+    liveSeen = true;
+    log('LIVE mode on (fake money, real signing)');
+  }],
+  [at(14), async () => {
+    startPhase('feed outages');
+    for (let i = 0; i < 3; i++) {
+      world.ws?.close?.();
+      log('feed connection dropped');
+      const t = Date.now();
+      await waitFor(() => !app.ctx.bot.stream.isOpen(), { what: 'feed noticed the drop', timeout: 10_000 }).catch(() => log('feed: drop not noticed within 10 s'));
+      try {
+        await waitFor(() => app.ctx.bot.stream.isOpen(), { what: 'feed back', timeout: 45_000 });
+        log(`feed back after ${((Date.now() - t) / 1000).toFixed(1)} s`);
+      } catch {
+        violate('feed', 'did not reconnect within 45 s');
+      }
+      await sleep(15_000);
+    }
+  }],
+  [at(15.5), async () => {
+    startPhase('two copies');
+    await call('/api/mode', { mode: 'practice' });
+    world.telegramConflict = true;
+    phase.conflictOn = Date.now();
+    log('another copy of the bot "starts" (Telegram conflict on)');
+  }],
+  [at(17), async () => {
+    world.telegramConflict = false;
+    phase.conflictOff = Date.now();
+    startPhase('practice again');
+    log('conflict over');
+    await setSettings({ ladder: 0, maxcoin: 0 });
+    phase.maxcoinOff = Date.now();
+  }],
+  [at(19), async () => {
+    startPhase('panic sell');
+    await call('/api/pause', { paused: true });
+    await sleep(3000);
+    let n = 0;
+    for (let i = 0; i < 4; i++) {
+      const left = trader().positionsList('practice').length;
+      if (!left) break;
+      const r = await call('/api/sell', { mode: 'practice', mint: 'all' }).catch((e) => ({ error: e.message }));
+      n++;
+      log('panic sell try', n, JSON.stringify(r));
+      await sleep(5000);
+    }
+    const left = trader().positionsList('practice').length;
+    phase.panicOk = left === 0;
+    if (left) violate('panic', `${left} practice positions still open after Sell all`);
+    await call('/api/pause', { paused: false });
+  }],
+];
+
+// ------------------------------------------------------------------ the fake Telegram user
+const CMDS = ['/status', '/positions', '/wallets', '/pnl', '/today', '/team', '/settings', '/help', '👛 Wallets', '📊 Positions', '🤖 Team', 'ℹ️ Status', '/set buy 0.1', '/set trail 25', '/sell 1', '/size trader1 0.12', 'hello there', 'how is it going'];
+const tgCounts = { said: 0, tapped: 0 };
+async function telegramStep() {
+  const r = Math.random();
+  if (r < 0.55) {
+    const c = CMDS[Math.floor(Math.random() * CMDS.length)];
+    world.say(c);
+    tgCounts.said++;
+  } else if (r < 0.62) {
+    world.say(`/check ${traders[Math.floor(Math.random() * traders.length)].a}`);
+    tgCounts.said++;
+  } else if (r < 0.66) {
+    world.say(Math.random() < 0.5 ? '/pause' : '/resume');
+    tgCounts.said++;
+  } else if (r < 0.69) {
+    world.say('/resume trader5');
+    tgCounts.said++;
+  } else {
+    // tap a button under one of the last messages (never: remove wallet, add wallet, settings, live/practice switches)
+    const recent = world.sent.slice(-15).filter((m) => m.markup?.inline_keyboard);
+    const opts = recent.flatMap((m) => m.markup.inline_keyboard.flat().map((b) => ({ m, b }))).filter(({ b }) => b.callback_data && !/^(rm|add|set|live|prac|mode|go)/.test(b.callback_data) && !/live|practice/i.test(b.text));
+    if (!opts.length) return;
+    const { m, b } = opts[Math.floor(Math.random() * opts.length)];
+    world.tap(b.callback_data, m.id);
+    tgCounts.tapped++;
+  }
+}
+
+// ------------------------------------------------------------------ the dashboard, used like the app does
+const apiLat = [];
+let lastState = null;
+async function stateStep() {
+  const t = Date.now();
+  try {
+    lastState = await call('/api/state');
+    apiLat.push(Date.now() - t);
+  } catch (e) {
+    if (phase.name !== 'restart') violate('api', `/api/state failed: ${e.message}`);
+  }
+}
+async function appStep(k) {
+  try {
+    if (k % 20 === 0) await call('/api/positions/values', {});
+    if (k % 45 === 0) {
+      const S = lastState;
+      const list = S?.positions?.[S.mode] ?? [];
+      if (list.length) await call('/api/sell', { mode: S.mode, mint: list[Math.floor(Math.random() * list.length)].mint }).catch(() => {});
+    }
+    if (k % 110 === 0) {
+      // Since v4.6.2 the check runs in the background: ask, then wait for it like the screen does.
+      const address = traders[Math.floor(Math.random() * traders.length)].a;
+      let r = await call('/api/wallets/report', { address, fresh: true, wait: 1500 });
+      for (let i = 0; i < 60 && r.status === 'running'; i++) r = await call('/api/wallets/report', { address, wait: 1500 });
+      if (r.status === 'error') log(`report card error: ${r.error}`);
+      else if (!r.card?.grade) violate('report', `report card without a grade (status ${r.status})`);
+      else log(`report card: grade ${r.card.grade}, ${r.card.finished ?? 0} finished trades`);
+    }
+  } catch (e) {
+    if (!/already closed|not running|Bad mode/.test(e.message) && phase.name !== 'restart') log('app call failed:', e.message);
+  }
+}
+
+// ------------------------------------------------------------------ rules checked every second
+const ladderSells = new Map();
+const tgPerMinute = new Map();
+let lastSentCount = 0;
+let maxLag = 0;
+let lastTick = Date.now();
+const lagTimer = setInterval(() => {
+  const now = Date.now();
+  maxLag = Math.max(maxLag, now - lastTick - 200);
+  if (now - lastTick - 200 > 2000) violate('lag', `event loop blocked for ${now - lastTick - 200} ms`);
+  lastTick = now;
+}, 200);
+const heap = [];
+function checkRules() {
+  const bot = app.ctx.bot;
+  if (!bot) return;
+  const t = bot.trader;
+  const s = t.settings();
+  for (const m of ['practice', 'live']) {
+    const open = t.positionsList(m);
+    if (open.length > s.maxOpenPositions) violate('limits', `${m}: ${open.length} open > max ${s.maxOpenPositions}`);
+    if (t.daily().spent[m] > s.dailyLimitSol + 1e-9) violate('limits', `${m}: spent ${t.daily().spent[m]} > daily ${s.dailyLimitSol}`);
+    for (const p of open) {
+      if (!(p.costSol > 0) || !(BigInt(p.amount) > 0n)) violate('positions', `bad position ${m} ${p.mint.slice(0, 6)} cost ${p.costSol} amount ${p.amount}`);
+      if (p.spark && (p.spark.length > 60 || p.spark.some((x) => !Number.isFinite(x)))) violate('spark', `bad price history on ${p.mint.slice(0, 6)}`);
+      if (m === 'live' && bal(`${botAddress}:${p.mint}`) === 0n && !t.inFlight.has(`live:${p.mint}`)) {
+        // allowed briefly (sold or being sold); the bot removes it on its next look
+      }
+    }
+  }
+  if (t.state.history.length > 300) violate('state', 'history longer than 300');
+  // v4.7 bot vs trader: every finished coin has a trip with sane numbers.
+  for (const m of ['practice', 'live']) {
+    const trips = t.state.trips?.[m] ?? [];
+    if (trips.length > 100) violate('trips', `${m}: more than 100 trips`);
+    for (const x of trips) {
+      if (!(x.boughtSol > 0) || !Number.isFinite(x.pnlSol)) violate('trips', `bad trip ${m} ${x.mint.slice(0, 6)} bought ${x.boughtSol} pnl ${x.pnlSol}`);
+      if (x.trader?.buyPrice != null && !(x.trader.buyPrice > 0)) violate('trips', `bad trader price on ${x.mint.slice(0, 6)}`);
+      const v = vsTripView(x);
+      if (v.traderPct != null && !Number.isFinite(v.traderPct)) violate('trips', `trader % not finite on ${x.mint.slice(0, 6)}`);
+      if (v.botPct != null && Math.abs(v.botPct - x.pnlSol / x.boughtSol) > 1e-9) violate('trips', 'bot % mismatch');
+    }
+    const closes = t.state.history.filter((h) => h.mode === m && h.side === 'sell').length;
+    tripCounts[m] = trips.length;
+    if (trips.length > closes) violate('trips', `${m}: ${trips.length} trips but only ${closes} sells`);
+  }
+  if ((t.state.skips ?? []).length > 100) violate('state', 'skips longer than 100');
+  const now = Date.now();
+  // paused wallets: remember when each one was paused, then check no buy happened in that window
+  for (const [a, w] of Object.entries(t.state.wallets)) {
+    const list = pauses.get(a) ?? [];
+    const last = list[list.length - 1];
+    if (w.paused && (!last || last.to)) list.push({ from: w.pausedAt ?? now, to: null });
+    if (!w.paused && last && !last.to) last.to = now;
+    pauses.set(a, list);
+  }
+  for (const h of t.state.history) {
+    if (h.side === 'buy') {
+      for (const win of pauses.get(h.source) ?? []) if (h.t > win.from + 2000 && h.t < (win.to ?? Infinity) - 1500) violate('autopause', `bought ${h.symbol ?? h.mint.slice(0, 6)} from paused ${t.walletName(h.source)}`);
+      if (phase.maxcoinOn && h.t > phase.maxcoinOn + 3000 && (!phase.maxcoinOff || h.t < phase.maxcoinOff) && h.sol > 0.15 + 1e-6) violate('maxcoin', `buy of ${h.sol} SOL while max per coin was 0.15`);
+      if (phase.conflictOn && h.t > phase.conflictOn + 8000 && h.t < (phase.conflictOff ?? Infinity)) violate('two copies', `bought ${h.symbol ?? ''} while another copy was running`);
+    }
+    if (h.side === 'sell' && /ladder/.test(h.reason ?? '')) {
+      const k = `${h.mode}:${h.mint}:${h.t}`;
+      ladderSells.set(k, `${h.mode}:${h.mint}`);
+    }
+  }
+  const perPos = {};
+  for (const v of ladderSells.values()) perPos[v] = (perPos[v] ?? 0) + 1;
+  for (const [k, n] of Object.entries(perPos)) if (n > 1) violate('ladder', `${k.slice(0, 20)} was ladder-sold ${n} times`);
+  const minute = Math.floor((now - T0) / 60000);
+  tgPerMinute.set(minute, (tgPerMinute.get(minute) ?? 0) + (world.sent.length - lastSentCount));
+  lastSentCount = world.sent.length;
+}
+let diskChecks = 0;
+function checkDisk() {
+  try {
+    JSON.parse(fs.readFileSync(path.join(root, 'data', 'state.json'), 'utf8'));
+    diskChecks++;
+  } catch (e) {
+    if (phase.name !== 'restart') violate('disk', `state.json unreadable: ${e.message}`);
+  }
+}
+
+// ------------------------------------------------------------------ a real browser using the screen
+const chromePort = 9600 + Math.floor(Math.random() * 50);
+// Mandatory (tools/security/README.md): Chrome only behind the network trap, after its self-check passed.
+const { launchTrappedChrome } = await import('/home/claude/alex-bot/tools/security/chrome-trap.mjs');
+const trapped = await launchTrappedChrome({ args: [`--remote-debugging-port=${chromePort}`, '--window-size=1920,1080', '--user-data-dir=/tmp/chrome-grand-' + Date.now(), 'about:blank'] });
+const chrome = trapped.chrome;
+log('chrome trap self-check', JSON.stringify({ ok: trapped.check.ok, page: trapped.check.pageSaw, probeCaught: trapped.check.probeCaught, local: trapped.check.local }));
+let targets;
+for (let i = 0; i < 60; i++) {
+  try {
+    targets = await (await realFetch(`http://127.0.0.1:${chromePort}/json`)).json();
+    if (targets.length) break;
+  } catch {}
+  await sleep(250);
+}
+const ws = new WebSocket(targets.find((x) => x.type === 'page').webSocketDebuggerUrl);
+await new Promise((r) => ws.addEventListener('open', r));
+let cdpId = 0;
+const cdpPending = new Map();
+const uiErrors = [];
+const netReq = new Map();
+const net = { localOk: 0, localBad: 0, localBadList: [], localFailed: 0, localFailedList: [], outside: [], outsideFailed: [] };
+ws.addEventListener('message', (m) => {
+  const msg = JSON.parse(m.data);
+  if (msg.id && cdpPending.has(msg.id)) (cdpPending.get(msg.id)(msg), cdpPending.delete(msg.id));
+  if (msg.method === 'Runtime.exceptionThrown') {
+    const d = msg.params.exceptionDetails;
+    const text = d.exception?.description || d.text;
+    uiErrors.push(text);
+    violate('screen', `script error: ${String(text).slice(0, 200)}`);
+  }
+  if (msg.method === 'Network.requestWillBeSent') netReq.set(msg.params.requestId, msg.params.request.url);
+  if (msg.method === 'Network.responseReceived') {
+    const u = new URL(msg.params.response.url);
+    const local = ['localhost', '127.0.0.1'].includes(u.hostname) || u.protocol === 'data:';
+    if (local) (msg.params.response.status < 400 ? net.localOk++ : (net.localBad++, net.localBadList.push(`${msg.params.response.status} ${u.pathname}`)));
+    else net.outside.push(msg.params.response.url);
+  }
+  if (msg.method === 'Network.loadingFailed') {
+    const url = netReq.get(msg.params.requestId) ?? '?';
+    let local = false;
+    try { local = ['localhost', '127.0.0.1'].includes(new URL(url).hostname); } catch {}
+    if (local) (net.localFailed++, net.localFailedList.push(`${elapsed()}m [phase ${phase.name}] ${msg.params.errorText} ${url.slice(0, 80)} canceled=${!!msg.params.canceled}`));
+    else net.outsideFailed.push(`${msg.params.errorText} ${url.slice(0, 80)}`);
+  }
+  if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') violate('screen', `console error: ${JSON.stringify(msg.params.args).slice(0, 200)}`);
+});
+const cdp = (method, params = {}) => new Promise((r) => {
+  const i = ++cdpId;
+  cdpPending.set(i, r);
+  ws.send(JSON.stringify({ id: i, method, params }));
+});
+const js = async (expression) => (await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })).result?.result?.value;
+const shot = async (name) => {
+  const s = await cdp('Page.captureScreenshot', { format: 'png' });
+  if (s.result?.data) fs.writeFileSync(path.join(OUT, `${name}.png`), Buffer.from(s.result.data, 'base64'));
+};
+await cdp('Runtime.enable');
+await cdp('Page.enable');
+await cdp('Network.enable');
+await cdp('Performance.enable');
+await cdp('Page.navigate', { url: `http://localhost:${PORT}/` });
+await sleep(4000);
+const uiMetrics = [];
+const UI_ACTIONS = [
+  `document.querySelector('#tabs [data-tab="overview"]').click()`,
+  `document.querySelector('#tabs [data-tab="chat"]').click()`,
+  `document.querySelector('#tabs [data-panel="wallets"]').click()`,
+  `document.querySelector('#tabs [data-panel="settings"]').click()`,
+  ...['positions', 'results', 'wallets', 'settings', 'team', 'money'].map((v) => `document.querySelector('#side-nav [data-view="${v}"]').click()`),
+  `document.querySelector('#panel-close')?.click()`,
+  `document.querySelector('#panel-body') && (document.querySelector('#panel-body').scrollTop = 99999)`,
+  `[...document.querySelectorAll('#head-actions button')].find((b) => /🔔|🔕/.test(b.textContent))?.click()`,
+  `(() => { const b = [...document.querySelectorAll('#head-actions button')].find((x) => /Sell all/.test(x.textContent)); if (!b) return; b.click(); setTimeout(() => [...document.querySelectorAll('#modal-box button')].find((x) => x.textContent === 'Cancel')?.click(), 600); })()`,
+  `(() => { document.querySelector('#tabs [data-tab="chat"]').click(); const i = document.querySelector('#input'); i.value = ['how am I doing', 'is my team working', 'what do I hold', 'which wallet is best', 'results'][Math.floor(Math.random() * 5)]; document.querySelector('#composer').requestSubmit(); })()`,
+  `(() => { document.querySelector('#side-nav [data-view="wallets"]').click(); setTimeout(() => { const i = document.querySelector('#panel-body input.field'); if (!i) return; i.value = ${JSON.stringify(traders.map((x) => x.a))}[Math.floor(Math.random() * 6)]; [...document.querySelectorAll('#panel-body button')].find((b) => b.textContent === 'Check')?.click(); }, 500); })()`,
+  `document.querySelector('.blip')?.click()`,
+  `document.querySelector('.agent')?.click()`,
+];
+const uiCounts = {};
+async function uiStep() {
+  const i = Math.floor(Math.random() * UI_ACTIONS.length);
+  uiCounts[i] = (uiCounts[i] ?? 0) + 1;
+  await js(`try { ${UI_ACTIONS[i]} } catch (e) { console.warn(e) }`);
+}
+async function uiSample() {
+  const r = await cdp('Performance.getMetrics');
+  const m = Object.fromEntries((r.result?.metrics ?? []).map((x) => [x.name, x.value]));
+  const top = await js(`document.querySelector('#top-status')?.innerText ?? ''`);
+  uiMetrics.push({ t: elapsed(), heapMB: +(m.JSHeapUsedSize / 1e6).toFixed(1), nodes: m.Nodes, listeners: m.JSEventListeners, top: String(top).replace(/\s+/g, ' ').slice(0, 80) });
+}
+
+// ------------------------------------------------------------------ run
+startPhase('defaults');
+log(`running for ${MINUTES} minutes`);
+const end = T0 + MINUTES * 60_000;
+let k = 0;
+const ruleTimer = setInterval(checkRules, 1000);
+const diskTimer = setInterval(checkDisk, 10_000);
+const loops = [];
+loops.push((async () => {
+  while (Date.now() < end) {
+    await traderStep();
+    await sleep(80 + Math.random() * 220);
+  }
+})());
+loops.push((async () => {
+  while (Date.now() < end) {
+    await telegramStep().catch((e) => log('tg step', e.message));
+    await sleep(1500 + Math.random() * 2500);
+  }
+})());
+loops.push((async () => {
+  while (Date.now() < end) {
+    k++;
+    await stateStep();
+    await appStep(k);
+    await sleep(1000);
+  }
+})());
+loops.push((async () => {
+  let n = 0;
+  while (Date.now() < end) {
+    await uiStep().catch(() => {});
+    if (++n % 24 === 0) await uiSample().catch(() => {});
+    await sleep(2500);
+  }
+})());
+loops.push((async () => {
+  for (const [when, fn] of schedule) {
+    while (Date.now() < when) await sleep(500);
+    try {
+      await fn();
+    } catch (e) {
+      violate('phase', `${phase.name}: ${e.message}`);
+    }
+  }
+})());
+loops.push((async () => {
+  const shots = [2, 6, 9.6, 12, 15, 16.5, 19.5].map(at);
+  for (const [i, when] of shots.entries()) {
+    while (Date.now() < when) await sleep(500);
+    await js(`document.querySelector('#tabs [data-tab="overview"]').click()`);
+    await sleep(1200);
+    await shot(`shot${i + 1}`);
+  }
+})());
+loops.push((async () => {
+  while (Date.now() < end) {
+    heap.push(+(process.memoryUsage().heapUsed / 1e6).toFixed(1));
+    const t = app.ctx.bot?.trader;
+    if (t) {
+      const m = t.mode;
+      const st = t.state.stats[m];
+      log(`progress · phase "${phase.name}" · ${m} · open ${t.positionsList(m).length} · buys ${st.buys} sells ${st.sells} skipped ${st.skipped} · paused wallets ${Object.values(t.state.wallets).filter((w) => w.paused).map((w) => w.name).join(',') || '-'} · telegram ${world.sent.length} · violations ${violations.length}`);
+    }
+    await sleep(60_000);
+  }
+})());
+await Promise.all(loops);
+
+// ------------------------------------------------------------------ wrap up and final checks
+startPhase('end');
+for (const p of phaseBuys) if (['defaults', 'features on', 'after restart', 'live', 'feed outages', ...(MINUTES >= 15 ? ['practice again'] : [])].includes(p.name) && !(p.buys > 0)) violate('liveness', `no buys were copied during "${p.name}"`);
+const liveBuys = app.ctx.bot.trader.state.stats.live.buys;
+if (!(liveBuys > 0)) violate('liveness', 'no live (signed) buys happened');
+log('trading stopped; letting the bot settle');
+await sleep(8000);
+clearInterval(ruleTimer);
+clearInterval(diskTimer);
+clearInterval(priceTimer);
+clearInterval(lagTimer);
+checkRules();
+await uiSample().catch(() => {});
+await shot('final');
+const t = trader();
+if (t.inFlight.size) violate('stuck', `${t.inFlight.size} trades still in flight at the end`);
+for (const m of ['practice', 'live']) {
+  const st = t.state.stats[m];
+  const scores = Object.values(t.state.walletStats[m] ?? {});
+  const sum = (key) => scores.reduce((s, x) => s + (x[key] ?? 0), 0);
+  if (sum('buys') !== st.buys) violate('scorecards', `${m}: wallet buys ${sum('buys')} != total ${st.buys}`);
+  if (sum('sells') !== st.sells) violate('scorecards', `${m}: wallet sells ${sum('sells')} != total ${st.sells}`);
+  if (sum('wins') !== st.wins || sum('losses') !== st.losses) violate('scorecards', `${m}: wins/losses don't add up`);
+  if (Math.abs(sum('realizedSol') - st.realizedSol) > 1e-6) violate('scorecards', `${m}: profit doesn't add up (${sum('realizedSol')} vs ${st.realizedSol})`);
+}
+// live positions must match what the fake chain says the bot holds
+for (const p of t.positionsList('live')) {
+  const onChain = bal(`${botAddress}:${p.mint}`);
+  if (onChain !== BigInt(p.amount)) violate('live', `position ${p.mint.slice(0, 6)}: bot thinks ${p.amount}, chain has ${onChain}`);
+}
+const lat = apiLat.slice().sort((a, b) => a - b);
+const pct = (q) => lat[Math.floor(lat.length * q)] ?? null;
+const uiFirst = uiMetrics[1] ?? uiMetrics[0];
+const uiLast = uiMetrics[uiMetrics.length - 1];
+if (uiFirst && uiLast && uiLast.nodes > Math.max(3000, uiFirst.nodes * 2.5)) violate('screen leak', `page grew from ${uiFirst.nodes} to ${uiLast.nodes} elements`);
+if (uiFirst && uiLast && uiLast.heapMB - uiFirst.heapMB > 60) violate('screen leak', `page memory grew ${uiFirst.heapMB} → ${uiLast.heapMB} MB`);
+if (heap.length > 3 && heap[heap.length - 1] - heap[1] > 150) violate('memory', `bot memory grew ${heap[1]} → ${heap[heap.length - 1]} MB`);
+const kinds = {};
+for (const m of world.sent) {
+  const key = (m.text.split('\n')[0] || '').replace(/<[^>]+>/g, '').replace(/[A-Za-z0-9]{30,}/g, '…').slice(0, 55);
+  kinds[key] = (kinds[key] ?? 0) + 1;
+}
+const report = {
+  minutes: MINUTES,
+  phasesOk: { restartKeptEverything: phase.restartOk, liveModeUsed: liveSeen, panicSellEmptied: phase.panicOk },
+  traderActivity: counts,
+  telegramUser: tgCounts,
+  browserActions: Object.values(uiCounts).reduce((a, b) => a + b, 0),
+  practice: t.state.stats.practice,
+  live: t.state.stats.live,
+  liveChain: { ...stats, botSolLeft: +(world.lamports / SOL).toFixed(3) },
+  pausedWallets: Object.values(t.state.wallets).filter((w) => w.paused).map((w) => w.name),
+  ladderSells: ladderSells.size,
+  trips: tripCounts,
+  botVsTrader: { practice: vsSummary(t.state.trips?.practice ?? []), live: vsSummary(t.state.trips?.live ?? []) },
+  tripTags: Object.fromEntries(['practice', 'live'].map((m) => [m, (t.state.trips?.[m] ?? []).reduce((o, x) => { const v = vsTripView(x); o[v.tag] = (o[v.tag] ?? 0) + 1; o[v.verdictKind] = (o[v.verdictKind] ?? 0) + 1; return o; }, {})])),
+  telegramMessages: world.sent.length,
+  telegramBusiestMinute: Math.max(...tgPerMinute.values()),
+  apiStateMs: { median: pct(0.5), p95: pct(0.95), max: lat[lat.length - 1] },
+  eventLoopMaxLagMs: maxLag,
+  botHeapMB: { start: heap[1] ?? heap[0], end: heap[heap.length - 1] },
+  screen: { first: uiFirst, last: uiLast, scriptErrors: uiErrors.length, samples: uiMetrics },
+  buysPerPhase: phaseBuys.map(({ name, from, buys }) => ({ name, from, buys })),
+  botHeapTrendMB: heap,
+  stateFileChecks: diskChecks,
+  violations,
+  topTelegramMessages: Object.entries(kinds).sort((a, b) => b[1] - a[1]).slice(0, 15),
+};
+fs.writeFileSync(path.join(OUT, 'report.json'), JSON.stringify(report, null, 1));
+const trapCaught = trapped.trap.caught.map((c) => `${c.kind} ${c.target}`);
+log('chrome trap caught (all refused, none left the computer)', JSON.stringify({ count: trapCaught.length, requests: [...new Set(trapCaught)] }));
+clearInterval(diagPoll);
+await sleep(1500);
+const phaseList = phaseBuys.map((p, i) => ({ name: p.name, fromMs: p.fromMs, toMs: phaseBuys[i + 1]?.fromMs ?? Date.now(), snapAtStart: p.snapAtStart }));
+const perPhase = {};
+for (const b of diag.buys.values()) {
+  const ph = phaseList.find((p) => b.genAt >= p.fromMs && b.genAt < p.toMs)?.name ?? 'before phases';
+  const [cat, why] = classify(b);
+  const P = (perPhase[ph] ??= { generated: 0, notified: 0, decoded: 0, categories: {}, reasons: {} });
+  P.generated++;
+  if (b.notified) P.notified++;
+  if (b.decoded) P.decoded++;
+  P.categories[cat] = (P.categories[cat] ?? 0) + 1;
+  P.reasons[why] = (P.reasons[why] ?? 0) + 1;
+}
+const trapByPhase = {};
+for (const c of trapped.trap.caught) {
+  const ph = phaseList.find((p) => c.at >= p.fromMs && c.at < p.toMs)?.name ?? 'before phases';
+  trapByPhase[ph] = (trapByPhase[ph] ?? 0) + 1;
+}
+const diagReport = { minutes: MINUTES, pauseLog: diag.pauseLog ?? [], notifyFailures: diag.notifyFail, phases: phaseList.map((p) => ({ name: p.name, from: ((p.fromMs - T0) / 60000).toFixed(2), to: ((p.toMs - T0) / 60000).toFixed(2), seconds: Math.round((p.toMs - p.fromMs) / 1000), snapAtStart: p.snapAtStart, buys: perPhase[p.name] ?? null, trapCaught: trapByPhase[p.name] ?? 0 })), browserNetwork: { ...net, localBadList: net.localBadList.slice(0, 20), localFailedList: net.localFailedList.slice(0, 20) }, trapCaughtTotal: trapped.trap.caught.length, trapHosts: [...new Set(trapped.trap.caught.map((c) => c.target))] };
+fs.writeFileSync(path.join(OUT, 'diag.json'), JSON.stringify(diagReport, null, 1));
+for (const p of diagReport.phases) log('DIAG phase', JSON.stringify({ name: p.name, from: p.from, seconds: p.seconds, start: p.snapAtStart, buys: p.buys, trapCaught: p.trapCaught }));
+for (const l of diag.pauseLog ?? []) log('DIAG pause', l);
+log('DIAG browser network', JSON.stringify({ localOk: net.localOk, localBad: net.localBad, localFailed: net.localFailed, localFailedList: net.localFailedList.slice(0, 5), outside: net.outside.length, outsideFailed: net.outsideFailed.slice(0, 5) }));
+log('DONE', JSON.stringify({ violations: violations.length }));
+ws.close();
+chrome.kill();
+await app.stop();
+world.close();
+process.exit(0);

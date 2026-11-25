@@ -1,0 +1,27 @@
+[0.0m] app ready at http://localhost:3796/ bot wallet E86ifn
+[0.1m] running for 6 minutes
+[0.1m] progress · phase "defaults" · practice · open 0 · buys 0 sells 0 skipped 0 · paused wallets - · telegram 3 · violations 0
+[1.1m] progress · phase "defaults" · practice · open 8 · buys 23 sells 20 skipped 3 · paused wallets - · telegram 72 · violations 0
+[1.2m] settings {"ladder":40,"autopause":3,"smartsize":1,"maxcoin":0.15,"trail":30,"sl":50,"buy":0.1}
+[1.9m] report card: grade C, 5 finished trades
+[2.1m] progress · phase "features on" · practice · open 8 · buys 35 sells 34 skipped 6 · paused wallets - · telegram 116 · violations 0
+[2.7m] app stopped; starting again
+[2.8m] restart ok: true (6 practice positions kept)
+[3.1m] progress · phase "live" · practice · open 8 · buys 45 sells 45 skipped 10 · paused wallets - · telegram 190 · violations 0
+[3.5m] LIVE mode on (fake money, real signing)
+[3.8m] report card: grade D, 2 finished trades
+[4.1m] progress · phase "live" · live · open 6 · buys 10 sells 6 skipped 1 · paused wallets - · telegram 239 · violations 0
+[4.2m] feed connection dropped
+[4.2m] feed back after 1.0 s
+[4.5m] feed connection dropped
+[4.5m] feed back after 1.0 s
+[4.7m] feed connection dropped
+[4.8m] feed back after 1.0 s
+[5.0m] another copy of the bot "starts" (Telegram conflict on)
+[5.1m] conflict over
+[5.1m] settings {"ladder":0,"maxcoin":0}
+[5.1m] progress · phase "practice again" · practice · open 4 · buys 47 sells 57 skipped 11 · paused wallets - · telegram 273 · violations 0
+[5.7m] report card: grade D, 2 finished trades
+[6.1m] trading stopped; letting the bot settle
+[6.3m] DONE {"violations":0}
+exit 0

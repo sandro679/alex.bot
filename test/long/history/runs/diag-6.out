@@ -1,0 +1,47 @@
+[0.0m] app ready at http://localhost:3796/ bot wallet 5sZJpF
+[0.0m] chrome trap self-check {"ok":true,"page":"outside blocked","probeCaught":true,"local":true}
+[0.1m] running for 6 minutes
+[0.1m] progress · phase "defaults" · practice · open 0 · buys 0 sells 0 skipped 0 · paused wallets - · telegram 3 · violations 0
+[1.1m] progress · phase "defaults" · practice · open 2 · buys 18 sells 19 skipped 5 · paused wallets - · telegram 66 · violations 0
+[1.2m] settings {"ladder":40,"autopause":3,"smartsize":1,"maxcoin":0.15,"trail":30,"sl":50,"buy":0.1}
+[2.0m] report card: grade A, 5 finished trades
+[2.1m] progress · phase "features on" · practice · open 0 · buys 18 sells 22 skipped 5 · paused wallets trader0 · telegram 89 · violations 0
+[2.7m] app stopped; starting again
+[2.7m] restart ok: true (0 practice positions kept)
+[3.1m] progress · phase "live" · practice · open 0 · buys 18 sells 22 skipped 5 · paused wallets trader0 · telegram 133 · violations 0
+[3.5m] LIVE mode on (fake money, real signing)
+[3.8m] report card: grade D, 2 finished trades
+[4.1m] progress · phase "live" · live · open 8 · buys 8 sells 0 skipped 2 · paused wallets - · telegram 163 · violations 0
+[4.2m] feed connection dropped
+[4.2m] feed back after 1.0 s
+[4.5m] feed connection dropped
+[4.5m] feed back after 1.0 s
+[4.7m] feed connection dropped
+[4.8m] feed back after 1.0 s
+[5.0m] another copy of the bot "starts" (Telegram conflict on)
+[5.1m] conflict over
+[5.1m] settings {"ladder":0,"maxcoin":0}
+[5.1m] progress · phase "practice again" · practice · open 0 · buys 18 sells 22 skipped 5 · paused wallets - · telegram 191 · violations 0
+[5.7m] report card: grade F, 3 finished trades
+[6.1m] VIOLATION liveness no buys were copied during "features on"
+[6.1m] VIOLATION liveness no buys were copied during "after restart"
+[6.1m] trading stopped; letting the bot settle
+[6.3m] chrome trap caught (all refused, none left the computer) {"count":11,"requests":["CONNECT accounts.google.com:443","CONNECT android.clients.google.com:443"]}
+[6.3m] DIAG phase {"name":"defaults","from":"0.12","seconds":65,"start":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":0,"dailyLimit":60,"dayPnl":0,"lossLimit":0,"feedOpen":true},"buys":{"generated":108,"notified":108,"decoded":108,"categories":{"copied":18,"rejected by a rule":90},"reasons":{"copied":18,"scam filter":5,"max open positions (8+0 of 8)":41,"max open positions (8+1 of 8)":2,"max open positions (7+1 of 8)":2,"paused (whole bot)":40}},"trapCaught":4}
+[6.3m] DIAG phase {"name":"features on","from":"1.21","seconds":90,"start":{"mode":"practice","open":2,"pending":0,"maxpos":8,"paused":true,"blocked":null,"spent":1.8,"dailyLimit":60,"dayPnl":0.244,"lossLimit":0,"feedOpen":true},"buys":{"generated":135,"notified":135,"decoded":135,"categories":{"rejected by a rule":135},"reasons":{"paused (whole bot)":135}},"trapCaught":2}
+[6.3m] DIAG phase {"name":"restart","from":"2.70","seconds":3,"start":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":true,"blocked":null,"spent":1.8,"dailyLimit":60,"dayPnl":0.143,"lossLimit":0,"feedOpen":true},"buys":{"generated":5,"notified":5,"decoded":0,"categories":{"monitoring":5},"reasons":{"notified, but the bot never decoded it":5}},"trapCaught":0}
+[6.3m] DIAG phase {"name":"after restart","from":"2.74","seconds":16,"start":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":true,"blocked":null,"spent":1.8,"dailyLimit":60,"dayPnl":0.143,"lossLimit":0,"feedOpen":true},"buys":{"generated":40,"notified":40,"decoded":40,"categories":{"rejected by a rule":40},"reasons":{"paused (whole bot)":40}},"trapCaught":0}
+[6.3m] DIAG phase {"name":"live","from":"3.00","seconds":72,"start":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":true,"blocked":null,"spent":1.8,"dailyLimit":60,"dayPnl":0.143,"lossLimit":0,"feedOpen":true},"buys":{"generated":105,"notified":105,"decoded":105,"categories":{"rejected by a rule":96,"copied":9},"reasons":{"paused (whole bot)":86,"copied":9,"scam filter":2,"max open positions (8+0 of 8)":6,"max open positions (8+1 of 8)":1,"max open positions (7+1 of 8)":1}},"trapCaught":1}
+[6.3m] DIAG phase {"name":"feed outages","from":"4.20","seconds":48,"start":{"mode":"live","open":8,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":0.94,"dailyLimit":60,"dayPnl":0.006,"lossLimit":0,"feedOpen":true},"buys":{"generated":70,"notified":70,"decoded":63,"categories":{"monitoring":7,"rejected by a rule":59,"copied":4},"reasons":{"notified, but the bot never decoded it":7,"max open positions (8+0 of 8)":52,"max open positions (8+1 of 8)":3,"copied":4,"max open positions (7+1 of 8)":2,"price ran up (no chasing)":1,"blocked: nother Alex Bot is running with the same Telegram bot":1}},"trapCaught":0}
+[6.3m] DIAG phase {"name":"two copies","from":"5.00","seconds":6,"start":{"mode":"live","open":8,"pending":0,"maxpos":8,"paused":false,"blocked":null,"spent":1.36,"dailyLimit":60,"dayPnl":-0.131,"lossLimit":0,"feedOpen":true},"buys":{"generated":11,"notified":11,"decoded":11,"categories":{"rejected by a rule":11},"reasons":{"blocked: nother Alex Bot is running with the same Telegram bot":11}},"trapCaught":0}
+[6.3m] DIAG phase {"name":"practice again","from":"5.10","seconds":36,"start":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":"another Alex Bot is running with the same Telegram bot","spent":1.8,"dailyLimit":60,"dayPnl":0.143,"lossLimit":0,"feedOpen":true},"buys":{"generated":53,"notified":53,"decoded":53,"categories":{"rejected by a rule":53},"reasons":{"blocked: nother Alex Bot is running with the same Telegram bot":53}},"trapCaught":1}
+[6.3m] DIAG phase {"name":"panic sell","from":"5.71","seconds":25,"start":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":"another Alex Bot is running with the same Telegram bot","spent":1.8,"dailyLimit":60,"dayPnl":0.143,"lossLimit":0,"feedOpen":true},"buys":{"generated":28,"notified":28,"decoded":28,"categories":{"rejected by a rule":28},"reasons":{"paused (whole bot)":1,"blocked: nother Alex Bot is running with the same Telegram bot":27}},"trapCaught":0}
+[6.3m] DIAG phase {"name":"end","from":"6.13","seconds":10,"start":{"mode":"practice","open":0,"pending":0,"maxpos":8,"paused":false,"blocked":"another Alex Bot is running with the same Telegram bot","spent":1.8,"dailyLimit":60,"dayPnl":0.143,"lossLimit":0,"feedOpen":true},"buys":null,"trapCaught":0}
+[6.3m] DIAG pause 0.0m resumed (phase defaults; last user msg: null)
+[6.3m] DIAG pause 0.8m PAUSED (phase defaults; last user msg: "0.8m taps pause:1")
+[6.3m] DIAG pause 4.0m resumed (phase live; last user msg: "4.0m taps pause:0")
+[6.3m] DIAG pause 5.7m PAUSED (phase panic sell; last user msg: "5.7m says /status")
+[6.3m] DIAG pause 5.8m resumed (phase panic sell; last user msg: "5.7m says /pnl")
+[6.3m] DIAG browser network {"localOk":183,"localBad":0,"localFailed":2,"localFailedList":["2.7m [phase restart] net::ERR_CONNECTION_REFUSED http://localhost:3796/api/state canceled=false","2.7m [phase restart] net::ERR_CONNECTION_REFUSED http://localhost:3796/api/wallets/report canceled=false"],"outside":0,"outsideFailed":[]}
+[6.3m] DONE {"violations":2}
+exit 0

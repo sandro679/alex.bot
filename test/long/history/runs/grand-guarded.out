@@ -1,0 +1,25 @@
+[0.0m] app ready at http://localhost:3796/ bot wallet DqQmEZ
+[0.1m] running for 3 minutes
+[0.1m] progress · phase "defaults" · practice · open 0 · buys 0 sells 0 skipped 0 · paused wallets - · telegram 3 · violations 0
+[0.6m] settings {"ladder":40,"autopause":3,"smartsize":1,"maxcoin":0.15,"trail":30,"sl":50,"buy":0.1}
+[1.1m] progress · phase "features on" · practice · open 8 · buys 18 sells 12 skipped 3 · paused wallets - · telegram 52 · violations 0
+[1.4m] app stopped; starting again
+[1.4m] restart ok: true (6 practice positions kept)
+[2.0m] report card: grade F, 6 finished trades
+[2.0m] LIVE mode on (fake money, real signing)
+[2.1m] feed connection dropped
+[2.1m] progress · phase "feed outages" · live · open 0 · buys 0 sells 0 skipped 0 · paused wallets trader5 · telegram 115 · violations 0
+[2.1m] feed back after 1.0 s
+[2.4m] feed connection dropped
+[2.4m] feed back after 1.0 s
+[2.6m] feed connection dropped
+[2.7m] feed back after 1.0 s
+[2.9m] another copy of the bot "starts" (Telegram conflict on)
+[2.9m] conflict over
+[2.9m] settings {"ladder":0,"maxcoin":0}
+[3.0m] panic sell try 1 {"sold":3,"tried":3}
+[3.1m] VIOLATION liveness no buys were copied during "feed outages"
+[3.1m] VIOLATION liveness no live (signed) buys happened
+[3.1m] trading stopped; letting the bot settle
+[3.3m] DONE {"violations":2}
+exit 0
