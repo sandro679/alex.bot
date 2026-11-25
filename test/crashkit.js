@@ -24,7 +24,7 @@ process.on('exit', () => {
  * A bot folder with `positions` open practice coins (COIN1, COIN2, …, oldest first) and, if `ai` is
  * a fake AI server, chat turned on. `paused` / `mode` set the saved state before the first start.
  */
-export async function crashWorld({ positions = 0, ai = null, paused = false, failSavesFrom = null, failSavesDuring = null, failSavesAtSell = false } = {}) {
+export async function crashWorld({ positions = 0, ai = null, paused = false, failSavesFrom = null, failSavesDuring = null, failSavesAtSell = false, noCommandLog = false } = {}) {
   const world = await createFakeWorld({ token: TOKEN, ownerId: OWNER });
   const root = tmpDir();
   fs.copyFileSync(path.join(ROOT, '.env.example'), path.join(root, '.env.example'));
@@ -62,7 +62,7 @@ export async function crashWorld({ positions = 0, ai = null, paused = false, fai
     async start() {
       const before = records().length;
       // The ipc channel lets the child notice when this process is gone, so no copy is left running.
-      child = spawn(process.execPath, [CHILD, JSON.stringify({ root, env, logFile, failSavesFrom, failSavesDuring, failSavesAtSell })], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+      child = spawn(process.execPath, [CHILD, JSON.stringify({ root, env, logFile, failSavesFrom, failSavesDuring, failSavesAtSell, noCommandLog })], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
       live.add(child);
       child.once('exit', () => live.delete(child));
       let stderr = '';
@@ -95,6 +95,16 @@ export async function crashWorld({ positions = 0, ai = null, paused = false, fai
       await exited;
     },
     alive: () => Boolean(child && child.exitCode === null && !child.signalCode),
+    /** Kill the running copy hard, now (if one is running). */
+    async kill() {
+      rule = null;
+      if (child && k.alive()) {
+        child.kill('SIGKILL');
+        await exited;
+      }
+    },
+    /** Cancel a kill rule that was never reached. */
+    cancelKill: () => (rule = null),
     records,
     /** Commands started, by run (pid order): [{ run, cmd, args, type }]. */
     started(cmd) {

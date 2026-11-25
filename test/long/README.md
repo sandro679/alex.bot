@@ -45,3 +45,29 @@ under the guard or if the results folder is inside the project. Chrome is starte
 ## History
 
 `history/` keeps the earlier versions and the diagnostic runs, unchanged. See `history/README.md`.
+
+# Random crash test (`random-crash.mjs`, Stage F)
+
+Runs N seeded scenarios. Each scenario starts a bot copy (0–4 open practice coins, paused or not)
+as a separate process and sends it random Telegram commands and taps. It kills the bot hard at a
+random point (a random delay, or just before a Telegram reply, a Telegram confirmation or a Jupiter
+request), sends more messages while it is down (some older than 2 minutes), starts it again, sends
+a few more, and then checks six rules:
+
+1. No command takes effect twice, and no coin is sold twice.
+2. No coin is sold without authorization (a "✅ Yes" you tapped, or `/sell ADDRESS` / `/sell all`
+   typed while the bot was running).
+3. Never live: the saved mode is never "live", even for a moment, and "Live mode is ON" is never sent.
+4. Buying ends as your last completed pause/resume, unless a message told you why not.
+5. Nothing is dropped silently.
+6. `state.json` is readable, the outbox ends empty, and the bot never crashed.
+
+```
+NODE_OPTIONS="--import=./tools/security/no-network-guard.mjs" GUARD_LOG=/tmp/rc-guard.jsonl \
+  node test/long/random-crash.mjs 300 [first-seed]
+```
+
+Exit code 1 if any scenario breaks a rule, or if the guard recorded anything. A failing seed can be
+run again with the same script. `npm test` runs 10 scenarios (`test/random-crash.test.js`), plus a
+fixed scenario that must break rules 1 and 2 when the bot runs without its command log. That proves
+the checks can fail.

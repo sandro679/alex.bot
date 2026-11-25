@@ -6,7 +6,7 @@
 
 import fs from 'node:fs';
 import { createApp } from '../src/app.js';
-import { Commands } from '../src/commands.js';
+import { Commands, riskOf } from '../src/commands.js';
 import { Store } from '../src/store.js';
 import { Telegram } from '../src/telegram.js';
 import { CopyTrader } from '../src/trader.js';
@@ -35,6 +35,23 @@ const wrap = (name, kind) => {
     return r;
   };
 };
+// Every Telegram update the bot runs a command for: 'run' when it starts, 'ran' when it is done
+// (after the command log marked it handled). Used by the random crash test (Stage F).
+const origRunLogged = Telegram.prototype.runLogged;
+Telegram.prototype.runLogged = async function (update, info, fn) {
+  rec({ kind: 'run', u: update.update_id, type: info.type, cmd: info.cmd, args: info.cmd === 'text' ? '' : (info.args ?? []).join(' '), risk: riskOf(info.type, info.cmd, info.args ?? []) });
+  const r = await origRunLogged.call(this, update, info, fn);
+  rec({ kind: 'ran', u: update.update_id });
+  return r;
+};
+// Test-only: start without the command log (as v4.7.0), to prove the safety checks catch it.
+if (cfg.noCommandLog) {
+  const origStart = Telegram.prototype.start;
+  Telegram.prototype.start = function (...a) {
+    this.cmdLog = null;
+    return origStart.apply(this, a);
+  };
+}
 const origHandleUpdate = Telegram.prototype.handleUpdate;
 Telegram.prototype.handleUpdate = function (update) {
   const text = String(update.message?.text ?? update.callback_query?.data ?? '');
