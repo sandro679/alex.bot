@@ -62,7 +62,11 @@ const violate = (kind, detail) => {
   log('VIOLATION', kind, detail);
 };
 process.on('unhandledRejection', (e) => violate('unhandledRejection', String(e?.stack || e).slice(0, 300)));
-process.on('uncaughtException', (e) => violate('uncaughtException', String(e?.stack || e).slice(0, 300)));
+process.on('uncaughtException', (e) => {
+  // An exception that escapes the test script ends the run as a failure (it used to hang).
+  violate('uncaughtException', String(e?.stack || e).slice(0, 300));
+  setTimeout(() => process.exit(1), 500);
+});
 
 // ------------------------------------------------------------------ the fake world, with chaos
 const TOKEN = '123456789:AAHfakeTokenFakeTokenFakeToken12';
@@ -351,8 +355,9 @@ async function settle() {
   await sleep(1500);
   await waitFor(() => app.ctx.bot && app.ctx.bot.trader.inFlight.size === 0, { what: 'no trade in flight', timeoutMs: 30_000 });
   // every message the simulated user already sent must be handled first (including replays after a restart)
-  const lastId = world.updates.at(-1)?.update_id ?? 0;
-  await waitFor(() => app.ctx.bot.tg.polledOnce && app.ctx.bot.tg.offset > lastId, { what: 'bot caught up with Telegram', timeoutMs: 30_000 });
+  // The fake Telegram, like the real one, keeps an update until the bot confirms it with its next
+  // request, which it makes only after handling it. Nothing left unconfirmed = everything handled.
+  await waitFor(() => app.ctx.bot.tg.polledOnce && world.updates.length === 0, { what: 'bot caught up with Telegram', timeoutMs: 30_000 });
   await sleep(700);
 }
 const release = () => { hold = false; };

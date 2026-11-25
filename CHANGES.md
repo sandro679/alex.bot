@@ -26,3 +26,8 @@ Pause tap (R3). Plan: a command log in `state.json`, in stages A–F, each revie
   v4.7.0 for the expected reason. One more finding came out of them: v4.7.0 saves 150 ms after a
   command, and the bot asks for new messages sooner, so a hard kill at that moment loses the
   command's result (e.g. a `/pause`) and then runs the command again.
+- `test/long/grand47.mjs`, two fixes needed by the stricter fake:
+  - "Bot caught up with Telegram" now means "Telegram holds no unconfirmed messages". It used to
+    read the last message from the fake's list, which now empties once messages are confirmed.
+  - An exception that escapes the test script now ends the run as a failure (exit code 1). It used
+    to leave the run hanging.
