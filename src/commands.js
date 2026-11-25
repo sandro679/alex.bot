@@ -34,6 +34,25 @@ const KEYBOARD_COMMANDS = [
   ['help', 'help'],
 ];
 
+// For the Telegram command log (telegram.js): commands that only show something. After a crash
+// they may be shown again; everything else ('action') is never repeated automatically.
+const VIEW_COMMANDS = new Set(['start', 'help', 'status', 'positions', 'wallets', 'settings', 'pnl', 'today', 'team', 'wallet']);
+const VIEW_TAPS = new Set(['v', 's?', 's-', 'x', 'live?', 'sa?', 'rm?']);
+
+/** 'view' if the command only shows something, otherwise 'action'. type: 'typed' | 'tap'. */
+export function riskOf(type, cmd, args = []) {
+  if (type === 'tap') return VIEW_TAPS.has(String(cmd).split(':')[0]) ? 'view' : 'action';
+  if (VIEW_COMMANDS.has(cmd)) return 'view';
+  if (cmd === 'live' && String(args[0] ?? '').toUpperCase() !== 'CONFIRM') return 'view';
+  if (cmd === 'text') {
+    // Same rule as Commands.text(): a short keyboard word opens that screen.
+    const raw = String(args[0] ?? '').trim();
+    const word = KEYBOARD_COMMANDS.find(([w]) => raw.toLowerCase().includes(w));
+    if (word && raw.length < 20 && VIEW_COMMANDS.has(word[1])) return 'view';
+  }
+  return 'action';
+}
+
 /** One-tap choices on the settings screen. */
 const PRESETS = [
   ['buy', 'Buy', [0.05, 0.1, 0.25, 0.5], (v) => `${v}`],

@@ -19,6 +19,7 @@ export function defaultState() {
     stats: { practice: emptyStats(), live: emptyStats() },
     walletStats: { practice: {}, live: {} }, // per copied wallet: how copying them went
     trips: { practice: [], live: [] }, // finished coins: the bot's result next to the trader's own
+    telegram: { handled: [], open: null }, // command log: handled Telegram commands, and the one running (telegram.js)
   };
 }
 

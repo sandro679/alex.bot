@@ -8,12 +8,14 @@ import fs from 'node:fs';
 import { createApp } from '../src/app.js';
 import { Commands } from '../src/commands.js';
 import { Store } from '../src/store.js';
+import { Telegram } from '../src/telegram.js';
 
 const cfg = JSON.parse(process.argv[2]);
 process.on('disconnect', () => process.exit(1)); // the test process is gone: stop too
 const rec = (o) => fs.appendFileSync(cfg.logFile, `${JSON.stringify({ pid: process.pid, at: Date.now(), ...o })}\n`);
 
-// Test-only fault: from the moment the named command starts, every state save fails (a disk error).
+// Test-only fault: from the moment the named command arrives (before anything is recorded), every
+// state save fails, as on a full or broken disk.
 let savesFail = false;
 const origSaveNow = Store.prototype.saveNow;
 Store.prototype.saveNow = function (...a) {
@@ -25,12 +27,18 @@ const wrap = (name, kind) => {
   const orig = Commands.prototype[name];
   Commands.prototype[name] = async function (cmd, arg) {
     const args = kind === 'typed' ? (arg ?? []).join(' ') : '';
-    if (cfg.failSavesFrom && cmd === cfg.failSavesFrom) savesFail = true;
+    if (cfg.failSavesDuring && cmd === cfg.failSavesDuring) savesFail = true; // the disk breaks mid-command
     rec({ kind: 'start', type: kind, cmd, args });
     const r = await orig.call(this, cmd, arg);
     rec({ kind: 'end', type: kind, cmd, args });
     return r;
   };
+};
+const origHandleUpdate = Telegram.prototype.handleUpdate;
+Telegram.prototype.handleUpdate = function (update) {
+  const text = String(update.message?.text ?? update.callback_query?.data ?? '');
+  if (cfg.failSavesFrom && (text === `/${cfg.failSavesFrom}` || text.startsWith(`/${cfg.failSavesFrom} `) || text.startsWith(`${cfg.failSavesFrom}:`))) savesFail = true;
+  return origHandleUpdate.call(this, update);
 };
 wrap('handle', 'typed');
 wrap('handleCallback', 'tap');

@@ -146,8 +146,8 @@ test('PROTECTION: after a normal restart, an already-confirmed command is not ru
   }
 });
 
-// Required behaviour (Stage B). Today (v4.7.0) the restarted bot runs the command a second time.
-test('R1 (required, Stage B): a crash after handling a typed command but before the next poll does not run it again', { todo: 'R1: fixed in Stage B' }, async () => {
+// R1 (fixed in Stage B by the command log). v4.7.0 ran the command a second time.
+test('R1 (fixed in Stage B): a crash after handling a typed command but before the next poll does not run it again', async () => {
   const w = await setupWorld();
   try {
     await w.start({ crashAfter: (c) => c === 'pause' });
@@ -237,8 +237,8 @@ for (const [label, text, name, opts] of [
   });
 }
 
-// Required behaviour (Stages B and C). Today (v4.7.0) the replay sells COIN2 as well.
-test('R2 (required, Stages B–C): after a crash, "/sell 1" never sells a coin other than the one it named', { todo: 'R2: fixed in Stages B–C' }, async () => {
+// R2 (fixed in Stage B by the command log). v4.7.0's replay sold COIN2 as well.
+test('R2 (fixed in Stage B): after a crash, "/sell 1" never sells a coin other than the one it named', async () => {
   const { w, once, twice } = await replay('/sell 1', 'sell', { positions: 2 });
   try {
     assert.deepEqual(once.open, ['COIN2'], 'the first run sold coin #1');
@@ -249,8 +249,8 @@ test('R2 (required, Stages B–C): after a crash, "/sell 1" never sells a coin o
   }
 });
 
-// Required behaviour (Stage B). Today (v4.7.0) the replayed /resume undoes your later Pause.
-test('R3 (required, Stage B): /resume typed and Pause tapped in one batch, then a crash: after restart the bot is still paused', { todo: 'R3: fixed in Stage B' }, async () => {
+// R3 (fixed in Stage B by the command log). v4.7.0's replayed /resume undid your later Pause.
+test('R3 (fixed in Stage B): /resume typed and Pause tapped in one batch, then a crash: after restart the bot is still paused', async () => {
   const w = await setupWorld();
   try {
     await w.start({ crashAfter: (c) => c === 'pause:1' });

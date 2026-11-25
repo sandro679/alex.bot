@@ -4,6 +4,88 @@
 import { netFetch } from './net.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const escHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// ------------------------------------------------------------------ the command log
+// Telegram keeps a message until the bot next asks for messages ("An update is considered confirmed
+// as soon as getUpdates is called with an offset higher than its update_id"). If the bot stops in
+// between, Telegram delivers the message again. The command log in state.json remembers which
+// commands were already handled, and which one was running, so a restart never runs a command twice.
+
+const LOG_KEEP_MS = 24 * 60 * 60 * 1000; // Telegram keeps undelivered updates for up to 24 hours
+const LOG_KEEP_MAX = 500;
+
+/** The identity of an update besides its number: chat + message for a typed message, the tap's own id for a tap. */
+export function updateIdentity(u) {
+  if (u?.callback_query) return `q:${u.callback_query.id}`;
+  if (u?.message) return `m:${u.message.chat?.id}:${u.message.message_id}`;
+  return null;
+}
+
+/**
+ * `state.telegram` = { handled: [{ u, k, at }], open: { u, k, at, type, cmd, args, risk } | null }.
+ * u = update number, k = updateIdentity(). The text of messages to the AI is never stored.
+ */
+export class CommandLog {
+  constructor(store, { now = () => Date.now() } = {}) {
+    this.store = store;
+    this.now = now;
+  }
+
+  get data() {
+    const s = this.store.data;
+    if (!s.telegram || typeof s.telegram !== 'object') s.telegram = { handled: [], open: null };
+    if (!Array.isArray(s.telegram.handled)) s.telegram.handled = [];
+    if (s.telegram.open === undefined || (s.telegram.open !== null && typeof s.telegram.open !== 'object')) s.telegram.open = null;
+    return s.telegram;
+  }
+
+  prune() {
+    const cutoff = this.now() - LOG_KEEP_MS;
+    const d = this.data;
+    d.handled = d.handled.filter((h) => h && typeof h.at === 'number' && h.at > cutoff).slice(-LOG_KEEP_MAX);
+  }
+
+  /** A duplicate has the same update number AND the same identity (a real re-delivery has both). */
+  isHandled(u) {
+    const k = updateIdentity(u);
+    return this.data.handled.some((h) => h.u === u.update_id && h.k === k);
+  }
+
+  /** Records the command as running and saves at once. Throws if it can't be saved. */
+  begin(u, { type, cmd, args, risk }) {
+    const d = this.data;
+    d.open = { u: u.update_id, k: updateIdentity(u), at: this.now(), type, cmd, ...(args ? { args } : {}), risk };
+    try {
+      this.store.saveNow();
+    } catch (e) {
+      d.open = null;
+      throw e;
+    }
+  }
+
+  /** Marks the update handled in memory only (used when the log can't be saved). */
+  remember(u) {
+    this.data.handled.push({ u: u.update_id, k: updateIdentity(u), at: this.now() });
+  }
+
+  /** Records the command as handled and saves at once (together with whatever the command changed). */
+  finish(u) {
+    const d = this.data;
+    this.remember(u);
+    d.open = null;
+    this.prune();
+    this.store.saveNow(); // may throw; the caller logs it
+  }
+}
+
+/** How the bot names a command in a message to you (HTML). */
+function commandLabel({ type, cmd, args }) {
+  if (type === 'tap') return { running: 'handling a button you tapped', run: 'handle the button you tapped' };
+  if (cmd === 'text') return { running: 'answering your message', run: 'answer your message' };
+  const c = `<code>/${escHtml(cmd)}${args?.length ? ` ${escHtml(args.join(' '))}` : ''}</code>`;
+  return { running: `running ${c}`, run: `run ${c}` };
+}
 
 export const COMMAND_MENU = [
   { command: 'status', description: 'Mode, limits and what the bot is doing' },
@@ -139,6 +221,7 @@ export class Telegram {
       this.log.error(`${e.message} — check TELEGRAM_BOT_TOKEN in .env`);
     }
     await this.api('setMyCommands', { commands: COMMAND_MENU }).catch(() => {});
+    await this.recoverInterrupted().catch((e) => this.log.error(`command log: ${e.message}`));
     this.loop();
   }
 
@@ -165,6 +248,11 @@ export class Telegram {
           this.offset = u.update_id + 1;
           // A button tapped while the bot was off (e.g. "Sell" or "Go live" hours ago) is not run now:
           // the moment has passed. Old typed commands are skipped in handleUpdate.
+          // Already handled before a restart (Telegram delivered it again): never run it twice.
+          if (this.cmdLog?.isHandled(u)) {
+            this.log.info(`Skipped Telegram update ${u.update_id}: it was already handled before a restart`);
+            continue;
+          }
           if (backlog && u.callback_query) {
             skippedTaps++;
             await this.api('answerCallbackQuery', { callback_query_id: u.callback_query.id, text: 'I was off when you tapped this. Tap again if you still want it.' }).catch(() => {});
@@ -194,13 +282,69 @@ export class Telegram {
     }
   }
 
+  /**
+   * After a start: a command that was running when the bot stopped (crash, power cut) is not run
+   * again automatically unless it only shows something. You are told instead.
+   */
+  async recoverInterrupted() {
+    const L = this.cmdLog;
+    if (!L) return;
+    L.prune();
+    const o = L.data.open;
+    if (!o) return;
+    L.data.open = null;
+    // A plain view is left for Telegram to deliver again; anything else is marked handled.
+    if (o.risk !== 'view') L.data.handled.push({ u: o.u, k: o.k, at: L.now() });
+    try {
+      L.store.saveNow();
+    } catch (e) {
+      this.log.error(`could not save the command log: ${e.message}`);
+    }
+    if (o.risk === 'view') return;
+    this.log.warn(`Not running ${o.type === 'tap' ? `tap ${o.cmd}` : `/${o.cmd}`} again: the bot stopped while it was running`);
+    if (this.ownerId) {
+      await this.send(
+        `⚠️ I restarted while I was ${commandLabel(o).running}. It may or may not have finished, so I didn't do it again.\nCheck with /status or /positions, and send it again if you still want it.`,
+      ).catch(() => {});
+    }
+  }
+
+  /** Runs one command with the command log around it (see CommandLog). */
+  async runLogged(update, info, fn) {
+    const L = this.cmdLog;
+    if (!L) return fn();
+    const risk = this.riskOf ? this.riskOf(info.type, info.cmd, info.args ?? []) : 'action';
+    const record = { ...info, args: info.cmd === 'text' ? undefined : info.args, risk };
+    try {
+      L.begin(update, record);
+    } catch (e) {
+      this.log.error(`could not save the command log: ${e.message}`);
+      if (risk !== 'view') {
+        L.remember(update); // told "not done": never run it later either
+        await this.send(`⚠️ I couldn't save to disk, so I didn't ${commandLabel(record).run}. Nothing was done.\nCheck that the disk isn't full, then send it again.`).catch(() => {});
+        return;
+      }
+      return fn(); // showing something is safe without the log
+    }
+    try {
+      return await fn();
+    } finally {
+      try {
+        L.finish(update);
+      } catch (e) {
+        this.log.error(`could not save the command log: ${e.message}`);
+      }
+    }
+  }
+
   async handleUpdate(update) {
     const cq = update.callback_query;
     if (cq) {
       // A button under one of the bot's messages was tapped.
       await this.api('answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
       if (!this.ownerId || String(cq.from?.id) !== this.ownerId) return;
-      await this.onCallback?.(String(cq.data ?? ''), cq);
+      const data = String(cq.data ?? '');
+      await this.runLogged(update, { type: 'tap', cmd: data }, () => this.onCallback?.(data, cq));
       return;
     }
     const msg = update.message;
@@ -220,11 +364,11 @@ export class Telegram {
     }
     const text = msg.text.trim();
     if (!text.startsWith('/')) {
-      await this.onCommand?.('text', [text], msg);
+      await this.runLogged(update, { type: 'typed', cmd: 'text', args: [text] }, () => this.onCommand?.('text', [text], msg));
       return;
     }
     const [head, ...args] = text.split(/\s+/);
     const cmd = head.slice(1).split('@')[0].toLowerCase();
-    await this.onCommand?.(cmd, args, msg);
+    await this.runLogged(update, { type: 'typed', cmd, args }, () => this.onCommand?.(cmd, args, msg));
   }
 }

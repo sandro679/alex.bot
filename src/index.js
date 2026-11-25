@@ -8,11 +8,11 @@ import { Store } from './store.js';
 import { loadOrCreateKeypair } from './wallet.js';
 import { Rpc } from './rpc.js';
 import { Jupiter } from './jupiter.js';
-import { Telegram } from './telegram.js';
+import { Telegram, CommandLog } from './telegram.js';
 import { WalletStream } from './stream.js';
 import { Watchdog } from './watchdog.js';
 import { CopyTrader } from './trader.js';
-import { Commands, MAIN_KEYBOARD } from './commands.js';
+import { Commands, MAIN_KEYBOARD, riskOf } from './commands.js';
 import { modeLabel, esc } from './format.js';
 import { AiAgent } from './ai.js';
 import { createToolbox } from './assistant-tools.js';
@@ -104,6 +104,9 @@ export async function startBot(config, { log = makeLogger() } = {}) {
   }
   tg.onCommand = (cmd, args) => commands.handle(cmd, args);
   tg.onCallback = (data, cq) => commands.handleCallback(data, cq);
+  // Remembers handled commands across restarts, so Telegram re-delivering one never runs it twice.
+  tg.cmdLog = new CommandLog(store);
+  tg.riskOf = riskOf;
 
   stream.setAddresses([...watch.keys()]);
   stream.start();

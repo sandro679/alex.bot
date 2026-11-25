@@ -16,12 +16,12 @@ const SETTLE = 1500; // after a restart: time to handle the backlog
 const runsOf = (k, cmd) => k.started(cmd).map((s) => s.run);
 const mustBePractice = (k) => assert.equal(k.state().mode ?? 'practice', 'practice', 'still practice mode');
 
-async function withWorld(opts, fn) {
+async function withWorld(opts, fn, { expectCrash = null } = {}) {
   const k = await crashWorld(opts);
   try {
     await fn(k);
     mustBePractice(k);
-    assert.deepEqual(k.errors().filter((e) => e.kind === 'crash'), [], 'no unexpected crash');
+    assert.deepEqual(k.errors().filter((e) => e.kind === 'crash' && !(expectCrash && expectCrash.test(e.text))), [], 'no unexpected crash');
   } finally {
     await k.close();
   }
@@ -84,7 +84,7 @@ test('crash right after the sale (at its "SOLD" message): not run again, no othe
   });
 });
 
-test('R1 (real kill): crash after /pause was handled, before its confirmation: not run again, still paused', { todo: 'Stage B' }, async () => {
+test('R1 (real kill): crash after /pause was handled, before its confirmation: not run again, still paused', async () => {
   await withWorld({}, async (k) => {
     await k.start();
     const u = k.world.say('/pause');
@@ -98,7 +98,7 @@ test('R1 (real kill): crash after /pause was handled, before its confirmation: n
   });
 });
 
-test('R2 (real kill): crash after /sell 1 finished, before its confirmation: COIN2 is never sold', { todo: 'Stage B' }, async () => {
+test('R2 (real kill): crash after /sell 1 finished, before its confirmation: COIN2 is never sold', async () => {
   await withWorld({ positions: 2 }, async (k) => {
     await k.start();
     const u = { update_id: k.world.nextUpdateId }; // the update /sell 1 is about to get
@@ -113,7 +113,7 @@ test('R2 (real kill): crash after /sell 1 finished, before its confirmation: COI
   });
 });
 
-test('two commands in one batch, crash before the confirmation: each ran exactly once', { todo: 'Stage B' }, async () => {
+test('two commands in one batch, crash before the confirmation: each ran exactly once', async () => {
   await withWorld({ positions: 2 }, async (k) => {
     await k.start();
     const u = { update_id: k.world.nextUpdateId + 1 }; // the second of the two
@@ -130,7 +130,7 @@ test('two commands in one batch, crash before the confirmation: each ran exactly
   });
 });
 
-test('R3 (real kill): /resume typed and Pause tapped in one batch, crash before the confirmation: still paused', { todo: 'Stage B' }, async () => {
+test('R3 (real kill): /resume typed and Pause tapped in one batch, crash before the confirmation: still paused', async () => {
   await withWorld({ paused: true }, async (k) => {
     await k.start();
     const tap = { update_id: k.world.nextUpdateId + 1 }; // the tap, after the typed /resume
@@ -143,6 +143,58 @@ test('R3 (real kill): /resume typed and Pause tapped in one batch, crash before 
     await sleep(SETTLE);
     assert.equal(k.state().paused, true);
     assert.deepEqual(runsOf(k, 'resume'), [1]);
+  });
+});
+
+// ------------------------------------------------------------------ interrupted commands (Stage B)
+
+test('interrupted /sell 1 (killed at "⏳ Selling…"): not run again after the restart, and you are told it was interrupted', async () => {
+  await withWorld({ positions: 2 }, async (k) => {
+    await k.start();
+    const kill = k.killWhen(sends(/Selling/));
+    k.world.say('/sell 1');
+    await kill;
+    await k.start();
+    await sleep(SETTLE);
+    assert.deepEqual(runsOf(k, 'sell'), [1], 'not run again');
+    assert.deepEqual(k.openCoins(), ['COIN1', 'COIN2'], 'nothing sold');
+    assert.equal(k.sent(/restarted while I was running <code>\/sell 1<\/code>/).length, 1, 'you are told, once');
+  });
+});
+
+test('interrupted /status (killed at its reply): shown again after the restart, no warning', async () => {
+  await withWorld({}, async (k) => {
+    await k.start();
+    const kill = k.killWhen(sends(/Mode:/));
+    k.world.say('/status');
+    await kill;
+    await k.start();
+    await waitFor(() => runsOf(k, 'status').length === 2, { what: '/status shown again' });
+    await sleep(SETTLE);
+    assert.deepEqual(runsOf(k, 'status'), [1, 2]);
+    assert.equal(k.sent(/restarted while/).length, 0);
+  });
+});
+
+test('interrupted button tap (Pause, killed at its screen update): not run again, and you are told', async () => {
+  await withWorld({}, async (k) => {
+    await k.start();
+    const kill = k.killWhen((area, method) => area === 'telegram' && (method === 'editMessageText' || method === 'editMessageReplyMarkup'));
+    k.world.tap('pause:1', 1);
+    await kill;
+    await k.start();
+    await sleep(SETTLE);
+    assert.deepEqual(runsOf(k, 'pause:1'), [1]);
+    assert.equal(k.sent(/restarted while I was handling a button you tapped/).length, 1);
+  });
+});
+
+test('if the bot cannot save, a view (/status) is still shown', async () => {
+  await withWorld({ failSavesFrom: 'status' }, async (k) => {
+    await k.start();
+    k.world.say('/status');
+    await waitFor(() => k.sent(/Mode:/).length, { what: 'status shown' });
+    assert.equal(k.sent(/couldn't save/).length, 0);
   });
 });
 
@@ -171,7 +223,7 @@ test('bot off: /live CONFIRM typed, then "Back to practice" tapped: /live CONFIR
   });
 });
 
-test('interrupted /set buy 0.2, then /set buy 0.3 sent while the bot was off: only the later one counts', { todo: 'Stage D' }, async () => {
+test('interrupted /set buy 0.2, then /set buy 0.3 sent while the bot was off: only the later one counts', async () => {
   await withWorld({}, async (k) => {
     await k.start();
     const kill = k.killWhen((area, method) => area === 'telegram' && method === 'sendMessage' && k.started('set').length > 0);
@@ -202,7 +254,7 @@ test('Telegram update numbers restart lower after a long silence: new commands s
 
 // ------------------------------------------------------------------ failures inside the bot
 
-test('if the bot cannot save, /sell is refused with a message and nothing is sold', { todo: 'Stage C' }, async () => {
+test('if the bot cannot save, /sell is refused with a message and nothing is sold', async () => {
   await withWorld({ positions: 2, failSavesFrom: 'sell' }, async (k) => {
     await k.start();
     k.world.say('/sell 1');
@@ -212,7 +264,24 @@ test('if the bot cannot save, /sell is refused with a message and nothing is sol
   });
 });
 
-test('a message to the AI, crash before its confirmation: the AI is not asked again', { todo: 'Stage C' }, async () => {
+test('the disk breaks in the middle of /sell 1: the bot stops (as in v4.7.0), and after the restart /sell 1 is not run again', async () => {
+  await withWorld(
+    { positions: 2, failSavesDuring: 'sell' },
+    async (k) => {
+      await k.start();
+      k.world.say('/sell 1');
+      await waitFor(() => !k.alive(), { what: 'the bot stops on the failed background save', timeoutMs: 10_000 });
+      await k.start(); // the disk works again
+      await sleep(SETTLE);
+      assert.deepEqual(runsOf(k, 'sell'), [1], 'not run again');
+      assert.ok(k.openCoins().includes('COIN2'), 'COIN2 untouched');
+      assert.equal(k.sent(/restarted while I was running <code>\/sell 1<\/code>/).length, 1, 'you are told');
+    },
+    { expectCrash: /test fault: disk write failed/ },
+  );
+});
+
+test('a message to the AI, crash before its confirmation: the AI is not asked again', async () => {
   const ai = await fakeAiServer();
   try {
     await withWorld({ ai }, async (k) => {

@@ -24,7 +24,7 @@ process.on('exit', () => {
  * A bot folder with `positions` open practice coins (COIN1, COIN2, …, oldest first) and, if `ai` is
  * a fake AI server, chat turned on. `paused` / `mode` set the saved state before the first start.
  */
-export async function crashWorld({ positions = 0, ai = null, paused = false, failSavesFrom = null } = {}) {
+export async function crashWorld({ positions = 0, ai = null, paused = false, failSavesFrom = null, failSavesDuring = null } = {}) {
   const world = await createFakeWorld({ token: TOKEN, ownerId: OWNER });
   const root = tmpDir();
   fs.copyFileSync(path.join(ROOT, '.env.example'), path.join(root, '.env.example'));
@@ -60,7 +60,7 @@ export async function crashWorld({ positions = 0, ai = null, paused = false, fai
     async start() {
       const before = records().length;
       // The ipc channel lets the child notice when this process is gone, so no copy is left running.
-      child = spawn(process.execPath, [CHILD, JSON.stringify({ root, env, logFile, failSavesFrom })], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+      child = spawn(process.execPath, [CHILD, JSON.stringify({ root, env, logFile, failSavesFrom, failSavesDuring })], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
       live.add(child);
       child.once('exit', () => live.delete(child));
       let stderr = '';
