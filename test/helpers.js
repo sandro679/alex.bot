@@ -8,7 +8,39 @@ import path from 'node:path';
 import * as b58 from '../src/base58.js';
 import { Store } from '../src/store.js';
 
+// R1: every test process must have the no-live tripwire (test/no-live-tripwire.mjs), loaded by
+// test/run.mjs. Running a test file some other way stops here instead of running unprotected.
+const TRIPWIRE = globalThis[Symbol.for('alexbot.no-live-tripwire')];
+if (!TRIPWIRE) throw new Error('The no-live tripwire is not loaded. Run the tests with: npm test (node test/run.mjs)');
+
 export const quietLog = { info() {}, warn() {}, error() {} };
+
+/** A bot wallet for tests that only has a public address: there is no key, so nothing can be signed with it. */
+export function addressOnlyWallet() {
+  return { address: randomAddress() };
+}
+
+/**
+ * Test-only recording stand-in for one trader's liveSwap (the function that would sign and send a
+ * live trade). It is attached to this one trader object; the real CopyTrader.prototype.liveSwap
+ * stays replaced by the tripwire. Nothing is signed or sent: every call is recorded, and the answer
+ * is made up from `quote` (lamports or tokens out for an amount in).
+ * `fail`: a list of errors to throw, one per call, before answering normally.
+ */
+export function liveStandIn(trader, { quote = () => 1000n, fail = [] } = {}) {
+  const calls = [];
+  const queue = [...fail];
+  trader.liveSwap = async (inputMint, outputMint, amount, opts = {}) => {
+    const call = { inputMint, outputMint, amount: BigInt(amount), side: inputMint === 'So11111111111111111111111111111111111111112' ? 'buy' : 'sell', firstOrder: opts.firstOrder ?? null, attempts: opts.attempts ?? 1 };
+    calls.push(call);
+    const err = queue.shift();
+    if (err) throw err;
+    const out = BigInt(quote(inputMint, outputMint, BigInt(amount), opts));
+    return { signature: `standin_${calls.length}`, inAmount: BigInt(amount), outAmount: out };
+  };
+  calls.failNext = (err) => queue.push(err);
+  return calls;
+}
 
 export function randomAddress() {
   return b58.encode(crypto.randomBytes(32));
@@ -81,15 +113,13 @@ export function verifySignatureAt(txBase64, index, publicKeyBytes) {
 
 /**
  * Fake Jupiter. `prices` maps mint -> lamports per 1 raw token unit.
- * With a taker it returns a real unsigned tx and checks the signature on execute.
+ * With a taker it returns an unsigned tx. R1: execute is never allowed in tests (tripwire).
  */
 export class FakeJupiter {
   constructor(prices = {}) {
     this.prices = prices;
     this.orders = [];
-    this.executes = [];
     this.pending = new Map();
-    this.failExecute = 0;
   }
 
   rate(mint) {
@@ -114,17 +144,9 @@ export class FakeJupiter {
     return o;
   }
 
-  async execute({ signedTransaction, requestId }) {
-    const p = this.pending.get(requestId);
-    if (!p) return { status: 'Failed', code: -1 };
-    const valid = verifySignatureAt(signedTransaction, 0, b58.decode(p.taker));
-    this.executes.push({ requestId, valid });
-    if (!valid) return { status: 'Failed', code: -2 };
-    if (this.failExecute > 0) {
-      this.failExecute--;
-      return { status: 'Failed', code: -1000, error: 'failed to land' };
-    }
-    return { status: 'Success', code: 0, signature: `sig_${requestId}`, totalInputAmount: p.inAmount.toString(), totalOutputAmount: p.outAmount.toString() };
+  async execute() {
+    // R1: no test may execute a trade, even against this fake. Recorded by the tripwire, then refused.
+    throw TRIPWIRE.hit('FakeJupiter.execute (test helper)');
   }
 
   async quoteOut(inputMint, outputMint, amount) {

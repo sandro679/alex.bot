@@ -12,6 +12,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { runMany } from '../randomcrash-kit.js';
 
+// R1: refuses to run without the no-live tripwire: node test/run.mjs --script test/long/random-crash.mjs N
+if (!globalThis[Symbol.for('alexbot.no-live-tripwire')]) {
+  console.error('The no-live tripwire is not loaded. Run this through: node test/run.mjs');
+  process.exit(2);
+}
+
 const GUARD_LOG = process.env.GUARD_LOG;
 if (!/no-network-guard\.mjs/.test(process.env.NODE_OPTIONS ?? '') || !GUARD_LOG) {
   console.error('Refusing to run: start this under the network guard, with GUARD_LOG set (see test/long/README.md).');

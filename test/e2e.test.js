@@ -169,9 +169,16 @@ test('phone buttons: paste an address, copy it, sell from the alert, change sett
     world.lamports = 2 * SOL;
     world.tap('live?', status.id);
     await waitFor(() => world.edits.some((e) => e.messageId === status.id && /Yes, use real money/.test(JSON.stringify(e.markup))), { what: 'live confirm' });
+    // R1: the bot is never switched to live in a test. A recording stand-in on this bot's trader
+    // takes the switch request instead: it proves the confirmed tap asks for live exactly once.
+    const modeRequests = [];
+    const realSetMode = bot.trader.setMode;
+    bot.trader.setMode = (m) => (modeRequests.push(m), m === 'live' ? undefined : realSetMode.call(bot.trader, m));
     world.tap('live!', status.id);
     await waitFor(() => world.lastSent(/Live mode is ON/), { what: 'live mode message' });
-    assert.equal(bot.trader.mode, 'live');
+    assert.deepEqual(modeRequests, ['live'], 'the confirmed tap asked for live mode once');
+    assert.equal(bot.trader.mode, 'practice', 'and the bot itself never left practice');
+    bot.trader.setMode = realSetMode;
 
     // Remove the wallet with buttons.
     world.tap(`rm?:${TRADER}`, wallets.id);

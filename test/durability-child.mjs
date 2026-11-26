@@ -4,6 +4,12 @@
 
 import { Store } from '../src/store.js';
 
+// R1: refuses to run without the no-live tripwire (inherited from test/run.mjs).
+if (!globalThis[Symbol.for('alexbot.no-live-tripwire')]) {
+  console.error('The no-live tripwire is not loaded. Run this through: node test/run.mjs');
+  process.exit(2);
+}
+
 const [file] = process.argv.slice(2);
 const store = new Store(file, { log: { info() {}, warn() {}, error() {} } });
 const big = Array.from({ length: 3000 }, (_, i) => ({ mint: `FakeMint${i}`.padEnd(44, 'x'), amount: String(1e6 + i), costSol: 0.1 }));

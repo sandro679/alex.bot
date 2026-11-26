@@ -335,9 +335,16 @@ export class CopyTrader extends EventEmitter {
   // ---------------------------------------------------------------- buying
 
   async copyBuy(owner, ev, signature, receivedAt) {
+    return this.copyBuyAs(this.mode, owner, ev, signature, receivedAt);
+  }
+
+  /**
+   * The copy-buy decision for one mode. The bot only ever calls it through copyBuy (the current
+   * mode); tests call it with 'live' and recording stand-ins while the bot stays in practice.
+   */
+  async copyBuyAs(mode, owner, ev, signature, receivedAt) {
     // A wallet can have its own buy size (e.g. more on your best trader); otherwise the global one.
     const base = this.settings();
-    const mode = this.mode;
     const s = { ...base, buySol: this.buySizeFor(mode, owner).sol };
     const book = this.book(mode);
     const who = esc(this.walletName(owner));

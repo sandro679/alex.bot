@@ -64,6 +64,11 @@ export async function createFakeWorld({ token = 'TOKEN', ownerId = 4242 } = {}) 
       }
       return result('ok');
     }
+    if (url.pathname === '/jup/execute') {
+      // R1: no test may execute a trade, even against this fake. Recorded by the tripwire, then refused.
+      globalThis[Symbol.for('alexbot.no-live-tripwire')].hit('fake world /jup/execute');
+      return json({ error: 'tests never execute trades' }, 403);
+    }
     if (url.pathname === '/jup/order') {
       if ((await w.intercept?.('jupiter', 'order', Object.fromEntries(url.searchParams))) === 'drop') return req.socket.destroy();
       if (req.headers['x-api-key'] === 'BAD') return json({ error: 'Invalid API key' }, 401);

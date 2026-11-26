@@ -277,3 +277,63 @@ Pause tap (R3). Plan: a command log in `state.json`, in stages A–F, each revie
   failure, never a skip.
 - Checked with a simulated Windows that has git, in an extracted zip: 7 ran, 8 were skipped, each
   with its reason. On Linux: 15 of 15 ran, 0 skipped.
+
+## Restart safety (roadmap R1: L1, L10, L18, L19)
+
+Name clash: the earlier "R1–R3" above were the Telegram problems. This R1 is the v4.8.0 roadmap
+stage: restarts always return to practice, live positions stay managed, a reliable startup notice,
+and protection when the bot wallet changes. In three commits, each reviewed before the next.
+
+### R1.1: no test may go live, sign or execute (tests only, plus one behaviour-preserving split)
+
+The rule is absolute: no test switches the running bot to live mode, signs anything or executes a
+trade, even with fake services, throwaway keys or the network guard.
+
+- `test/no-live-tripwire.mjs`, loaded into every test process. It replaces, with a recorder that
+  also throws: `CopyTrader.setMode('live')`, reading a live mode, saving a live mode,
+  `CopyTrader.liveSwap`, the real and fake Jupiter execute, and every Node signing call
+  (`crypto.sign`, `crypto.createSign`, WebCrypto `subtle.sign`, the named `sign` import). Each hit is
+  written to a ledger file at once and marks the process as failed, so a hit can't be hidden by code
+  that catches errors (`liveSwap` does).
+- `test/run.mjs` (`npm test` now runs it): creates and checks the ledger, starts node with the
+  tripwire both as `--import` and in `NODE_OPTIONS` (so child processes have it too, before any of
+  their code), keeps any `NODE_OPTIONS` already set (the network guard), and after the run fails if
+  the ledger can't be read, has any hit, or fewer processes reported the tripwire than there were
+  test files. `--script FILE` runs a long test the same way. The Windows runner uses it for all three
+  of its runs and reports the tripwire result for each.
+- Every test file, crash-kit child, durability child and long test refuses to run without the
+  tripwire.
+- `test/no-live-tripwire.test.js`: the tripwire is present in each test process and in children;
+  every route is caught (direct calls, the Telegram `/live CONFIRM` and 💰 tap, the dashboard live
+  switch, all signing calls; run in a child with its own ledger); the bot never imports test code or
+  replaces `liveSwap`/`setMode`; signing exists only at `wallet.js` (`crypto.sign`); no test switches
+  to live directly; `npm test` is the launcher.
+- `src/trader.js`: `copyBuy` now calls `copyBuyAs(this.mode, …)`, the same body as before. Tests call
+  `copyBuyAs('live', …)` with recording stand-ins while the bot stays in practice. No change in what
+  the bot does.
+- Converted tests (nothing goes live, signs or executes any more):
+  - `trader.test.js`, 4 live tests: the live buy and sale paths with a wallet that has only an address
+    and a recording stand-in for `liveSwap`. Kept: one buy request, the price-check order is the one
+    used, a failed sale is tried again and sells what the wallet really holds, an unknown buy result
+    is never retried and is tracked if the tokens arrived, the fee reserve refusal, no second trade
+    when the price ran away. No longer checked here: that the real `liveSwap` retries inside itself
+    and that a real signature verifies (that would need signing).
+  - `stress.test.js` live: 15 buys at once through the live path with stand-ins: one request per
+    position, no order used twice. No longer checked: signature validity.
+  - `e2e.test.js` (💰 tap) and `app.test.js` (dashboard): a recording stand-in on that bot's
+    `setMode` proves the confirmed request asks for live exactly once; the bot stays in practice.
+  - `wallet.test.js`: the RFC 8032 key test now *verifies* the RFC's published signature with our
+    key (no signing). The three `signTransaction` tests use the tripwire's recording stand-in for
+    `crypto.sign`: they check exactly which bytes would be signed, with which key, where the
+    signature goes, the signer index and the transaction id. No longer checked: that a real
+    signature verifies (Node's own crypto; the RFC check covers the key).
+  - `store.test.js`: the backup test changes `paused` instead of saving a live mode.
+  - `test/long/grand47.mjs`: the fake live phase (switch to live, real signing on a fake chain) is
+    replaced by prepared live positions written into the saved state during the restart (mode stays
+    practice), managed through a recording `liveSwap` stand-in: a stop-loss, a copied sale and a
+    missed sale must each happen for the right reason; any live buy attempt is a violation. No longer
+    covered end to end: live buys copied in the whole app (covered by the trader tests above).
+- `test/helpers.js`, `test/fakeworld.js`: the fake Jupiter execute (and the fake `/jup/execute`
+  route) is now a tripwire hit.
+- `tools/security/test/security.test.mjs`: the pinned `npm test` script value is now
+  `node test/run.mjs` (the check itself is unchanged).

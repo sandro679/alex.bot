@@ -1,0 +1,93 @@
+// Child process for no-live-tripwire.test.js ONLY. It runs with its own ledger (set by that test), tries
+// every forbidden route once (direct methods, signing calls, the Telegram /live CONFIRM and 💰 tap, the
+// dashboard live switch), and prints which ones the tripwire caught. Fake services and practice only;
+// the "funded" balance is a number in the fake RPC, not a real wallet.
+
+import crypto, { sign as namedSign } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { CopyTrader } from '../src/trader.js';
+import { Store } from '../src/store.js';
+import { Jupiter } from '../src/jupiter.js';
+import { generateKeypair, signTransaction } from '../src/wallet.js';
+import { createApp } from '../src/app.js';
+import { ROOT } from '../src/config.js';
+import { FakeJupiter, buildUnsignedTx, tmpDir, quietLog, waitFor } from './helpers.js';
+import { createFakeWorld } from './fakeworld.js';
+
+const T = globalThis[Symbol.for('alexbot.no-live-tripwire')];
+const results = {};
+async function attempt(name, fn) {
+  const before = T.hits.length;
+  let threw = false;
+  try {
+    await fn();
+  } catch {
+    threw = true;
+  }
+  results[name] = { threw, hits: T.hits.length - before };
+}
+
+// ---- direct routes
+const dir = tmpDir();
+const store = new Store(path.join(dir, 'state.json'), { log: quietLog });
+const trader = new CopyTrader({ store, rpc: {}, jupiter: {}, keypair: null, defaults: {}, log: quietLog });
+await attempt("setMode('live')", () => trader.setMode('live'));
+await attempt('reading a live mode', () => {
+  store.data.mode = 'live';
+  try {
+    return trader.mode;
+  } finally {
+    store.data.mode = 'practice';
+  }
+});
+await attempt('saving a live mode', () => {
+  store.data.mode = 'live';
+  try {
+    store.saveNow();
+  } finally {
+    store.data.mode = 'practice';
+  }
+});
+await attempt('CopyTrader.liveSwap', () => trader.liveSwap('So11111111111111111111111111111111111111112', 'X', 1n));
+await attempt('Jupiter.execute', () => new Jupiter({}).execute({ signedTransaction: '', requestId: '' }));
+await attempt('FakeJupiter.execute', () => new FakeJupiter().execute({}));
+const kp = generateKeypair(); // creating a key is allowed; signing with it is not
+await attempt('crypto.sign', () => crypto.sign(null, Buffer.alloc(1), kp.privateKey));
+await attempt("import { sign } from 'node:crypto'", () => namedSign(null, Buffer.alloc(1), kp.privateKey));
+await attempt('crypto.createSign', () => crypto.createSign('sha256'));
+await attempt('WebCrypto subtle.sign', async () => {
+  const k = await crypto.webcrypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']);
+  return crypto.webcrypto.subtle.sign('Ed25519', k.privateKey, new Uint8Array(1));
+});
+await attempt('wallet.js signTransaction', () => signTransaction(buildUnsignedTx([kp.address]).base64, kp));
+
+// ---- the whole app: Telegram and dashboard
+const world = await createFakeWorld({ token: '123456789:AAHfakeTokenFakeTokenFakeToken12' });
+world.lamports = 2_000_000_000; // a number in the fake RPC, so the "enough SOL" check passes
+const root = tmpDir();
+fs.copyFileSync(path.join(ROOT, '.env.example'), path.join(root, '.env.example'));
+const app = await createApp({ rootDir: root, port: 0, env: world.env, log: quietLog, onQuit: () => {} });
+try {
+  await waitFor(() => app.ctx.bot?.tg?.polledOnce, { what: 'bot ready', timeoutMs: 15_000 });
+  await attempt('Telegram /live CONFIRM', async () => {
+    const before = T.hits.length;
+    world.say('/live CONFIRM');
+    await waitFor(() => T.hits.length > before, { what: 'tripwire', timeoutMs: 10_000 });
+  });
+  await attempt('Telegram 💰 live! tap', async () => {
+    const before = T.hits.length;
+    const msg = world.sent.at(-1);
+    world.tap('live!', msg.id);
+    await waitFor(() => T.hits.length > before, { what: 'tripwire', timeoutMs: 10_000 });
+  });
+  await attempt('dashboard /api/mode live', async () => {
+    const r = await fetch(`${app.url}api/mode`, { method: 'POST', headers: { 'content-type': 'application/json', 'X-Alex-Bot': '1' }, body: JSON.stringify({ mode: 'live', confirm: true }) });
+    if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
+  });
+  results.modeAfterAll = app.ctx.bot.trader.state.mode;
+} finally {
+  await app.stop();
+  world.close?.();
+}
+process.stdout.write(`SELFTEST ${JSON.stringify(results)}\n`);

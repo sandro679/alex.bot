@@ -12,6 +12,6 @@
     "start:server": "node src/app.js --no-browser",
     "check": "node src/cli.js check",
     "show-key": "node src/cli.js show-key",
-    "test": "node --test test/*.test.js"
+    "test": "node test/run.mjs"
   }
 }

@@ -4,8 +4,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CopyTrader } from '../src/trader.js';
-import { generateKeypair } from '../src/wallet.js';
-import { makeTx, tb, randomAddress, tmpStore, FakeJupiter, FakeRpc, quietLog } from './helpers.js';
+import { detectSwaps } from '../src/parse.js';
+import { makeTx, tb, randomAddress, tmpStore, FakeJupiter, FakeRpc, quietLog, addressOnlyWallet, liveStandIn } from './helpers.js';
 
 const SOL = 1_000_000_000;
 const RENT = 2_039_280;
@@ -95,20 +95,30 @@ test('stress: 20 coins bought and sold at almost the same moment end up consiste
   assert.equal(trader.inFlight.size, 0);
 });
 
-test('stress (live): 15 buys at once with a real signing wallet: one execute per position, all signatures valid', async () => {
-  const kp = generateKeypair();
+test('stress (live path, bot stays in practice, stand-ins): 15 buys at once: one live buy request per position, none twice', async () => {
+  const kp = addressOnlyWallet();
   const { trader, jupiter } = setup({ keypair: kp, defaults: { maxOpenPositions: 6, dailyLimitSol: 100 } });
+  // Each stand-in answer takes 0–25 ms, like a real network, so the buys overlap.
+  const calls = liveStandIn(trader, { quote: (_i, _o, amount) => amount / 1000n });
+  const recorded = trader.liveSwap;
+  trader.liveSwap = async (...a) => (await sleep(Math.random() * 25), recorded(...a));
   const A = randomAddress();
   await trader.addWallet(A, 'a');
-  trader.setMode('live');
   await trader.refreshBalance();
   const mints = Array.from({ length: 15 }, () => randomAddress());
   for (const m of mints) jupiter.prices[m] = 1000;
-  await Promise.all(mints.map((m, i) => trader.processTx(buyTx(A, m), `l${i}`, [A], Date.now())));
+  await Promise.all(
+    mints.map(async (m, i) => {
+      const tx = buyTx(A, m);
+      for (const ev of detectSwaps(tx, A)) await trader.copyBuyAs('live', A, ev, `l${i}`, Date.now());
+    }),
+  );
+  assert.equal(trader.state.mode, 'practice', 'the bot never left practice');
   assert.equal(Object.keys(trader.book('live')).length, 6);
-  assert.equal(jupiter.executes.length, 6);
-  assert.ok(jupiter.executes.every((e) => e.valid));
-  assert.equal(new Set(jupiter.executes.map((e) => e.requestId)).size, 6, 'no order executed twice');
+  assert.equal(calls.length, 6, 'one live buy request per position');
+  assert.equal(new Set(calls.map((c) => c.firstOrder?.requestId)).size, 6, 'no order used twice');
+  assert.ok(calls.every((c) => jupiter.pending.get(c.firstOrder?.requestId)?.taker === kp.address));
+  assert.equal(trader.inFlight.size, 0);
 });
 
 test('stress: with all positions full, 30 more buys give one "positions full" message, not 30', async () => {

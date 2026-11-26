@@ -156,9 +156,18 @@ test('setup screen → bot running → dashboard actions → restart keeps every
     await assert.rejects(api.post('/api/mode', { mode: 'live' }), /confirm/);
     await assert.rejects(api.post('/api/mode', { mode: 'live', confirm: true }), /Send at least/);
     world.lamports = 2_000_000_000;
+    // R1: the bot is never switched to live in a test. A recording stand-in on this bot's trader
+    // takes the switch request: confirmed + enough SOL asks for live exactly once.
+    const trader = app.ctx.bot.trader;
+    const modeRequests = [];
+    const realSetMode = trader.setMode;
+    trader.setMode = (m) => (modeRequests.push(m), m === 'live' ? undefined : realSetMode.call(trader, m));
     await api.post('/api/mode', { mode: 'live', confirm: true });
-    assert.equal((await api.get('/api/state')).mode, 'live');
+    assert.deepEqual(modeRequests, ['live'], 'confirmed with enough SOL: live mode was asked for once');
+    assert.equal((await api.get('/api/state')).mode, 'practice', 'and the bot itself never left practice');
     await api.post('/api/mode', { mode: 'practice' });
+    assert.deepEqual(modeRequests, ['live', 'practice']);
+    trader.setMode = realSetMode;
 
     await assert.rejects(api.post('/api/wallet/key', {}), /confirm/);
     const { privateKey, address } = await api.post('/api/wallet/key', { confirm: true });

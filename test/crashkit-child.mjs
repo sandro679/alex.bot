@@ -11,6 +11,12 @@ import { Store } from '../src/store.js';
 import { Telegram } from '../src/telegram.js';
 import { CopyTrader } from '../src/trader.js';
 
+// R1: refuses to run without the no-live tripwire (inherited from test/run.mjs).
+if (!globalThis[Symbol.for('alexbot.no-live-tripwire')]) {
+  console.error('The no-live tripwire is not loaded. Run this through: node test/run.mjs');
+  process.exit(2);
+}
+
 const cfg = JSON.parse(process.argv[2]);
 process.on('disconnect', () => process.exit(1)); // the test process is gone: stop too
 const rec = (o) => fs.appendFileSync(cfg.logFile, `${JSON.stringify({ pid: process.pid, at: Date.now(), ...o })}\n`);

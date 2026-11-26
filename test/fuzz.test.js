@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { detectSwaps, describeTx, notTradeKind, accountKeys, SOL_MINT, USDC_MINT } from '../src/parse.js';
+import './helpers.js'; // R1: stops here if the no-live tripwire is missing
 
 // Small seeded random generator, so a failure can be reproduced.
 function rng(seed) {

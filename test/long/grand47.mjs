@@ -1,6 +1,6 @@
 // 20-minute grand test: the whole app (bot + Telegram + dashboard) against a chaotic fake Solana, with a real
 // headless browser clicking the screen and a fake Telegram user poking commands and buttons. Phases: defaults →
-// all v4.6 trading features on → restart → live mode with real signing → feed outages → two-copies conflict →
+// all v4.6 trading features on → restart (with prepared live positions) → live positions managed by recording stand-ins, the bot staying in practice → feed outages → two-copies conflict →
 // back to practice → panic sell. Rules ("invariants") are checked every second; everything odd is written down.
 import fs from 'node:fs';
 import { tripView as vsTripView, vsSummary } from '../../src/vs.js';
@@ -12,8 +12,14 @@ import { spawn } from 'node:child_process';
 import { createApp } from '../../src/app.js';
 import { ROOT } from '../../src/config.js';
 import * as b58 from '../../src/base58.js';
-import { makeTx, tb, randomAddress, tmpDir, quietLog, waitFor, buildUnsignedTx, verifySignatureAt } from '../helpers.js';
+import { makeTx, tb, randomAddress, tmpDir, quietLog, waitFor, buildUnsignedTx } from '../helpers.js';
 import { createFakeWorld, USDC_MINT, SOL_MINT } from '../fakeworld.js';
+
+// R1: refuses to run without the no-live tripwire: node test/run.mjs --script test/long/grand47.mjs MINUTES
+if (!globalThis[Symbol.for('alexbot.no-live-tripwire')]) {
+  console.error('The no-live tripwire is not loaded. Run this through: node test/run.mjs --script test/long/grand47.mjs');
+  process.exit(2);
+}
 
 const MINUTES = Number(process.argv[2] ?? 20);
 // Mandatory (tools/security/README.md): this test runs only under the network guard.
@@ -118,32 +124,11 @@ globalThis.fetch = async (url, opts = {}) => {
     return jsonRes(o);
   }
   if (u.host === world.base && u.pathname === '/jup/execute') {
-    await sleep(100 + Math.random() * 400);
+    // R1: no test executes a trade. Reaching this is a tripwire hit and a violation.
     stats.executes++;
-    const { signedTransaction, requestId } = JSON.parse(opts.body);
-    const p = pending.get(requestId);
-    pending.delete(requestId);
-    if (!p) return jsonRes({ status: 'Failed', code: -1, error: 'unknown request' });
-    if (!verifySignatureAt(signedTransaction, 0, b58.decode(p.taker))) {
-      stats.badSignatures++;
-      violate('live', `bad signature on ${requestId}`);
-      return jsonRes({ status: 'Failed', code: -2 });
-    }
-    if (!hold && Math.random() < 0.03) return stats.execFail++, jsonRes({ status: 'Failed', code: -1000, error: 'failed to land' });
-    // It lands: move the balances like the chain would.
-    if (p.inputMint === SOL_MINT) {
-      world.lamports -= Number(p.inAmount);
-      setBal(`${p.taker}:${p.outputMint}`, bal(`${p.taker}:${p.outputMint}`) + p.outAmount);
-    } else {
-      const left = bal(`${p.taker}:${p.inputMint}`) - p.inAmount;
-      if (left < 0n) violate('live', `sold more ${p.inputMint.slice(0, 6)} than the bot holds`);
-      setBal(`${p.taker}:${p.inputMint}`, left);
-      world.lamports += Number(p.outAmount);
-    }
-    if (world.lamports < 0) violate('live', 'SOL balance went negative');
-    // Sometimes the connection drops after the swap landed: the bot must not buy twice.
-    if (!hold && p.inputMint === SOL_MINT && Math.random() < 0.01) throw (stats.droppedAfterLanding++, new TypeError('fetch failed'));
-    return jsonRes({ status: 'Success', code: 0, signature: `sig_${requestId}`, totalInputAmount: p.inAmount.toString(), totalOutputAmount: p.outAmount.toString() });
+    globalThis[Symbol.for('alexbot.no-live-tripwire')].hit('long test: fake /jup/execute');
+    violate('live', 'a trade execution was attempted');
+    return jsonRes({ error: 'tests never execute trades' }, 403);
   }
   if (u.host === world.base && u.pathname === '/rpc') {
     if (chaosOn && !hold && Math.random() < 0.025) return stats.rpc429++, new Response('busy', { status: 429 });
@@ -286,7 +271,51 @@ const phaseBuys = []; // [{ name, from, buysAtStart }]
 const totalBuys = () => { const t = app.ctx.bot?.trader; return t ? t.state.stats.practice.buys + t.state.stats.live.buys : 0; };
 const phase = { name: 'defaults', maxcoinOn: null, maxcoinOff: null, conflictOn: null, conflictOff: null, restartOk: null, panicOk: null };
 const pauses = new Map(); // address -> [{ from, to }]
-let liveSeen = false;
+// R1: live positions come only from a prepared saved state (written while the bot is stopped); the bot
+// stays in practice. Their exits go through a recording stand-in for this trader's liveSwap.
+const liveFixture = []; // [{ mint, tr, expect }]
+const liveSwaps = []; // what the stand-in was asked to do
+let liveBuyAttempts = 0;
+function installLiveStandIn(t) {
+  t.liveSwap = async (inputMint, outputMint, amount) => {
+    const rec = { at: Date.now(), inputMint, outputMint, amount: BigInt(amount), side: inputMint === SOL_MINT ? 'buy' : 'sell', phase: phase.name };
+    liveSwaps.push(rec);
+    if (rec.side === 'buy') {
+      liveBuyAttempts++;
+      violate('live', 'a live BUY was attempted while the bot is in practice');
+      throw new Error('stand-in: live buys are not allowed');
+    }
+    await sleep(50 + Math.random() * 200);
+    if (!hold && Math.random() < 0.03) throw Object.assign(new Error("the swap didn't go through (stand-in: failed to land)"), { retryable: true });
+    const held = bal(`${botAddress}:${inputMint}`);
+    if (rec.amount > held) violate('live', `asked to sell more ${inputMint.slice(0, 6)} than the bot holds`);
+    setBal(`${botAddress}:${inputMint}`, held - rec.amount);
+    const out = BigInt(Math.floor(Number(rec.amount) * priceOf(inputMint)));
+    world.lamports += Number(out);
+    return { signature: `standin_${liveSwaps.length}`, inAmount: rec.amount, outAmount: out };
+  };
+}
+/** Adds prepared live positions to the saved state on disk (the bot is stopped; mode stays practice). */
+function writeLiveFixture(stateFile) {
+  const st = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  if (st.mode !== 'practice') violate('live', `saved mode was ${st.mode} before the fixture`);
+  st.positions.live ??= {};
+  const expects = ['stop-loss', 'copied sell', 'missed sell', 'kept'];
+  for (let i = 0; i < 4; i++) {
+    const tr = cleanTraders()[i];
+    const mint = randomAddress();
+    const units = 1_000_000;
+    price.set(mint, 100);
+    frozen.add(mint);
+    // Only the "kept" coin joins the random traffic; the others are sold by their own deterministic step.
+    if (i === 3) tr.holding.set(mint, units);
+    world.balances.set(`${tr.a}:${mint}`, String(units));
+    setBal(`${botAddress}:${mint}`, BigInt(units));
+    st.positions.live[mint] = { mint, symbol: `LIVE${i}`, name: null, decimals: 6, amount: String(units), costSol: 0.1, peakSol: 0.1, realizedSol: 0, source: tr.a, openedAt: Date.now() - 10 * 60_000, buyTx: `prepared_${i}`, traderTx: null, entryGapPct: 0, boughtSol: 0.1, trader: { buyPrice: 100 / SOL, buyAmount: String(units), soldAmount: '0', soldSol: 0, out: false } };
+    liveFixture.push({ mint, tr, expect: expects[i] });
+  }
+  fs.writeFileSync(stateFile, JSON.stringify(st));
+}
 
 async function setSettings(values) {
   await call('/api/settings', { values });
@@ -507,10 +536,14 @@ const schedule = [
     oldBot.store.saveNow();
     const ot = oldBot.trader;
     const savedAtStop = { pos: { practice: Object.keys(ot.book('practice')).sort(), live: Object.keys(ot.book('live')).sort() }, stats: JSON.stringify(ot.state.stats), wallets: JSON.stringify(Object.entries(ot.state.wallets).map(([a, w]) => [a, w.name, !!w.paused, w.buySol ?? null])) };
-    log('app stopped; starting again');
+    writeLiveFixture(path.join(root, 'data', 'state.json'));
+    savedAtStop.pos.live = [...savedAtStop.pos.live, ...liveFixture.map((f) => f.mint)].sort();
+    log('app stopped; prepared', liveFixture.length, 'live positions in the saved state (mode practice); starting again');
     await sleep(2500);
     app = await startApp();
     await waitFor(() => app.ctx.bot, { what: 'bot after restart' });
+    installLiveStandIn(app.ctx.bot.trader);
+    if (app.ctx.bot.trader.state.mode !== 'practice') violate('live', 'the bot is not in practice after the restart');
     await waitFor(() => app.ctx.bot.stream.isOpen(), { what: 'feed open after restart', timeoutMs: 20_000 }).catch(() => {});
     gap.to = Date.now();
     const t2 = trader();
@@ -527,14 +560,37 @@ const schedule = [
     startPhase('after restart');
   }],
   [at(10), async () => {
-    startPhase('live');
-    world.lamports = 25 * SOL;
-    await sleep(31_000); // the bot reads its balance every 30 s
-    await call('/api/mode', { mode: 'live', confirm: true });
-    liveSeen = true;
-    log('LIVE mode on (fake money, real signing)');
-    await copyCheck('live mode (fake chain)', 'live');
-    startPhase('live (random traffic)');
+    startPhase('live positions managed (stand-ins, bot in practice)');
+    const t = trader();
+    const r = { check: 'live positions managed', exits: {}, problems: [] };
+    const [sl, copied, missed, kept] = liveFixture;
+    price.set(sl.mint, 40); // −60%: under the 50% stop-loss
+    copied.tr.holding.set(copied.mint, 1_000_000);
+    cleanSell(copied.tr, copied.mint); // the trader sells everything: copied
+    missed.tr.holding.delete(missed.mint); // the trader sold where the bot can't see it: the missed-sell check
+    world.balances.delete(`${missed.tr.a}:${missed.mint}`);
+    for (const f of [sl, copied, missed]) {
+      try {
+        await waitFor(() => !t.book('live')[f.mint], { what: `${f.expect} of ${f.mint.slice(0, 6)}`, timeoutMs: 240_000, intervalMs: 500 });
+        const h = [...t.state.history].reverse().find((x) => x.mode === 'live' && x.side === 'sell' && x.mint === f.mint);
+        const ok = { 'stop-loss': /stop-loss/, 'copied sell': /sold everything/, 'missed sell': /no longer holds/ }[f.expect].test(h?.reason ?? '');
+        r.exits[f.expect] = ok ? 'ok' : `sold, but reason was ${h?.reason}`;
+        if (!ok) r.problems.push(`${f.expect}: ${h?.reason}`);
+      } catch (e) {
+        r.exits[f.expect] = 'not sold';
+        r.problems.push(`${f.expect}: ${e.message}`);
+      }
+    }
+    if (!t.book('live')[kept.mint] && !liveSwaps.some((x) => x.inputMint === kept.mint)) r.problems.push('the kept live position vanished without a sale');
+    r.liveSells = liveSwaps.filter((x) => x.side === 'sell').length;
+    r.liveBuyAttempts = liveBuyAttempts;
+    r.mode = t.state.mode;
+    if (r.mode !== 'practice') r.problems.push(`mode ${r.mode}`);
+    phase.liveExitsOk = r.problems.length === 0;
+    if (!phase.liveExitsOk) violate('live exits', JSON.stringify(r));
+    checks.push(r);
+    log('CHECK', JSON.stringify(r));
+    startPhase('practice traffic, live positions still managed');
   }],
   [at(14), async () => {
     startPhase('feed outages');
@@ -914,7 +970,7 @@ startPhase('end');
 // (the old "some buys in every phase" checks were replaced by the deterministic copy and pause checks,
 //  and by full accounting of every generated buy below)
 const liveBuys = app.ctx.bot.trader.state.stats.live.buys;
-void liveBuys; // live copying is proven by the deterministic live copy check
+if (liveBuys !== 0) violate('live', `${liveBuys} live buys recorded (the bot must stay in practice)`);
 log('trading stopped; letting the bot settle');
 await sleep(8000);
 clearInterval(ruleTimer);
@@ -979,7 +1035,7 @@ for (const m of world.sent) {
 }
 const report = {
   minutes: MINUTES,
-  phasesOk: { restartKeptEverything: phase.restartOk, liveModeUsed: liveSeen, panicSellEmptied: phase.panicOk },
+  phasesOk: { restartKeptEverything: phase.restartOk, liveExitsManaged: phase.liveExitsOk ?? false, liveBuyAttempts, panicSellEmptied: phase.panicOk },
   traderActivity: counts,
   telegramUser: tgCounts,
   browserActions: Object.values(uiCounts).reduce((a, b) => a + b, 0),

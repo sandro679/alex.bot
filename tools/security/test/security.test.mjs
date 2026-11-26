@@ -249,7 +249,7 @@ test('separation: the bot never loads anything from tools/, and npm scripts are 
     assert.doesNotMatch(fs.readFileSync(path.join(REPO, 'src', f), 'utf8'), /tools\//, f);
   }
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8'));
-  assert.equal(pkg.scripts.test, 'node --test test/*.test.js');
+  assert.equal(pkg.scripts.test, 'node test/run.mjs'); // R1: the no-live tripwire launcher (approved change)
   assert.equal(pkg.scripts.start, 'node src/app.js');
   assert.doesNotMatch(fs.readFileSync(path.join(REPO, 'Start Alex Bot.bat'), 'utf8'), /tools/);
   for (const f of fs.readdirSync(path.join(REPO, 'tools', 'security'), { recursive: true })) {

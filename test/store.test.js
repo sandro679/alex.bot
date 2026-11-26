@@ -17,10 +17,10 @@ test('daily backups: one copy per day, only the last 7 kept, never overwritten',
   for (let d = 1; d <= 10; d++) store.backup(`2026-11-${String(d).padStart(2, '0')}`);
   const files = fs.readdirSync(path.join(dir, 'backups')).sort();
   assert.deepEqual(files, ['04', '05', '06', '07', '08', '09', '10'].map((d) => `state-2026-11-${d}.json`));
-  store.data.mode = 'live';
+  store.data.paused = true; // a change after the day's backup (R1: tests never save a live mode)
   store.saveNow();
   store.backup('2026-11-10');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'backups', 'state-2026-11-10.json'), 'utf8')).mode, 'practice', "a day's backup is not overwritten");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'backups', 'state-2026-11-10.json'), 'utf8')).paused, false, "a day's backup is not overwritten");
   store.backup('../../evil');
   assert.equal(fs.readdirSync(path.join(dir, 'backups')).length, 7, 'bad names are ignored');
 });

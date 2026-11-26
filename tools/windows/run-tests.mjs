@@ -7,7 +7,9 @@
 // Everything uses practice mode and fake services on this computer only; the tests make their own
 // fake keys and settings in temporary folders. Your real Alex Bot folder, keys and .env are not
 // used. The network guard is loaded into every test process: a connection that leaves the computer
-// is blocked and recorded. The summary has no file paths or user names.
+// is blocked and recorded. Every run also goes through test/run.mjs, which loads the no-live
+// tripwire into every test process: no test may switch to live mode, sign anything or execute a
+// trade, and a run where that was tried fails. The summary has no file paths or user names.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -57,12 +59,14 @@ say(`System: ${os.platform()} ${os.release()} · ${os.arch()} · ${os.cpus()[0]?
 say(`Started: ${new Date().toISOString()}`);
 
 const results = [];
-results.push(run('Bot tests (npm test)', ['--test', '--test-reporter=tap', 'test/*.test.js']));
-const rc = run('Random crash scenarios (30)', [path.join('test', 'long', 'random-crash.mjs'), '30', '1001']);
+const RUN = path.join('test', 'run.mjs');
+results.push(run('Bot tests (npm test)', [RUN, '--test-reporter=tap', 'test/*.test.js']));
+const rc = run('Random crash scenarios (30)', [RUN, '--script', path.join('test', 'long', 'random-crash.mjs'), '30', '1001']);
 results.push(rc);
-results.push(run('Security tests', ['--test', '--test-reporter=tap', 'tools/security/test/*.test.mjs']));
+results.push(run('Security tests', [RUN, '--test-reporter=tap', 'tools/security/test/*.test.mjs']));
 
 say('');
+for (const r of results) r.tripwire = `${r.out}\n${r.err}`.match(/^TRIPWIRE (OK|FAILED).*$/m)?.[0] ?? null;
 for (const r of results) {
   if (r.label.startsWith('Random')) {
     const done = r.out.match(/^DONE (.*)$/m)?.[1];
@@ -74,6 +78,7 @@ for (const r of results) {
     for (const k of r.skips) say(`  SKIPPED: ${k}`);
     if (Number.isNaN(r.tests)) say(`  (no test summary; last error output: ${r.err.trim().split('\n').slice(-5).join(' | ').slice(0, 600)})`);
   }
+  say(`  ${r.tripwire ?? 'TRIPWIRE: no result (counts as a failure)'}`);
 }
 
 const guard = fs.existsSync(guardLog) ? fs.readFileSync(guardLog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
@@ -84,7 +89,7 @@ say(`Network guard: ${guard.filter((g) => g.kind === 'summary').length} test pro
 for (const h of hits.slice(0, 10)) say(`  GUARD: ${h.kind} ${h.host ?? ''}${h.port ? `:${h.port}` : ''}${h.path ? ' (a file outside the temp folder)' : ''}`);
 fs.rmSync(guardLog, { force: true });
 
-const ok = results.every((r) => r.code === 0) && hits.length === 0;
+const ok = results.every((r) => r.code === 0 && /^TRIPWIRE OK/.test(r.tripwire ?? '')) && hits.length === 0;
 say('');
 say(ok ? 'RESULT: everything passed.' : 'RESULT: something failed or was blocked (see above).');
 fs.writeFileSync(OUT, `${lines.join('\n')}\n`);

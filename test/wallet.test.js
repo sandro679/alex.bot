@@ -5,7 +5,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as b58 from '../src/base58.js';
 import { keypairFromSecret, generateKeypair, parseSecret, secretToBase58, signTransaction, loadOrCreateKeypair } from '../src/wallet.js';
-import { buildUnsignedTx, verifySignatureAt, tmpDir } from './helpers.js';
+import { buildUnsignedTx, tmpDir } from './helpers.js';
+
+// R1: tests never sign. Only the no-live tripwire's recording stand-in may answer crypto.sign here:
+// it records exactly what would be signed, with which key, and returns fixed bytes.
+const TRIPWIRE = globalThis[Symbol.for('alexbot.no-live-tripwire')];
+const FIXED = Buffer.alloc(64, 0xab);
+function signWithStandIn(base64, kp) {
+  const seen = [];
+  const before = TRIPWIRE.standInUses;
+  const out = TRIPWIRE.withSignStandIn((alg, data, key) => (seen.push({ alg, data: Buffer.from(data), key }), FIXED), () => signTransaction(base64, kp));
+  assert.equal(TRIPWIRE.standInUses - before, 1, 'exactly one signing call, answered by the stand-in');
+  assert.equal(TRIPWIRE.hits.length, 0, 'nothing reached real signing');
+  return { ...out, seen };
+}
 
 test('base58 matches known vectors', () => {
   assert.equal(b58.encode(Buffer.from('Hello World!')), '2NEpo7TZRRrLZSi2U');
@@ -27,8 +40,11 @@ test('ed25519 keypair matches the RFC 8032 test vector', () => {
   const pub = Buffer.from('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', 'hex');
   const kp = keypairFromSecret(Buffer.concat([seed, pub]));
   assert.equal(kp.address, b58.encode(pub));
-  const sig = crypto.sign(null, Buffer.alloc(0), kp.privateKey).toString('hex');
-  assert.equal(sig, 'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b');
+  // The RFC's published signature of the empty message verifies with the key we derived (no signing).
+  const rfcSig = Buffer.from('e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b', 'hex');
+  assert.equal(crypto.verify(null, Buffer.alloc(0), kp.privateKey, rfcSig), true);
+  rfcSig[0] ^= 1;
+  assert.equal(crypto.verify(null, Buffer.alloc(0), kp.privateKey, rfcSig), false);
 });
 
 test('secret keys round-trip through Phantom (base58) and solana-keygen (JSON) formats', () => {
@@ -51,31 +67,40 @@ test('wallet file is created once, private to the user, and reloaded', () => {
   assert.equal(b.keypair.address, a.keypair.address);
 });
 
-test('signs a v0 transaction where the bot is the fee payer', () => {
+test('signTransaction (recording stand-in, nothing signed): v0 transaction where the bot pays the fee', () => {
   const kp = generateKeypair();
-  const { base64 } = buildUnsignedTx([kp.address]);
-  const { signed, signerIndex, txid } = signTransaction(base64, kp);
+  const { base64, message } = buildUnsignedTx([kp.address]);
+  const { signed, signerIndex, txid, seen } = signWithStandIn(base64, kp);
   assert.equal(signerIndex, 0);
-  assert.ok(verifySignatureAt(signed, 0, kp.publicKey));
-  assert.equal(b58.decode(txid).length, 64);
+  assert.deepEqual(seen[0].data, message, 'exactly the transaction message would be signed');
+  assert.equal(seen[0].alg, null);
+  assert.equal(seen[0].key, kp.privateKey, 'with the bot wallet key');
+  const raw = Buffer.from(signed, 'base64');
+  assert.deepEqual(raw.subarray(1, 65), FIXED, 'the signature goes into the bot wallet slot');
+  assert.deepEqual(raw.subarray(65), message, 'the message is unchanged');
+  assert.equal(txid, b58.encode(FIXED), 'the transaction id is the first signature');
 });
 
-test('signs a legacy transaction', () => {
+test('signTransaction (recording stand-in, nothing signed): legacy transaction', () => {
   const kp = generateKeypair();
-  const { base64 } = buildUnsignedTx([kp.address], { legacy: true });
-  assert.ok(verifySignatureAt(signTransaction(base64, kp).signed, 0, kp.publicKey));
+  const { base64, message } = buildUnsignedTx([kp.address], { legacy: true });
+  const { signed, signerIndex, seen } = signWithStandIn(base64, kp);
+  assert.equal(signerIndex, 0);
+  assert.deepEqual(seen[0].data, message);
+  assert.deepEqual(Buffer.from(signed, 'base64').subarray(1, 65), FIXED);
 });
 
-test('partially signs when someone else (e.g. a Jupiter market maker) signs first', () => {
+test('signTransaction (recording stand-in, nothing signed): partial signing when someone else (e.g. a Jupiter market maker) signs first', () => {
   const kp = generateKeypair();
   const other = generateKeypair();
-  const { base64 } = buildUnsignedTx([other.address, kp.address]);
-  const { signed, signerIndex, txid } = signTransaction(base64, kp);
+  const { base64, message } = buildUnsignedTx([other.address, kp.address]);
+  const { signed, signerIndex, txid, seen } = signWithStandIn(base64, kp);
   assert.equal(signerIndex, 1);
   assert.equal(txid, null);
-  assert.ok(verifySignatureAt(signed, 1, kp.publicKey));
+  assert.deepEqual(seen[0].data, message);
   const raw = Buffer.from(signed, 'base64');
   assert.ok(raw.subarray(1, 65).every((b) => b === 0), 'other signer slot left empty');
+  assert.deepEqual(raw.subarray(65, 129), FIXED, "the bot's slot is the second one");
 });
 
 test('refuses to sign transactions that are not for the bot wallet, or v1 transactions', () => {

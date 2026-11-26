@@ -5,13 +5,18 @@ chaotic fake Solana (Helius and Jupiter), a fake Telegram, simulated traders and
 user. A headless Chrome uses the dashboard. Everything is practice mode and fakes; nothing real is
 contacted and no real key or money is involved. It is not part of `npm test`.
 
+**R1: no live mode, ever.** The bot is never switched to live, nothing is signed and no trade is
+executed, not even against the fakes. Both long tests must be started through `test/run.mjs
+--script`, which loads the no-live tripwire (they refuse to start without it), and the run fails if
+the tripwire recorded anything.
+
 ## Running it
 
 From the project folder, with a fresh guard log:
 
 ```
 NODE_OPTIONS="--import=./tools/security/no-network-guard.mjs" GUARD_LOG=/tmp/long-guard.jsonl \
-  node test/long/grand47.mjs 6
+  node test/run.mjs --script test/long/grand47.mjs 6
 ```
 
 The number is the run length in minutes (default 20; all phases scale with it). Results (log,
@@ -20,9 +25,14 @@ start, or to `GRAND_OUT` if set. The test refuses to write results inside the pr
 
 ## What it checks
 
-- **Deterministic copy checks** (at the start, after the restart and in the fake live phase): with
-  the traders, the simulated user and the chaos on hold, 5 clean buys must all be copied (in the fake
-  live phase also signed and sent).
+- **Deterministic copy checks** (at the start and after the restart): with the traders, the
+  simulated user and the chaos on hold, 5 clean buys must all be copied.
+- **Live positions managed (R1, replaces the old fake live phase):** while the bot is stopped for the
+  restart, 4 live positions are added to the saved state (the mode stays practice). After the start,
+  the trader's `liveSwap` is a recording stand-in (it moves the fake chain's balances; nothing is
+  signed or sent). The check makes one coin hit its stop-loss, one trader sell everything (copied)
+  and one trader sell where the bot can't see it (missed-sell check); each must be sold for that
+  reason. Any live buy attempt, any execution, or the mode not being practice is a violation.
 - **Pause check:** `/pause` typed, then the Resume button tapped. Buys are rejected while paused,
   sells are still copied, buys are copied again after the resume.
 - **Restart check:** the state saved at stop must match the state after start.
@@ -72,10 +82,11 @@ a few more, and then checks six rules:
 
 ```
 NODE_OPTIONS="--import=./tools/security/no-network-guard.mjs" GUARD_LOG=/tmp/rc-guard.jsonl \
-  node test/long/random-crash.mjs 300 [first-seed]
+  node test/run.mjs --script test/long/random-crash.mjs 300 [first-seed]
 ```
 
-Exit code 1 if any scenario breaks a rule, or if the guard recorded anything. A failing seed can be
+Exit code 1 if any scenario breaks a rule, if the guard recorded anything, or if the no-live
+tripwire recorded anything. A failing seed can be
 run again with the same script. `npm test` runs 10 scenarios (`test/random-crash.test.js`), plus a
 fixed scenario that must break rules 1 and 2 when the bot runs without its command log. That proves
 the checks can fail.
