@@ -24,7 +24,9 @@ process.on('exit', () => {
  * A bot folder with `positions` open practice coins (COIN1, COIN2, …, oldest first) and, if `ai` is
  * a fake AI server, chat turned on. `paused` / `mode` set the saved state before the first start.
  */
-export async function crashWorld({ positions = 0, ai = null, paused = false, failSavesFrom = null, failSavesDuring = null, failSavesAtSell = false, noCommandLog = false } = {}) {
+// R1.2: failSavesAtStart: every save fails from the very start. standIns: the started copy's trader gets
+// recording stand-ins for liveSwap and setMode (records 'liveSwap' / 'setMode'; live is refused).
+export async function crashWorld({ positions = 0, ai = null, paused = false, failSavesFrom = null, failSavesDuring = null, failSavesAtSell = false, noCommandLog = false, failSavesAtStart = false, standIns = false } = {}) {
   const world = await createFakeWorld({ token: TOKEN, ownerId: OWNER });
   const root = tmpDir();
   fs.copyFileSync(path.join(ROOT, '.env.example'), path.join(root, '.env.example'));
@@ -62,7 +64,7 @@ export async function crashWorld({ positions = 0, ai = null, paused = false, fai
     async start() {
       const before = records().length;
       // The ipc channel lets the child notice when this process is gone, so no copy is left running.
-      child = spawn(process.execPath, [CHILD, JSON.stringify({ root, env, logFile, failSavesFrom, failSavesDuring, failSavesAtSell, noCommandLog })], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+      child = spawn(process.execPath, [CHILD, JSON.stringify({ root, env, logFile, failSavesFrom, failSavesDuring, failSavesAtSell, noCommandLog, failSavesAtStart, standIns })], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
       live.add(child);
       child.once('exit', () => live.delete(child));
       let stderr = '';
@@ -116,6 +118,8 @@ export async function crashWorld({ positions = 0, ai = null, paused = false, fai
     errors: () => records().filter((r) => r.kind === 'error' || r.kind === 'crash'),
     /** The state file as it is on disk. */
     state: () => JSON.parse(fs.readFileSync(stateFile, 'utf8')),
+    /** Replace the saved state (only while no copy is running): a prepared saved state. */
+    writeState: (data) => fs.writeFileSync(stateFile, JSON.stringify(data)),
     openCoins: (s = k.state()) => Object.values(s.positions?.practice ?? {}).map((p) => p.symbol).sort(),
     sent: (re) => world.sent.filter((m) => re.test(m.text)),
     async close() {

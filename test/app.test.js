@@ -164,7 +164,13 @@ test('setup screen → bot running → dashboard actions → restart keeps every
     trader.setMode = (m) => (modeRequests.push(m), m === 'live' ? undefined : realSetMode.call(trader, m));
     await api.post('/api/mode', { mode: 'live', confirm: true });
     assert.deepEqual(modeRequests, ['live'], 'confirmed with enough SOL: live mode was asked for once');
-    assert.equal((await api.get('/api/state')).mode, 'practice', 'and the bot itself never left practice');
+    const afterLive = await api.get('/api/state');
+    assert.equal(afterLive.mode, 'practice', 'and the bot itself never left practice');
+    // R1.2: read-only startup-notice status: delivered only when Telegram confirmed it; no secrets.
+    assert.deepEqual(Object.keys(afterLive.startupNotice).sort(), ['deliveredAt', 'droppedAt', 'pending', 'queuedAt', 'quietRestarts']);
+    assert.equal(afterLive.startupNotice.pending, false);
+    assert.ok(afterLive.startupNotice.deliveredAt >= afterLive.startupNotice.queuedAt);
+    assert.doesNotMatch(JSON.stringify(afterLive.startupNotice), /key|secret|token/i);
     await api.post('/api/mode', { mode: 'practice' });
     assert.deepEqual(modeRequests, ['live', 'practice']);
     trader.setMode = realSetMode;

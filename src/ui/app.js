@@ -847,12 +847,12 @@ async function goLive(e) {
   const s = Object.fromEntries(S.settings.map((x) => [x.name, x.value]));
   const ok = await modal({
     title: '⚠️ Use real money?',
-    body: [para(`I'll trade with the SOL in my wallet (${fmt.sol(bal.balanceSol)} SOL now): ${s.buy} SOL per copied buy, at most ${s.daily} SOL a day, at most ${s.maxpos} tokens at once.`), para('Memecoins can drop to zero within minutes. Only use money you can afford to lose. You can switch back to practice at any time.')],
+    body: [para(`I'll trade with the SOL in my wallet (${fmt.sol(bal.balanceSol)} SOL now): ${s.buy} SOL per copied buy, at most ${s.daily} SOL a day, at most ${s.maxpos} tokens at once.`), para('Memecoins can drop to zero within minutes. Only use money you can afford to lose. You can switch back to practice at any time.'), para('After any restart, Alex Bot returns to practice mode. Fresh explicit confirmation is required before new live purchases.')],
     confirmText: 'Switch to real money',
     danger: true,
     requireCheck: 'I understand I can lose this money',
   });
-  if (ok && (await act(e.target, () => api('/api/mode', { mode: 'live', confirm: true }), 'Live mode is ON'))) push({ type: 'event', text: 'Switched to LIVE mode (real money)' });
+  if (ok && (await act(e.target, () => api('/api/mode', { mode: 'live', confirm: true }), 'Live mode is ON. After any restart, Alex Bot returns to practice mode. Fresh explicit confirmation is required before new live purchases.'))) push({ type: 'event', text: 'Switched to LIVE mode (real money)' });
 }
 
 async function showKey() {

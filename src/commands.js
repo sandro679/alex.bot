@@ -314,7 +314,7 @@ export class Commands {
           const check = await t.liveCheck();
           if (check.ok && t.mode !== 'live') {
             t.setMode('live');
-            await this.reply('💰 <b>Live mode is ON.</b> New copied buys use real SOL. Tap ℹ️ Status → 🧪 Practice to switch back, or ⏸ Pause to stop new buys.');
+            await this.reply('💰 <b>Live mode is ON.</b> New copied buys use real SOL. After any restart, Alex Bot returns to practice mode. Fresh explicit confirmation is required before new live purchases. Tap ℹ️ Status → 🧪 Practice to switch back, or ⏸ Pause to stop new buys.');
           }
           await edit(check.ok ? this.statusView() : this.liveView());
           break;
@@ -1004,7 +1004,7 @@ export class Commands {
       const check = await t.liveCheck();
       if (!check.ok) return this.show(this.liveView());
       t.setMode('live');
-      return this.reply('💰 <b>Live mode is ON.</b> New copied buys use real SOL. Send /practice to go back, or /pause to stop new buys.');
+      return this.reply('💰 <b>Live mode is ON.</b> New copied buys use real SOL. After any restart, Alex Bot returns to practice mode. Fresh explicit confirmation is required before new live purchases. Send /practice to go back, or /pause to stop new buys.');
     }
     await this.show(this.liveView());
   }

@@ -23,7 +23,7 @@ const rec = (o) => fs.appendFileSync(cfg.logFile, `${JSON.stringify({ pid: proce
 
 // Test-only fault: from the moment the named command arrives (before anything is recorded), every
 // state save fails, as on a full or broken disk.
-let savesFail = false;
+let savesFail = !!cfg.failSavesAtStart;
 const origSaveNow = Store.prototype.saveNow;
 Store.prototype.saveNow = function (...a) {
   if (savesFail) throw new Error('test fault: disk write failed');
@@ -54,8 +54,20 @@ Telegram.prototype.runLogged = async function (update, info, fn) {
 if (cfg.noCommandLog) {
   const origStart = Telegram.prototype.start;
   Telegram.prototype.start = function (...a) {
+    // R1.2: without the command log there is no outbox, so the startup notice that startBot queued
+    // there is sent directly instead, as v4.7.0 did (the counter-check keeps measuring the same thing).
+    const box = this.cmdLog?.data?.outbox;
+    const startup = Array.isArray(box) ? box.filter((i) => i?.kind === 'startup') : [];
+    if (startup.length) {
+      this.cmdLog.data.outbox = box.filter((i) => i?.kind !== 'startup');
+      try {
+        this.cmdLog.store.saveNow(); // off the disk too, as if it never went into an outbox
+      } catch {}
+    }
     this.cmdLog = null;
-    return origStart.apply(this, a);
+    const r = origStart.apply(this, a);
+    for (const n of startup) this.send(n.text, { replyMarkup: n.markup }).catch(() => {});
+    return r;
   };
 }
 const origHandleUpdate = Telegram.prototype.handleUpdate;
@@ -81,13 +93,30 @@ process.on('uncaughtException', (e) => {
 
 const app = await createApp({ rootDir: cfg.root, port: 0, env: cfg.env, log, onQuit: () => {} });
 const t0 = Date.now();
+let standInsDone = false;
+const installStandIns = (t) => {
+  // R1.2 tests: recording stand-ins on THIS copy's trader only (the tripwire still guards the real ones).
+  let n = 0;
+  t.liveSwap = async (inputMint, outputMint, amount) => {
+    rec({ kind: 'liveSwap', inputMint, outputMint, amount: String(amount) });
+    if (inputMint === 'So11111111111111111111111111111111111111112') throw new Error('stand-in: no live buys in tests');
+    return { signature: `standin_${++n}`, inAmount: BigInt(amount), outAmount: 1000n };
+  };
+  const realSetMode = t.setMode;
+  t.setMode = (m) => (rec({ kind: 'setMode', m }), m === 'live' ? undefined : realSetMode.call(t, m));
+};
 while (!app.ctx.bot?.tg?.polledOnce) {
+  if (cfg.standIns && !standInsDone && app.ctx.bot?.trader) {
+    installStandIns(app.ctx.bot.trader);
+    standInsDone = true;
+  }
   if (Date.now() - t0 > 15_000) {
     rec({ kind: 'error', text: 'bot did not start' });
     process.exit(1);
   }
   await new Promise((r) => setTimeout(r, 20));
 }
+if (cfg.standIns && !standInsDone) installStandIns(app.ctx.bot.trader);
 rec({ kind: 'ready' });
 // Same as closing the window in the real app (src/app.js): save and stop.
 process.on('SIGTERM', async () => {

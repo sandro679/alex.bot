@@ -13,9 +13,10 @@ import { WalletStream } from './stream.js';
 import { Watchdog } from './watchdog.js';
 import { CopyTrader } from './trader.js';
 import { Commands, MAIN_KEYBOARD, riskOf } from './commands.js';
-import { modeLabel, esc } from './format.js';
+import { esc } from './format.js';
 import { AiAgent } from './ai.js';
 import { createToolbox } from './assistant-tools.js';
+import { forcePracticeMode, startupFacts, queueStartupNotice, addStartupWarning, takeDroppedWarning, takeQuietSummary, STARTUP_QUIET_MS } from './startup.js';
 
 /** Logs to the console, and also to a file when the app runs in the background. */
 export function makeLogger({ file = null } = {}) {
@@ -44,6 +45,11 @@ export function makeLogger({ file = null } = {}) {
 
 export async function startBot(config, { log = makeLogger() } = {}) {
   const store = new Store(path.join(config.dataDir, 'state.json'), { log });
+  // R1.2: every start is in practice mode, whatever was saved, before anything can trade. Positions
+  // are not touched: live positions keep being managed with their own mode.
+  const { previousMode, unrecognizedMode } = forcePracticeMode(store.data);
+  if (previousMode === 'live') log.warn('Started in practice mode (it was live before the restart). New live buys need a fresh confirmation.');
+  if (unrecognizedMode) log.warn(`The saved mode was not readable (${unrecognizedMode}); started in practice mode`);
   const { keypair, created } = loadOrCreateKeypair(config.walletFile);
   if (created) log.info(`Created a new bot wallet: ${keypair.address} (saved in ${config.walletFile})`);
 
@@ -115,6 +121,27 @@ export async function startBot(config, { log = makeLogger() } = {}) {
   tg.askFresh = (cmd, args) => commands.askFresh(cmd, args);
   tg.describeBacklog = (plan) => commands.describeBacklog(plan);
 
+  // R1.2: the startup notice goes into the durable outbox, saved in the SAME disk save as the switch
+  // to practice (a crash can't lose it, or the fact that the bot was live). Sent once Telegram is up.
+  const noticeOpts = { now: tg.cmdLog.now(), markup: MAIN_KEYBOARD, protections: protectionsLine(trader.settings()), timezone: config.timezone };
+  const tgData = tg.cmdLog.data;
+  const warnings = [...store.loadWarnings];
+  const dropped = takeDroppedWarning(tgData, noticeOpts);
+  if (dropped) warnings.push(dropped);
+  const facts = startupFacts({ data: store.data, previousMode, unrecognizedMode, settings: trader.settings(), createdWallet: created ? keypair.address : null, warnings });
+  const startup = queueStartupNotice(tgData, facts, noticeOpts);
+  try {
+    store.saveNow();
+  } catch (e) {
+    // Fail safe: memory says practice, so nothing can buy live. The notice says the switch is NOT
+    // saved (the next start switches again). It is still delivered from memory.
+    log.error(`Could not save the switch to practice mode and the startup notice: ${e.message}. Running in practice anyway.`);
+    addStartupWarning(tgData, facts, "I couldn't save to disk at startup, so the switch to practice is NOT saved yet (I'm running in practice anyway; the next start switches again). Check that the disk isn't full.", noticeOpts);
+    startup.queued = true;
+    startup.quiet = false;
+  }
+  if (!config.telegramOwnerId) log.warn('TELEGRAM_OWNER_ID is not set: the startup notice waits in the outbox until it is.');
+
   stream.setAddresses([...watch.keys()]);
   stream.start();
   trader.start();
@@ -135,21 +162,22 @@ export async function startBot(config, { log = makeLogger() } = {}) {
   };
   await tg.start();
 
-  const walletCount = Object.keys(store.data.wallets).length;
-  await tg.send(
-    [
-      `🤖 <b>Bot started</b> · ${modeLabel(store.data.mode)}`,
-      `Copying ${walletCount} wallet${walletCount === 1 ? '' : 's'}.${walletCount ? '' : ' Add one with /add ADDRESS name'}`,
-      created ? `\n🆕 Created a new bot wallet:\n<code>${keypair.address}</code>\nSee /wallet for how to fund it and open it in Phantom.` : '',
-      protectionsLine(trader.settings()),
-      `Use the buttons below 👇 or paste a wallet address to copy it.`,
-    ]
-      .filter(Boolean)
-      .join('\n'),
-    { replyMarkup: MAIN_KEYBOARD },
-  );
+  // R1.2: the startup notice (queued above) goes out through the outbox; "delivered" is recorded only
+  // when Telegram confirms it. Quiet restarts get one summary when the quiet window ends.
+  await tg.flushOutbox();
+  if (tgData.startup?.deliveredAt == null && startup.queued) log.info('Startup notice is waiting to be delivered (it stays in the outbox until Telegram confirms it)');
+  let quietTimer = null;
+  if (startup.quiet) {
+    const until = (tgData.startup?.delivered?.at ?? Date.now()) + STARTUP_QUIET_MS - Date.now();
+    quietTimer = setTimeout(() => {
+      const text = takeQuietSummary(tgData, noticeOpts);
+      if (text) tg.queueNotice({ text });
+    }, Math.max(1000, until));
+    quietTimer.unref?.();
+  }
 
   const stop = async () => {
+    if (quietTimer) clearTimeout(quietTimer);
     watchdog.stop();
     stream.stop();
     trader.stop();

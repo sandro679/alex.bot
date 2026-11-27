@@ -89,6 +89,7 @@ export class Store {
     this.file = file;
     this.log = log;
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    this.loadWarnings = []; // R1.2: problems found while loading, reported in the startup notice
     this.data = this.load();
   }
 
@@ -100,6 +101,7 @@ export class Store {
       const backup = `${this.file}.broken-${Date.now()}`;
       fs.renameSync(this.file, backup);
       this.log.error(`state.json was unreadable (${e.message}); moved it to ${backup} and started fresh`);
+      this.loadWarnings.push(`state.json could not be read, so I started with an empty state. The damaged file was kept as ${path.basename(backup)}.`);
       return defaultState();
     }
   }

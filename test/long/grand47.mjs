@@ -1,6 +1,6 @@
 // 20-minute grand test: the whole app (bot + Telegram + dashboard) against a chaotic fake Solana, with a real
 // headless browser clicking the screen and a fake Telegram user poking commands and buttons. Phases: defaults →
-// all v4.6 trading features on → restart (with prepared live positions) → live positions managed by recording stand-ins, the bot staying in practice → feed outages → two-copies conflict →
+// all v4.6 trading features on → restart (from a prepared saved live mode with live positions: must start in practice) → live positions managed by recording stand-ins, the bot staying in practice → feed outages → two-copies conflict →
 // back to practice → panic sell. Rules ("invariants") are checked every second; everything odd is written down.
 import fs from 'node:fs';
 import { tripView as vsTripView, vsSummary } from '../../src/vs.js';
@@ -314,6 +314,7 @@ function writeLiveFixture(stateFile) {
     st.positions.live[mint] = { mint, symbol: `LIVE${i}`, name: null, decimals: 6, amount: String(units), costSol: 0.1, peakSol: 0.1, realizedSol: 0, source: tr.a, openedAt: Date.now() - 10 * 60_000, buyTx: `prepared_${i}`, traderTx: null, entryGapPct: 0, boughtSol: 0.1, trader: { buyPrice: 100 / SOL, buyAmount: String(units), soldAmount: '0', soldSol: 0, out: false } };
     liveFixture.push({ mint, tr, expect: expects[i] });
   }
+  st.mode = 'live'; // R1.2: a saved live mode (prepared file only); every start must return to practice
   fs.writeFileSync(stateFile, JSON.stringify(st));
 }
 
@@ -510,6 +511,11 @@ async function pauseCheck() {
   log('CHECK', JSON.stringify(r));
 }
 const schedule = [
+  [at(2), async () => {
+    hold = true; // the same conditions as the end measurement: no traffic, no simulated user
+    await uiReference('start');
+    release();
+  }],
   [at(4), async () => {
     startPhase('features on');
     await setSettings({ ladder: 40, autopause: 3, smartsize: 1, maxcoin: 0.15, trail: 30, sl: 50, buy: 0.1 });
@@ -534,16 +540,31 @@ const schedule = [
     await waitFor(() => oldBot.trader.inFlight.size === 0, { what: 'stopped copy idle', timeoutMs: 20_000 }).catch(() => log('restart: stopped copy still busy'));
     await sleep(400);
     oldBot.store.saveNow();
+    // The stopped copy can still handle a Telegram message from a poll it was already waiting on, and
+    // save (defect L20, recorded for R2). The real app exits its process right after stop; here the
+    // stopped copy lives on in this process, so its saves are switched off, as if its process had exited.
+    oldBot.store.saveNow = () => {};
+    oldBot.store.save = () => {};
     const ot = oldBot.trader;
     const savedAtStop = { pos: { practice: Object.keys(ot.book('practice')).sort(), live: Object.keys(ot.book('live')).sort() }, stats: JSON.stringify(ot.state.stats), wallets: JSON.stringify(Object.entries(ot.state.wallets).map(([a, w]) => [a, w.name, !!w.paused, w.buySol ?? null])) };
-    writeLiveFixture(path.join(root, 'data', 'state.json'));
+    const stateFile = path.join(root, 'data', 'state.json');
+    writeLiveFixture(stateFile);
+    const preparedBytes = fs.readFileSync(stateFile);
     savedAtStop.pos.live = [...savedAtStop.pos.live, ...liveFixture.map((f) => f.mint)].sort();
-    log('app stopped; prepared', liveFixture.length, 'live positions in the saved state (mode practice); starting again');
+    log('app stopped; prepared', liveFixture.length, 'live positions and a saved live mode in the state file; starting again');
+    const noticesBefore = world.sent.length;
     await sleep(2500);
+    // The new copy must load exactly the prepared file: any change since it was written fails the test.
+    if (!fs.readFileSync(stateFile).equals(preparedBytes)) violate('restart', 'the prepared state file changed before the new copy started (something wrote it after the old copy stopped)');
     app = await startApp();
     await waitFor(() => app.ctx.bot, { what: 'bot after restart' });
     installLiveStandIn(app.ctx.bot.trader);
     if (app.ctx.bot.trader.state.mode !== 'practice') violate('live', 'the bot is not in practice after the restart');
+    try {
+      await waitFor(() => world.sent.slice(noticesBefore).some((m) => /Bot started/.test(m.text) && /Before this restart you were in 💰 live mode/.test(m.text) && /4 live/.test(m.text)), { what: 'startup notice after a restart from live', timeoutMs: 30_000 });
+    } catch (e) {
+      violate('startup notice', e.message);
+    }
     await waitFor(() => app.ctx.bot.stream.isOpen(), { what: 'feed open after restart', timeoutMs: 20_000 }).catch(() => {});
     gap.to = Date.now();
     const t2 = trader();
@@ -865,6 +886,8 @@ await cdp('Page.enable');
 await cdp('Network.enable');
 await cdp('Performance.enable');
 await cdp('Page.navigate', { url: `http://localhost:${PORT}/` });
+// One fixed viewport for the whole run (the window is also opened at 1920x1080).
+await cdp('Emulation.setDeviceMetricsOverride', { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
 await sleep(4000);
 const uiMetrics = [];
 const UI_ACTIONS = [
@@ -888,6 +911,67 @@ async function uiStep() {
   uiCounts[i] = (uiCounts[i] ?? 0) + 1;
   await js(`try { ${UI_ACTIONS[i]} } catch (e) { console.warn(e) }`);
 }
+// The screen-leak check compares two REFERENCE measurements of the same dashboard state, one early in
+// the run and one at the end. (It used to compare two snapshots of whatever screen the simulated user
+// had open, so the result depended on which screens those were.) For each reference: random traffic
+// and the simulated user are held, the current dashboard action finishes, dialogs are closed with
+// Cancel only (never an action button), the side panel is closed, the Overview tab is opened and
+// scrolled to the top, at the fixed 1920x1080 viewport; then the page must settle (garbage collected,
+// the same element count 3 times in a row, 500 ms apart, within 20 s). If any of that fails, the
+// measurement fails, and that is a violation: the check never passes without a valid comparison.
+const uiRefs = {};
+let uiStepRunning = Promise.resolve();
+const metricsNow = async () => Object.fromEntries(((await cdp('Performance.getMetrics')).result?.metrics ?? []).map((x) => [x.name, x.value]));
+async function uiReference(label) {
+  const ref = { label, t: elapsed(), ok: false };
+  try {
+    await uiStepRunning; // the dashboard action already under way finishes first
+    const closed = await js(`(() => {
+      const modal = document.querySelector('#modal');
+      if (modal && !modal.hidden) {
+        const cancel = [...document.querySelectorAll('#modal-box .modal-actions button')].find((b) => b.classList.contains('ghost'));
+        if (!cancel) return 'a dialog without a Cancel button was open';
+        cancel.click();
+      }
+      const panel = document.querySelector('#panel');
+      if (panel && !panel.hidden) document.querySelector('#panel-close')?.click();
+      document.querySelector('#tabs [data-tab="overview"]')?.click();
+      window.scrollTo(0, 0);
+      return 'ok';
+    })()`);
+    if (closed !== 'ok') throw new Error(closed ?? 'the dashboard did not answer');
+    await sleep(1500);
+    let last = -1;
+    let same = 0;
+    const t0 = Date.now();
+    while (Date.now() - t0 < 20_000) {
+      await cdp('HeapProfiler.collectGarbage').catch(() => {});
+      const m = await metricsNow();
+      same = m.Nodes === last ? same + 1 : 0;
+      last = m.Nodes;
+      if (same >= 2) {
+        ref.nodes = m.Nodes;
+        ref.heapMB = +(m.JSHeapUsedSize / 1e6).toFixed(1);
+        ref.listeners = m.JSEventListeners;
+        break;
+      }
+      await sleep(500);
+    }
+    if (ref.nodes == null) throw new Error('the page did not settle within 20 s');
+    ref.screen = await js(`({ overview: !document.querySelector('#overview').hidden, chat: !document.querySelector('#chat').hidden, panel: !document.querySelector('#panel').hidden, dialog: !document.querySelector('#modal').hidden, width: innerWidth, height: innerHeight, scrollY })`);
+    const sc = ref.screen ?? {};
+    if (!(sc.overview && !sc.chat && !sc.panel && !sc.dialog && sc.width === 1920 && sc.height === 1080 && sc.scrollY === 0)) throw new Error(`not the reference screen: ${JSON.stringify(sc)}`);
+    const t = trader();
+    ref.data = { open: Object.keys(t.book('practice')).length + Object.keys(t.book('live')).length, history: t.state.history.length, chatMessages: await js(`document.querySelectorAll('#chat .msg, #chat [class*="bubble"]').length`) };
+    ref.ok = true;
+  } catch (e) {
+    ref.problem = e.message;
+  }
+  uiRefs[label] = ref;
+  log('UI REFERENCE', JSON.stringify(ref));
+  return ref;
+}
+
 async function uiSample() {
   const r = await cdp('Performance.getMetrics');
   const m = Object.fromEntries((r.result?.metrics ?? []).map((x) => [x.name, x.value]));
@@ -927,7 +1011,10 @@ loops.push((async () => {
 loops.push((async () => {
   let n = 0;
   while (Date.now() < end) {
-    if (!hold) await uiStep().catch(() => {});
+    if (!hold) {
+      uiStepRunning = uiStep().catch(() => {});
+      await uiStepRunning;
+    }
     if (++n % 24 === 0) await uiSample().catch(() => {});
     await sleep(2500);
   }
@@ -979,6 +1066,8 @@ clearInterval(priceTimer);
 clearInterval(lagTimer);
 checkRules();
 await uiSample().catch(() => {});
+hold = true;
+await uiReference('end');
 await shot('final');
 const t = trader();
 if (t.inFlight.size) violate('stuck', `${t.inFlight.size} trades still in flight at the end`);
@@ -1023,10 +1112,15 @@ log('TIMING slowest dashboard replies', JSON.stringify(slowestReplies));
 log('TIMING warnings', JSON.stringify(timingWarnings));
 const lat = apiLat.slice().sort((a, b) => a - b);
 const pct = (q) => lat[Math.floor(lat.length * q)] ?? null;
-const uiFirst = uiMetrics[1] ?? uiMetrics[0];
-const uiLast = uiMetrics[uiMetrics.length - 1];
-if (uiFirst && uiLast && uiLast.nodes > Math.max(3000, uiFirst.nodes * 2.5)) violate('screen leak', `page grew from ${uiFirst.nodes} to ${uiLast.nodes} elements`);
-if (uiFirst && uiLast && uiLast.heapMB - uiFirst.heapMB > 60) violate('screen leak', `page memory grew ${uiFirst.heapMB} → ${uiLast.heapMB} MB`);
+const uiFirst = uiRefs.start;
+const uiLast = uiRefs.end;
+if (!uiFirst?.ok || !uiLast?.ok) {
+  violate('screen leak', `no valid reference measurement (start: ${uiFirst?.problem ?? (uiFirst ? 'ok' : 'not taken')}; end: ${uiLast?.problem ?? (uiLast ? 'ok' : 'not taken')})`);
+} else {
+  // Same thresholds as before, now on the same screen.
+  if (uiLast.nodes > Math.max(3000, uiFirst.nodes * 2.5)) violate('screen leak', `page grew from ${uiFirst.nodes} to ${uiLast.nodes} elements (same screen)`);
+  if (uiLast.heapMB - uiFirst.heapMB > 60) violate('screen leak', `page memory grew ${uiFirst.heapMB} → ${uiLast.heapMB} MB (same screen)`);
+}
 if (heap.length > 3 && heap[heap.length - 1] - heap[1] > 150) violate('memory', `bot memory grew ${heap[1]} → ${heap[heap.length - 1]} MB`);
 const kinds = {};
 for (const m of world.sent) {
@@ -1053,7 +1147,7 @@ const report = {
   eventLoopMaxLagMs: maxLag,
   timing: { byPhase: timingByPhase, slowestDashboardReplies: slowestReplies, warnings: timingWarnings },
   botHeapMB: { start: heap[1] ?? heap[0], end: heap[heap.length - 1] },
-  screen: { first: uiFirst, last: uiLast, scriptErrors: uiErrors.length, samples: uiMetrics },
+  screen: { method: 'same screen: Overview, no panel or dialog, top, 1920x1080, traffic held, settled + garbage collected', first: uiFirst, last: uiLast, scriptErrors: uiErrors.length, samples: uiMetrics },
   buysPerPhase: phaseBuys.map(({ name, from, buys }) => ({ name, from, buys })),
   botHeapTrendMB: heap,
   stateFileChecks: diskChecks,

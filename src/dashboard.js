@@ -14,6 +14,7 @@ import { MODES } from './trader.js';
 import { AI_PROVIDERS } from './ai.js';
 import { updateEnvFile } from './envfile.js';
 import { tripView, vsSummary } from './vs.js';
+import { startupNoticeStatus } from './startup.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui');
 const STATIC = {
@@ -226,6 +227,8 @@ export function botView(bot, ctx) {
       }),
     ),
     today: t.todayReport(),
+    // R1.2: read-only. Never says a startup notice was delivered unless Telegram confirmed it.
+    startupNotice: startupNoticeStatus(bot.store?.data?.telegram),
     team: teamStatus(bot),
     dash: dashView(bot),
     pc: { windows: !!ctx.isWindows },
@@ -369,7 +372,7 @@ async function route(ctx, method, pathname, body) {
       const check = await t.liveCheck();
       if (!check.ok) fail(`The bot wallet has ${check.balanceSol.toFixed(4)} SOL. Send at least ${check.neededSol.toFixed(4)} SOL to it first.`);
       t.setMode('live');
-      await bot.tg.send('💰 <b>Live mode is ON</b> (switched from the dashboard). New copied buys use real SOL.');
+      await bot.tg.send('💰 <b>Live mode is ON</b> (switched from the dashboard). New copied buys use real SOL. After any restart, Alex Bot returns to practice mode. Fresh explicit confirmation is required before new live purchases.');
       return { ok: true };
     }
     case '/api/positions/values': {

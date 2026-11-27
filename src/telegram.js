@@ -468,6 +468,7 @@ export class Telegram {
         if (!item) break;
         if (L.now() - item.at > OUTBOX_KEEP_MS) {
           this.log.warn(`A notice could not be delivered for 24 hours and was dropped: ${String(item.text).replace(/<[^>]+>/g, '').slice(0, 200)}`);
+          if (item.kind === 'startup') d.startup = { ...(d.startup ?? {}), deliveredAt: null, dropped: { at: L.now(), queuedAt: item.at } }; // R1.2: the next start says so
           d.outbox.shift();
           save();
           continue;
@@ -486,6 +487,11 @@ export class Telegram {
           if (!ok) this.log.warn(`Notice not delivered yet (will retry): ${e.message}`);
         }
         if (ok) {
+          if (item.kind === 'startup') {
+            // R1.2: only Telegram's confirmation counts as "delivered".
+            d.startup = { ...(d.startup ?? {}), deliveredAt: L.now(), delivered: { at: L.now(), key: item.key ?? null } };
+            this.log.info('Startup notice delivered');
+          }
           d.outbox.shift();
           save();
           continue;

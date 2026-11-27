@@ -337,3 +337,57 @@ trade, even with fake services, throwaway keys or the network guard.
   route) is now a tripwire hit.
 - `tools/security/test/security.test.mjs`: the pinned `npm test` script value is now
   `node test/run.mjs` (the check itself is unchanged).
+
+### R1.2: every start is in practice; a durable startup notice (`src/startup.js`, `src/index.js`)
+
+- **Always practice at start (L1).** Right after `state.json` is loaded, before anything can trade,
+  the mode is set to practice, whatever was saved (`live`, an unreadable value, or nothing). Positions
+  are not touched: live positions keep every exit (copied sells, stop-loss, take-profit, trailing stop,
+  the ladder, the missed-sell check, manual sales), because sales use each position's own mode.
+  New live buys need the existing confirmation again (`/live CONFIRM`, 💰 Go live, or the dashboard).
+- **The startup notice goes through the durable outbox (L10).** It is put into the outbox and saved
+  **in the same disk save as the switch to practice**, so a crash can't lose it or the fact that the
+  bot was live. It says: the mode, whether it was live before, practice and live position counts,
+  whether live positions are still managed (and which exits are on), paused, wallets, a new bot
+  wallet, and warnings (an unreadable `state.json`, an earlier start message that was never delivered,
+  a failed startup save).
+- **If the startup save fails:** the bot runs in practice anyway (memory), and the notice says the
+  switch is **not** saved (the next start switches again). Nothing claims it was saved.
+- **No misleading duplicates:** starts before a notice was delivered become one notice ("Started 3
+  times since 20:01"); a notice that may already have reached you is replaced and says so. Quick
+  restarts with nothing changed within 10 minutes of a delivered notice are summed up in one message
+  when the window ends ("I restarted 2 more times since …"). A restart from live, changed counts, a
+  warning, a new wallet or an unreadable mode is always reported at once.
+- **"Delivered" only when Telegram confirms** (`src/telegram.js` records it). A notice that can't be
+  delivered for 24 hours is dropped as before, and the next start says so. `/api/state` has a
+  read-only `startupNotice` (queued, delivered, pending, dropped, quiet restarts); no controls.
+- `src/store.js`: an unreadable `state.json` is still handled as before, and is now reported in the
+  startup notice.
+- The three "Live mode is ON" messages (two in Telegram, one from the dashboard) and the dashboard's
+  switch dialog now say: "After any restart, Alex Bot returns to practice mode. Fresh explicit
+  confirmation is required before new live purchases."
+- Tests: `startup-notice.test.js` (8), `live-position-management.test.js` (8), `restart-safety.test.js`
+  (10, whole app with the crash kit), one more check in `app.test.js`. The crash kit gained
+  `failSavesAtStart` and per-copy recording stand-ins for `liveSwap`/`setMode`. Saved live modes come
+  only from prepared state files; no test goes live, signs or executes.
+- Test harness only: in the crash kit's test-only "no command log" mode (the counter-check), the
+  startup notice is sent directly, as v4.7.0 did, because without the command log there is no outbox.
+  The counter-check is unchanged: 12 of 25 caught, the same seeds as before.
+
+**Defect found while testing R1.2, recorded for R2 (L20, Low, latent):** after `app.stop()`, a
+stopped bot can still handle a Telegram message from a poll it was already waiting on, and save
+`state.json` (`Telegram.stop()` only sets a flag). Reproduced with a script outside the project. The
+real app always exits its process right after stopping, so this can't happen there today; it would
+matter if the bot were ever stopped and restarted inside one process, or for two writers (R2). Not
+fixed now. The long test restarts inside one process, so its restart step now switches off the stopped
+copy's saves (as if its process had exited) and checks, byte for byte, that the prepared state file is
+unchanged right before the new copy starts; any change fails the test. (This race was also in the R1.1
+version of the long test, which passed because no message arrived at that moment.)
+- Long test, screen-leak check (test only): it now compares two reference measurements of the
+  **same** dashboard screen (Overview, no panel or dialog, top, fixed 1920x1080, traffic held, page
+  settled and garbage collected), early in the run and at the end, instead of two snapshots of
+  whatever screen was open. The thresholds are unchanged (2.5 times the elements and over 3,000; 60 MB
+  of page memory); a reference that can't be taken is a violation. Why: a 20-minute run failed with
+  1,895 → 4,883 elements although its final count was lower than in runs that passed and page memory
+  stayed at 1.3–2.8 MB; counts differ between screens (about 1,900 to 15,000). Details in
+  `test/long/README.md`.

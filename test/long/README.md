@@ -28,17 +28,36 @@ start, or to `GRAND_OUT` if set. The test refuses to write results inside the pr
 - **Deterministic copy checks** (at the start and after the restart): with the traders, the
   simulated user and the chaos on hold, 5 clean buys must all be copied.
 - **Live positions managed (R1, replaces the old fake live phase):** while the bot is stopped for the
-  restart, 4 live positions are added to the saved state (the mode stays practice). After the start,
+  restart, 4 live positions and a saved `mode: live` are written into the state file; the bot must start in practice and its startup notice must say it was live. After the start,
   the trader's `liveSwap` is a recording stand-in (it moves the fake chain's balances; nothing is
   signed or sent). The check makes one coin hit its stop-loss, one trader sell everything (copied)
   and one trader sell where the bot can't see it (missed-sell check); each must be sold for that
   reason. Any live buy attempt, any execution, or the mode not being practice is a violation.
+  The stopped copy's saves are switched off at the restart (as if its process had exited; see L20 in
+  `CHANGES.md`), and the prepared file must be byte-for-byte unchanged when the new copy starts.
 - **Pause check:** `/pause` typed, then the Resume button tapped. Buys are rejected while paused,
   sells are still copied, buys are copied again after the resume.
 - **Restart check:** the state saved at stop must match the state after start.
 - **Accounting:** every generated buy is either copied, rejected by a rule, missing data, or inside a
   deliberate gap (the restart and the feed outages). Anything else is a violation.
 - Rules checked every second (positions, ladder sells, the state file and more).
+- **Dashboard (screen leak):** a real browser drives the dashboard for the whole run. Two
+  **reference measurements of the same screen** are compared: one early in the run (at 2 of 20
+  minutes, scaled with the run length) and one at the end. For each: random traffic and the simulated
+  user are held, the dashboard action under way finishes, a dialog is closed with Cancel only, the side
+  panel is closed, the Overview tab is opened and scrolled to the top, at a fixed 1920x1080 viewport;
+  then the page must settle (garbage collected, the same element count 3 times in a row, 500 ms apart,
+  within 20 s). It fails if the end has more than 2.5 times the elements of the start (and over
+  3,000), or 60 MB more page memory (the same thresholds as before). If a reference can't be taken
+  (a dialog without Cancel, no settling, not the right screen), that is a violation too. Script
+  errors and event-listener counts are still recorded throughout.
+  *Why:* until R1.2 it compared two snapshots of whatever screen the simulated user had open (the
+  2nd and the last periodic sample). Element counts on different screens range from about 1,900 to
+  15,000, so the result depended on which screens those were: a 20-minute run failed with 1,895 → 4,883
+  although its final count was lower than in runs that passed (6,399; 6,686) and page memory stayed
+  at 1.3–2.8 MB. The periodic samples are still kept in the report. The overview's lists are capped
+  (last 20 trades, 10 skips, 10 round trips, 8 closed), so the data on that screen stays comparable;
+  the chat history (up to 150 messages) stays in the page and is reported with each measurement.
 
 ## Timing (Stage F)
 

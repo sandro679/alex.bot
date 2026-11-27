@@ -178,6 +178,13 @@ Like Grok Bot's team of agents, Alex Bot has **9 workers that run at the same ti
 
 To stop using real money, click **🧪 Back to practice** or **⏸ Pause**.
 
+**After any restart, Alex Bot returns to practice mode. Fresh explicit confirmation is required before
+new live purchases.** Live coins you already hold keep being managed with real money (copied sells,
+missed-sell checks, your stop-loss, take-profit, trailing stop and ladder). The startup message in
+Telegram says what was found: the mode before the restart, how many practice and live coins are open,
+and any problem (for example if it couldn't save to disk). If the bot restarts several times before
+that message reaches you, you get one message that says how many times it started.
+
 ---
 
 ## How fast is it?
