@@ -399,3 +399,94 @@ version of the long test, which passed because no message arrived at that moment
   background updates continue during the measurements, the hidden transcript and the closed side
   panel differ between them, and `chatMessages` counts only typed messages. Code, check and
   thresholds unchanged; the R1.2 test results stand.
+
+### R1.3: the global live lock, wallet identity, state preservation, L19
+
+**Global live lock until R4 (`src/wallet-identity.js`, `src/trader.js`).** `LIVE_LOCK` is a constant in
+the code; no setting, environment variable, file, backup, command, dashboard action or AI action can
+change it. It refuses every live buy, every live sale, switching to live mode and every real `liveSwap`.
+The guards are the first statement of `copyBuy`, `doBuy` (before any side effect), `sellPosition`,
+`doSell` (before the balance read and both places that remove a position), `liveSwap` and `setMode`
+(through `liveSwitchRefusal`). Telegram (`/live CONFIRM`, 💰, `/sell live …`, 🔴, old "Yes" buttons, sell-all,
+AI-prepared buttons) and the dashboard refuse first, with: "The bot will not sell live positions while
+the safety lock is active. No sale was attempted." / "Live mode stays off while the safety lock is
+active. Nothing was changed." Live positions are watched: each refused sale is recorded as a blocked
+exit (one record per trader sale, per coin and kind, or per coin and source; at most 20 copied-sale
+records per coin and 500 in all, then counters) and alerted at most once per kind per coin per 24 h,
+plus once per new trader sale, with a one-time "Mute alerts" button bound to the exact position. No
+R1.3 message points to selling in another wallet app. Practice is unchanged. Field upgrades
+(`prepareTraderTracking`) skip live positions, so their records stay exactly as saved. Decision Z (a
+zero balance never deletes a position) is covered by the `doSell` guard.
+
+**Pure functions (behaviour-preserving):** `liveSaleAmount` (the live sale amount) and `buildPosition`
+(the position record; live positions also record `buyWallet`, the public address of the buying wallet,
+which proves only which wallet bought). Live execution and retries are tested in R4.
+
+**Wallet identity, holds and permanent markers.** At start, before anything trades, the loaded wallet is
+checked against the live positions: an identity hold is set for older positions without `buyWallet`, a
+newly created wallet, a changed wallet, a damaged identity record, quarantined entries, or an unreadable
+marker file. A hold is status and marking only (the lock already refuses all live trading) and is saved in
+the same forced save as the switch to practice. Every live position present during a hold gets a
+permanent marker, kept in the state and in the append-only `data/sale-locks.jsonl`; the two are merged at
+start, so an old backup can't remove one. Lifting a hold (e.g. the original `bot-wallet.json` restored)
+never removes a marker, never unlocks a live sale or buy, and never overrides the lock; only R4's
+recovery procedure may address markers. Finalized `getTransaction` lookups (`rpc.getTransaction` gained a
+`commitment` option; the default stays `confirmed`, the old-RPC fallback keeps the commitment) are
+diagnostic only: they name likely original wallets and never lift a hold.
+
+**State preservation (`src/store.js`, `src/preserve.js`, `src/index.js`).** Safe stop (no trading in
+either mode; nothing written, renamed or deleted; the owner is told directly; the dashboard shows it):
+an unreadable `state.json` (it used to be renamed to `.broken-…` with an empty start), a missing
+`state.json` while backups, `.broken`, temp or preserved files exist, or a bad position structure.
+Damaged live entries: the exact original file is copied first to `data/preserved/` (unique name, `'wx'`,
+never overwritten, fsync, read back, folder fsync where supported), then the entries move to
+`state.quarantine` with the original embedded (`{ base64, sha256, size }`, checked before the save), and a
+hold. The forced save on that path writes a uniquely named temp file and renames it only if `state.json`
+still has exactly the bytes read at start; afterwards the saved copy is read back. Any failure: safe stop.
+The parsed quarantine copy is only a convenience (JSON keeps the last of duplicate keys and loses digits
+past 2^53); the original bytes are the authoritative record.
+- *Durability:* a process crash at any point leaves at least one exact copy of the original. After an
+  operating-system crash or power loss, Linux guarantees the preserved file (contents and name) is on
+  disk before `state.json` is rewritten, if the drive honours flushes. On Windows, Node can't fsync a
+  folder ("folder sync unavailable", not a failure): the preserved file's contents are flushed, but that
+  its name is on disk first is not guaranteed; the embedded copy covers it, as expected from NTFS but not
+  guaranteed. A drive that ignores flushes defeats any guarantee.
+- *Concurrency:* the check detects another program changing `state.json` during start-up, on the
+  malformed-entry path only. A change in the one-call gap between the last comparison and the rename
+  can't be detected and would be overwritten. R1.3 does not prevent concurrent writers: the
+  coexistence rule stays mandatory; R2 adds locks and the writer check for all saves.
+
+**L19:** sell confirmations are bound to the exact position (`mode`, coin, `openedAt`, `buyTx`). A stale
+"Yes" never sells a newly opened position of the same coin; old records without a binding are refused;
+old "Yes" (`s!`) buttons ask again; `/sell N` refuses a listed position that was closed and bought again;
+the sell questions show when the position was opened; dashboard sales and AI-prepared dashboard buttons
+are bound too ("Sell all" sells only the positions shown).
+
+**Dashboard:** a read-only banner ("Live trading is locked by the safety lock: live positions are
+watched, not bought or sold.") with any hold, its checks, likely original wallets, blocked sales and
+quarantine; live sell buttons are shown as locked. No new controls.
+
+**Requirement changes in existing tests (approved; old → new):**
+- `live-position-management` 1–7: one stand-in live sale per trigger → one blocked-exit record of the same
+  kind, fraction and reason, 0 stand-in calls; amounts through `liveSaleAmount`.
+- `trader.test` live buy + sale, unknown buy outcome, order reuse; `stress` 15 live buys: executed through
+  stand-ins → refused at the `doBuy` guard with 0 side effects; records and amounts through the pure
+  functions (execution: R4). The fee-reserve refusal is unchanged, plus "doBuy never called".
+- `restart-safety`: "still managed with real money" → watched, never managed, plus the hold line;
+  `/live CONFIRM` asked for live once → refused, nothing asked for; "exactly three places can switch to
+  live" → none, and `setMode` refuses live first; the quick-restart fixture uses a practice position
+  (live positions without `buyWallet` now always set a hold, which is important and never held back).
+- `startup-notice`: the notice text (watched, not sold; live mode stays off).
+- `e2e`, `app.test`: `/live` "not enough SOL", "Yes, use real money" and one live request → the lock's
+  text and refusals, no "use real money" button, 0 requests.
+- `no-live-tripwire` self-test: Telegram `/live CONFIRM`, 💰 and the dashboard used to have to hit the
+  tripwire → each must now be refused by the lock with its message and 0 hits; added: the app's own
+  trader `setMode('live')` must still hit the tripwire. The `copyBuy` shape check includes the guard.
+- `store.test`: a damaged file renamed and an empty start → safe stop, nothing renamed or written.
+- `sell-binding`: old `s!` buttons sold at once → they ask again, bound to the open position.
+- `grand47`: the three live exits sold through a stand-in → recorded as blocked exits, 0 live swaps;
+  dashboard random sales send `openedAt`.
+
+**Not in R1.3:** R2 (saves, locks, writer check for all saves; the background save behaviour is
+unchanged), R3 (recovery itself; only "stop and preserve" is brought forward), R4 (live-sale safety,
+verification of purchases, the unlock), R-b.

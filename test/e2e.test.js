@@ -6,6 +6,8 @@ import path from 'node:path';
 import { startBot } from '../src/index.js';
 import { loadConfig } from '../src/config.js';
 import { waitFor, makeTx, tb, randomAddress, tmpDir, quietLog } from './helpers.js';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 import { createFakeWorld, USDC_MINT } from './fakeworld.js';
 
 const SOL = 1_000_000_000;
@@ -91,8 +93,11 @@ test('end to end: /add a wallet, copy a Fomo-style buy and a sell, report result
     await waitFor(() => world.lastSent(/SOL spent per copied buy: <b>0.5<\/b>/), { what: '/set' });
     assert.equal(bot.trader.settings().buySol, 0.5);
 
+    // R1.3 requirement change (approved): live mode is locked until R4 (it used to show "not enough SOL").
     world.say('/live');
-    await waitFor(() => world.lastSent(/The bot wallet has 0\.0000 SOL/), { what: '/live refused without funds' });
+    await waitFor(() => world.lastSent(/Live mode is locked/), { what: '/live: locked' });
+    world.say('/live CONFIRM');
+    await waitFor(() => world.lastSent(/Live mode stays off while the safety lock is active\. Nothing was changed\./), { what: '/live CONFIRM: refused' });
     assert.equal(bot.trader.mode, 'practice');
 
     // Reconnect: the server drops the socket, the bot must reconnect and resubscribe.
@@ -164,19 +169,23 @@ test('phone buttons: paste an address, copy it, sell from the alert, change sett
     assert.match(status.text, /Alex Bot \d+\.\d+\.\d+/, 'status shows the version');
     world.tap('pause:1', status.id);
     await waitFor(() => bot.trader.state.paused === true, { what: 'paused' });
+    // R1.3 requirement change (approved): the safety lock refuses live mode until R4, with or without
+    // money in the wallet. It used to show "needs at least", then "Yes, use real money", and the
+    // confirmed tap asked for live once. Now: the lock is shown, there is no "use real money" button,
+    // and even a 💰 tap (e.g. from an old message) asks for nothing.
     world.tap('live?', status.id);
-    await waitFor(() => world.edits.some((e) => e.messageId === status.id && /needs at least/.test(e.text ?? '')), { what: 'live needs money' });
+    await waitFor(() => world.edits.some((e) => e.messageId === status.id && /Live mode is locked/.test(e.text ?? '')), { what: 'live: locked' });
     world.lamports = 2 * SOL;
     world.tap('live?', status.id);
-    await waitFor(() => world.edits.some((e) => e.messageId === status.id && /Yes, use real money/.test(JSON.stringify(e.markup))), { what: 'live confirm' });
-    // R1: the bot is never switched to live in a test. A recording stand-in on this bot's trader
-    // takes the switch request instead: it proves the confirmed tap asks for live exactly once.
+    await sleep(300);
+    assert.ok(!world.edits.some((e) => /Yes, use real money/.test(JSON.stringify(e.markup))), 'no "use real money" button, even with money');
     const modeRequests = [];
     const realSetMode = bot.trader.setMode;
     bot.trader.setMode = (m) => (modeRequests.push(m), m === 'live' ? undefined : realSetMode.call(bot.trader, m));
     world.tap('live!', status.id);
-    await waitFor(() => world.lastSent(/Live mode is ON/), { what: 'live mode message' });
-    assert.deepEqual(modeRequests, ['live'], 'the confirmed tap asked for live mode once');
+    await waitFor(() => world.lastSent(/Live mode stays off while the safety lock is active\. Nothing was changed\./), { what: 'live tap refused' });
+    assert.deepEqual(modeRequests, [], 'no switch was asked for');
+    assert.ok(!world.lastSent(/Live mode is ON/));
     assert.equal(bot.trader.mode, 'practice', 'and the bot itself never left practice');
     bot.trader.setMode = realSetMode;
 

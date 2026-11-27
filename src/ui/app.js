@@ -21,7 +21,9 @@ function h(tag, props = {}, ...children) {
 }
 const fill = (el, ...children) => el.replaceChildren(...children.flat(Infinity).filter((c) => c != null && c !== false));
 const link = (href, text) => h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, text);
-const btn = (text, cls, onclick) => h('button', { type: 'button', class: `b ${cls ?? ''}`, onclick }, text);
+const btn = (text, cls, onclick, attrs = {}) => h('button', { type: 'button', class: `b ${cls ?? ''}`, onclick, ...attrs }, text);
+// R1.3: the safety lock (the server refuses every live sale; these are display only).
+const SAFETY_SALE = 'The bot will not sell live positions while the safety lock is active. No sale was attempted.';
 const para = (...c) => h('p', {}, ...c);
 const code = (t) => h('code', {}, t);
 const ol = (items) => h('ol', {}, items.map((i) => h('li', {}, i)));
@@ -223,7 +225,9 @@ function actionButton(a) {
       if (r) push({ type: 'event', text: `Started copying ${a.name || fmt.short(a.address)}` });
     });
   }
-  const sell = { mode: a.mode, mint: a.kind === 'sell_all' ? 'all' : a.mint };
+  // L19 (R1.3): bound to the positions this answer was for.
+  const sell = a.kind === 'sell_all' ? { mode: a.mode, mint: 'all', ...(Array.isArray(a.positions) ? { positions: a.positions } : {}) } : { mode: a.mode, mint: a.mint, openedAt: a.openedAt, buyTx: a.buyTx };
+  if (a.mode === 'live') return btn(`🔒 ${a.label}`, 'ghost sm', null, { disabled: true, title: SAFETY_SALE });
   return btn(`✅ ${a.label}`, 'danger sm', (e) => act(e.target, () => api('/api/sell', sell), 'Sold. Details in Telegram.'));
 }
 
@@ -540,7 +544,7 @@ function viewPositions() {
             { class: 'item' },
             h('div', { class: 'grow' }, h('div', {}, link(`https://dexscreener.com/solana/${p.mint}`, tokenLabel(p))), h('div', { class: 'sub' }, positionNote(p))),
             h('div', { class: 'num' }, sparkline(p.spark), h('div', {}, `${fmt.sol(p.costSol)} → ${p.valueSol != null ? fmt.sol(p.valueSol) : '…'}`), h('div', { class: `sub ${fmt.cls(ch)}` }, fmt.pct(ch))),
-            btn('Sell', 'danger sm', (e) => sellOne(e.target, p)),
+            p.mode === 'live' ? btn('🔒 Locked', 'ghost sm', null, { disabled: true, title: SAFETY_SALE }) : btn('Sell', 'danger sm', (e) => sellOne(e.target, p)),
           );
         })
       : h('div', { class: 'empty' }, S.wallets.length ? 'Nothing open. I buy when a wallet I copy buys.' : 'Copy a wallet first (left side), then I buy when it buys.'),
@@ -548,9 +552,9 @@ function viewPositions() {
       'div',
       { class: 'btns', style: 'margin-top:12px' },
       btn('Refresh prices', 'ghost sm', (e) => act(e.target, () => api('/api/positions/values', {}), 'Prices updated')),
-      list.length > 1
+      list.length > 1 && posTab !== 'live'
         ? btn('Sell all', 'danger sm', async (e) => {
-            if (await modal({ title: `Sell all ${list.length} ${posTab} positions?`, confirmText: 'Sell all', danger: true })) await act(e.target, () => api('/api/sell', { mode: posTab, mint: 'all' }), (r) => `Sold ${r.sold} of ${r.tried}`);
+            if (await modal({ title: `Sell all ${list.length} ${posTab} positions?`, confirmText: 'Sell all', danger: true })) await act(e.target, () => api('/api/sell', { mode: posTab, mint: 'all', positions: list.map((p) => ({ mint: p.mint, openedAt: p.openedAt })) }), (r) => `Sold ${r.sold} of ${r.tried}`);
           })
         : null,
     ),
@@ -559,7 +563,7 @@ function viewPositions() {
 
 async function sellOne(button, p) {
   const ok = await modal({ title: `Sell ${tokenLabel(p)}?`, body: [para(`I'll sell the whole position now${p.mode === 'live' ? ' with real money' : ' (practice)'}.`)], confirmText: 'Sell', danger: true });
-  if (ok) await act(button, () => api('/api/sell', { mode: p.mode, mint: p.mint }), 'Sold. Details in Telegram.');
+  if (ok) await act(button, () => api('/api/sell', { mode: p.mode, mint: p.mint, openedAt: p.openedAt }), 'Sold. Details in Telegram.');
 }
 
 function viewResults() {
@@ -1004,7 +1008,7 @@ async function sellEverything(button) {
   const n = S.positions[S.mode].length;
   const live = S.mode === 'live';
   const ok = await modal({ title: `Sell all ${n} position${n === 1 ? '' : 's'} now?`, body: [para(`I'll sell every open ${live ? 'LIVE (real money)' : 'practice'} position right away, at whatever price the market gives. This can't be undone.`)], confirmText: 'Sell everything', danger: true });
-  if (ok) await act(button, () => api('/api/sell', { mode: S.mode, mint: 'all' }), (r) => `Sold ${r.sold} of ${r.tried}. Details in Telegram.`);
+  if (ok) await act(button, () => api('/api/sell', { mode: S.mode, mint: 'all', positions: S.positions[S.mode].map((p) => ({ mint: p.mint, openedAt: p.openedAt })) }), (r) => `Sold ${r.sold} of ${r.tried}. Details in Telegram.`);
 }
 
 function setTab(next) {
@@ -1673,8 +1677,33 @@ function startAdd() {
   $('#input').focus();
 }
 
+/** R1.3: a read-only banner on the overview: the safety lock, any wallet-identity hold, its checks, blocked sales. */
+function renderSafety() {
+  const ov = document.querySelector('#overview');
+  if (!ov) return;
+  let el = document.querySelector('#safety-banner');
+  const sf = S.safety;
+  if (!sf?.liveLock) return el?.remove();
+  if (!el) {
+    el = h('div', { id: 'safety-banner', class: 'glass', style: 'padding:10px 14px;margin-bottom:12px' });
+    ov.prepend(el);
+  }
+  const checks = Object.values(sf.hold?.checks ?? {});
+  const count = (r) => checks.filter((c) => c.result === r).length;
+  fill(
+    el,
+    h('div', {}, `🔒 ${sf.banner}`),
+    sf.hold ? h('div', { class: 'sub' }, `⛔ Wallet check: ${sf.hold.text}. Live positions are kept exactly as saved.`) : null,
+    sf.hold && checks.length ? h('div', { class: 'sub' }, `Checks of the live buys: ${count('mismatch')} by another wallet, ${count('consistent-unproven')} signed by this wallet (not proven), ${count('unavailable')} not found yet, ${count('ambiguous')} unclear. A check never lifts the hold.`) : null,
+    sf.hold?.candidates?.wallets?.length ? h('div', { class: 'sub' }, `Likely original wallet${sf.hold.candidates.certain ? '' : ' (one of)'}: ${sf.hold.candidates.wallets.join(', ')}`) : null,
+    sf.blockedExits?.total ? h('div', { class: 'sub' }, `Live sales not made (safety lock): ${sf.blockedExits.total}. ${sf.muted?.length ? `Alerts muted for ${sf.muted.length} position(s).` : ''}`) : null,
+    sf.quarantine ? h('div', { class: 'sub' }, `Damaged live entries set aside: ${sf.quarantine.reduce((a, q) => a + q.entries, 0)}. The exact original is kept in data/${sf.quarantine.at(-1).file}.`) : null,
+  );
+}
+
 function renderAll() {
   renderHead();
+  renderSafety();
   renderTopStatus();
   renderSide();
   renderSideExtras();

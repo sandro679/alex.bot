@@ -154,16 +154,16 @@ test('setup screen → bot running → dashboard actions → restart keeps every
     assert.equal((await api.get('/api/state')).paused, true);
 
     await assert.rejects(api.post('/api/mode', { mode: 'live' }), /confirm/);
-    await assert.rejects(api.post('/api/mode', { mode: 'live', confirm: true }), /Send at least/);
+    // R1.3 requirement change (approved): the safety lock refuses live mode until R4. It used to ask for
+    // money ("Send at least"), then, confirmed with enough SOL, ask for live once. Now both are refused.
+    await assert.rejects(api.post('/api/mode', { mode: 'live', confirm: true }), /Live mode stays off while the safety lock is active\. Nothing was changed\./);
     world.lamports = 2_000_000_000;
-    // R1: the bot is never switched to live in a test. A recording stand-in on this bot's trader
-    // takes the switch request: confirmed + enough SOL asks for live exactly once.
     const trader = app.ctx.bot.trader;
     const modeRequests = [];
     const realSetMode = trader.setMode;
     trader.setMode = (m) => (modeRequests.push(m), m === 'live' ? undefined : realSetMode.call(trader, m));
-    await api.post('/api/mode', { mode: 'live', confirm: true });
-    assert.deepEqual(modeRequests, ['live'], 'confirmed with enough SOL: live mode was asked for once');
+    await assert.rejects(api.post('/api/mode', { mode: 'live', confirm: true }), /Live mode stays off while the safety lock is active/);
+    assert.deepEqual(modeRequests, [], 'confirmed with enough SOL: still no switch asked for');
     const afterLive = await api.get('/api/state');
     assert.equal(afterLive.mode, 'practice', 'and the bot itself never left practice');
     // R1.2: read-only startup-notice status: delivered only when Telegram confirmed it; no secrets.
@@ -172,7 +172,7 @@ test('setup screen → bot running → dashboard actions → restart keeps every
     assert.ok(afterLive.startupNotice.deliveredAt >= afterLive.startupNotice.queuedAt);
     assert.doesNotMatch(JSON.stringify(afterLive.startupNotice), /key|secret|token/i);
     await api.post('/api/mode', { mode: 'practice' });
-    assert.deepEqual(modeRequests, ['live', 'practice']);
+    assert.deepEqual(modeRequests, ['practice']);
     trader.setMode = realSetMode;
 
     await assert.rejects(api.post('/api/wallet/key', {}), /confirm/);

@@ -1,5 +1,6 @@
 // Saves the bot's memory (wallets, positions, results) to data/state.json.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -84,26 +85,87 @@ function merge(base, saved) {
   return out;
 }
 
+const isObj = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
+
+/** What a saved state can't be worked with safely (S4: the structure itself), or null. */
+export function structureProblem(saved) {
+  if (!isObj(saved)) return 'the file is not a JSON object';
+  if (saved.positions === undefined) return null;
+  if (!isObj(saved.positions)) return '"positions" is not an object';
+  for (const mode of ['live', 'practice']) {
+    const book = saved.positions[mode];
+    if (book === undefined) continue;
+    if (!isObj(book)) return `"positions.${mode}" is not an object`;
+    // Damaged LIVE entries are set aside exactly (the quarantine); a damaged practice entry can't be.
+    if (mode === 'practice' && Object.values(book).some((e) => !isObj(e))) return 'a practice position is not an object';
+  }
+  return null;
+}
+
+/** Files that may hold recoverable position data, next to a missing state.json. */
+export function recoverableEvidence(dir, base = 'state.json') {
+  const out = [];
+  try {
+    for (const f of fs.readdirSync(dir)) if (f.startsWith(`${base}.broken-`) || f.startsWith(`${base}.tmp`)) out.push(f);
+  } catch {}
+  try {
+    for (const f of fs.readdirSync(path.join(dir, 'backups'))) if (/^state-\d{4}-\d{2}-\d{2}\.json$/.test(f)) out.push(`backups/${f}`);
+  } catch {}
+  try {
+    for (const f of fs.readdirSync(path.join(dir, 'preserved'))) out.push(`preserved/${f}`);
+  } catch {}
+  return out;
+}
+
 export class Store {
   constructor(file, { log = console } = {}) {
     this.file = file;
     this.log = log;
     fs.mkdirSync(path.dirname(file), { recursive: true });
     this.loadWarnings = []; // R1.2: problems found while loading, reported in the startup notice
+    this.safeStop = null; // R1.3: set when the saved state can't be trusted; then nothing is ever written
+    this.originalBytes = null; // R1.3: state.json exactly as read (for the quarantine and the checked save)
     this.data = this.load();
   }
 
+  /**
+   * R1.3 safe stop: no trading in either mode, and the bot never writes, renames or deletes a file
+   * here (no saves, no backups). The original data stays exactly as it is.
+   */
+  enterSafeStop(reason, detail, evidence = []) {
+    this.safeStop = { reason, detail, evidence, at: Date.now() };
+    this.log.error(`Safe stop (${reason}): ${detail}. Nothing was changed or deleted; trading is stopped.`);
+  }
+
   load() {
-    if (!fs.existsSync(this.file)) return defaultState();
-    try {
-      return merge(defaultState(), JSON.parse(fs.readFileSync(this.file, 'utf8')));
-    } catch (e) {
-      const backup = `${this.file}.broken-${Date.now()}`;
-      fs.renameSync(this.file, backup);
-      this.log.error(`state.json was unreadable (${e.message}); moved it to ${backup} and started fresh`);
-      this.loadWarnings.push(`state.json could not be read, so I started with an empty state. The damaged file was kept as ${path.basename(backup)}.`);
+    if (!fs.existsSync(this.file)) {
+      // S2: no state.json, but files that may hold the positions: never start an empty portfolio.
+      const evidence = recoverableEvidence(path.dirname(this.file), path.basename(this.file));
+      if (evidence.length) this.enterSafeStop('missing', `state.json is missing, but ${evidence.length} file(s) that may hold your positions exist (${evidence.slice(0, 3).join(', ')}${evidence.length > 3 ? ', …' : ''})`, evidence);
       return defaultState();
     }
+    let bytes;
+    try {
+      bytes = fs.readFileSync(this.file);
+    } catch (e) {
+      this.enterSafeStop('unreadable', `state.json could not be read (${e.message})`);
+      return defaultState();
+    }
+    this.originalBytes = bytes;
+    let saved;
+    try {
+      saved = JSON.parse(bytes.toString('utf8'));
+    } catch (e) {
+      // S1: unreadable: kept exactly where it is (no rename, no copy over it).
+      this.enterSafeStop('unreadable', `state.json is not readable (${e.message})`);
+      return defaultState();
+    }
+    const problem = structureProblem(saved);
+    if (problem) {
+      this.enterSafeStop('malformed-structure', `state.json can't be used safely: ${problem}`);
+      return defaultState();
+    }
+    return merge(defaultState(), saved);
   }
 
   /**
@@ -111,6 +173,7 @@ export class Store {
    * is ever damaged. Called when the bot starts and when a new day begins.
    */
   backup(day, keep = 7) {
+    if (this.safeStop) return;
     try {
       if (!fs.existsSync(this.file) || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return;
       const dir = path.join(path.dirname(this.file), 'backups');
@@ -126,11 +189,85 @@ export class Store {
 
   save() {
     clearTimeout(this.timer);
+    if (this.safeStop) return;
     this.timer = setTimeout(() => this.saveNow(), 150);
   }
 
   saveNow() {
     clearTimeout(this.timer);
+    if (this.safeStop) throw new Error('safe stop: nothing is written');
     writeFileDurable(this.file, JSON.stringify(this.data, null, 2));
+  }
+
+  /**
+   * R1.3, the malformed-entry path only (7a–7d): write the new state to a uniquely named temp file
+   * ('wx', fsync), then re-read state.json: only if it still has exactly the bytes read at start
+   * (`expected`: same bytes, SHA-256 and size) is the temp file renamed over it. If it changed or is
+   * gone, nothing is overwritten: our own temp file is removed and this throws (code STATE_CHANGED).
+   * A change in the one-call gap between the re-read and the rename can't be detected by this check;
+   * R1.3 does not prevent concurrent writers (the coexistence rule is mandatory; R2 adds locks).
+   * `ops`, `rand`, `beforeCompare`, `platform`: for the tests.
+   */
+  saveNowChecked(expected, { ops = fs, rand = () => crypto.randomBytes(8).toString('hex'), beforeCompare = null, platform = process.platform } = {}) {
+    clearTimeout(this.timer);
+    if (this.safeStop) throw new Error('safe stop: nothing is written');
+    const text = JSON.stringify(this.data, null, 2);
+    let tmp = null;
+    let fd = null;
+    for (let i = 0; i < 5 && fd === null; i++) {
+      tmp = `${this.file}.tmp-${process.pid}-${rand()}`;
+      try {
+        fd = ops.openSync(tmp, 'wx');
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+      }
+    }
+    if (fd === null) throw new Error('could not create a temp file with a unique name');
+    try {
+      try {
+        ops.writeFileSync(fd, text);
+        ops.fsyncSync(fd);
+      } finally {
+        ops.closeSync(fd);
+      }
+      beforeCompare?.();
+      let current = null;
+      try {
+        current = ops.readFileSync(this.file);
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+      }
+      const digest = (b) => crypto.createHash('sha256').update(b).digest('hex');
+      if (!current || current.length !== expected.length || !current.equals(expected) || digest(current) !== digest(expected)) {
+        throw Object.assign(new Error(current ? 'state.json was changed by another program while Alex Bot was starting' : 'state.json disappeared while Alex Bot was starting'), { code: 'STATE_CHANGED' });
+      }
+      for (let i = 0; ; i++) {
+        try {
+          ops.renameSync(tmp, this.file);
+          tmp = null;
+          break;
+        } catch (e) {
+          if (i < RENAME_RETRIES && ['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) sleepSync(RENAME_WAIT_MS);
+          else throw e;
+        }
+      }
+    } finally {
+      if (tmp) {
+        try {
+          ops.unlinkSync(tmp); // only our own uniquely named temp file
+        } catch {}
+      }
+    }
+    if (platform !== 'win32') {
+      let dir = null;
+      try {
+        dir = ops.openSync(path.dirname(this.file), 'r');
+        ops.fsyncSync(dir);
+      } catch {
+        // as in writeFileDurable: the file itself is on the disk
+      } finally {
+        if (dir !== null) ops.closeSync(dir);
+      }
+    }
   }
 }

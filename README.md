@@ -171,6 +171,8 @@ Like Grok Bot's team of agents, Alex Bot has **9 workers that run at the same ti
 
 ## Going live (real money)
 
+**Not available in this development version:** the safety lock (below) refuses live mode, so these steps don't switch to real money. Don't fund the bot wallet for now.
+
 1. Watch practice mode for 1–2 weeks. Is the profit positive?
 2. **Fund the bot wallet:** in the app, go to **Money** → **Copy address**, and send a small amount of SOL there from Phantom or an exchange.
 3. Click **💰 Switch to real money…**, read the warning, tick the box and confirm. Or in Telegram: **ℹ️ Status → 💰 Go live…**
@@ -178,12 +180,29 @@ Like Grok Bot's team of agents, Alex Bot has **9 workers that run at the same ti
 
 To stop using real money, click **🧪 Back to practice** or **⏸ Pause**.
 
-**After any restart, Alex Bot returns to practice mode. Fresh explicit confirmation is required before
-new live purchases.** Live coins you already hold keep being managed with real money (copied sells,
-missed-sell checks, your stop-loss, take-profit, trailing stop and ladder). The startup message in
-Telegram says what was found: the mode before the restart, how many practice and live coins are open,
-and any problem (for example if it couldn't save to disk). If the bot restarts several times before
-that message reaches you, you get one message that says how many times it started.
+**Safety lock (this development version):** live trading is locked until the sale-safety update.
+The bot does not buy or sell with real money, and live mode stays off ("Live mode stays off while the
+safety lock is active. Nothing was changed."). Live coins you already hold are **watched**: when a
+copied sell, the missed-sell check, your stop-loss, take-profit, trailing stop or ladder would sell one,
+you get an alert ("The bot will not sell live positions while the safety lock is active. No sale was
+attempted."), at most once a day per coin and reason, plus once per trader sale. You can mute those
+alerts per coin. Practice works as before.
+
+**After any restart, Alex Bot returns to practice mode.** The startup message in Telegram says what was
+found: the mode before the restart, how many practice and live coins are open, and any problem (for
+example if it couldn't save to disk). If the bot restarts several times before that message reaches
+you, you get one message that says how many times it started.
+
+**Wallet check:** if the bot wallet doesn't match the wallet your live coins were bought with (for
+example `bot-wallet.json` went missing and a new one was created), the startup message and the
+dashboard say so, and the live coins are kept exactly as saved. Put the original `bot-wallet.json` back
+and restart. Never send that file to anyone.
+
+**Damaged saved data:** if `data/state.json` can't be read, or is missing while backups or older copies
+exist, Alex Bot stops safely: it trades nothing (practice or live) and changes or deletes nothing. To
+continue, copy a backup from `data/backups/` to `data/state.json` by hand and start again. If only some
+saved live coins are damaged, the exact original file is kept in `data/preserved/` (and inside
+`state.json`), the damaged entries are set aside, and practice continues.
 
 ---
 

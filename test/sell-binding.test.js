@@ -240,13 +240,21 @@ test('/sell ADDRESS sells exactly that coin at once', async () => {
   }
 });
 
-test('buttons from before Stage C: "Yes" (s!) sells only its own coin; "Sell all" (sa!) sells nothing', async () => {
+// L19 / R1.3 requirement change (approved): an old "Yes" (s!) button names only a coin, not a position, so it
+// no longer sells at once (it used to sell its coin). It asks again, bound to the position open now, with
+// its opening time; only that "Yes" sells, and only that coin. "Sell all" (sa!) still sells nothing.
+test('buttons from before Stage C: "Yes" (s!) asks again for its own coin (bound to the open position); "Sell all" (sa!) sells nothing', async () => {
   const s = await setup();
   try {
     await s.tap(`s!:p:a:${s.mints[1]}`);
-    assert.deepEqual(s.open(), ['COIN1', 'COIN3']);
+    assert.deepEqual(s.open(), ['COIN1', 'COIN2', 'COIN3'], 'nothing sold yet: it asks again');
+    const q = s.world.lastSent(/Sell \$COIN2 \(<code>[^<]+<\/code>\) \(opened [^)]+\)\?\nThat's from an old sell button/);
+    assert.ok(q, 'a fresh question for that coin, with its opening time');
+    const yes = s.world.buttons(q).find((b) => b.callback_data.startsWith('sc!:'));
+    await s.tap(yes.callback_data);
+    assert.deepEqual(s.open(), ['COIN1', 'COIN3'], 'only that coin is sold');
     await s.tap(`s!:p:a:${s.mints[1]}`); // again: already sold, nothing else
-    assert.ok(s.world.lastSent(/\$COIN2 .*was already sold.*Nothing else was sold/));
+    assert.ok(s.world.lastSent(/\$COIN2 .*is already sold, so I didn't sell anything/));
     await s.tap('sa!:p');
     assert.ok(s.world.sent.some((m) => /from before an update.*so I didn't sell anything/.test(m.text)));
     assert.deepEqual(s.open(), ['COIN1', 'COIN3']);
@@ -278,6 +286,88 @@ test('restart report: sold (with a recorded sell), still open, and unknown are t
     assert.match(lv.text, /\$LIVE .*<b>unknown<\/b>.*live mode/);
     delete s.t.book('live')[live];
     assert.equal(s.t.mode, 'practice');
+  } finally {
+    await s.close();
+  }
+});
+
+// ---------------------------------------------------------------- L19 (R1.3): bound to the exact position
+
+/** The coin is sold elsewhere, then bought again: a new position of the same coin. */
+async function reopen(s, mint) {
+  const old = s.t.book('practice')[mint];
+  await s.closeElsewhere(mint);
+  s.t.book('practice')[mint] = { ...old, openedAt: Date.now() + 5, buyTx: null, amount: '2000000' };
+  return s.t.book('practice')[mint];
+}
+
+test('L19: an old "Yes" (sc!) for a coin that was sold and bought again never sells the new position', async () => {
+  const s = await setup();
+  try {
+    const q = await s.ask('/sell 1', /Sell \$COIN1 .*\(opened [^)]+\)\?/);
+    const yes = s.yesOf(q);
+    const fresh = await reopen(s, s.mints[0]);
+    await s.tap(yes);
+    assert.equal(s.t.book('practice')[s.mints[0]], fresh, 'the new position is untouched');
+    assert.ok(s.world.lastSent(/the position this was for is closed, and the coin was bought again since\. I didn't sell the new position/));
+  } finally {
+    await s.close();
+  }
+});
+
+test('L19: an old sc! record without a position binding is refused; a reused one too', async () => {
+  const s = await setup();
+  try {
+    const confirms = s.bot.commands.confirms();
+    confirms.oldrec = { mode: 'practice', coins: [{ mint: s.mints[1], symbol: 'COIN2' }], at: Date.now(), where: 'n' };
+    s.t.store.saveNow();
+    await s.tap('sc!:oldrec');
+    assert.ok(s.world.lastSent(/from before an update and isn't tied to one position, so I didn't sell anything/));
+    assert.deepEqual(s.open(), ['COIN1', 'COIN2', 'COIN3']);
+    const q = await s.ask('/sell 2', /Sell \$COIN2/);
+    const yes = s.yesOf(q);
+    await s.tap(yes);
+    await s.tap(yes);
+    assert.ok(s.world.lastSent(/already used/));
+    assert.equal(s.sells(), 1);
+  } finally {
+    await s.close();
+  }
+});
+
+test('L19: /sell N after that coin was sold and bought again is refused (the list showed the earlier position)', async () => {
+  const s = await setup();
+  try {
+    await s.ask('/positions', /COIN1/);
+    await reopen(s, s.mints[0]);
+    await s.ask('/sell 1', /That position is closed \(the coin was bought again at [^)]+\)\. Nothing sold\./);
+    assert.deepEqual(s.open().sort(), ['COIN1', 'COIN2', 'COIN3']);
+    assert.equal(s.t.book('practice')[s.mints[0]].amount, '2000000', 'the new position is untouched');
+  } finally {
+    await s.close();
+  }
+});
+
+test('L19: /sell N after another position closed still names the coin from the list you saw', async () => {
+  const s = await setup();
+  try {
+    await s.ask('/positions', /COIN1/);
+    await s.closeElsewhere(s.mints[0]); // COIN1 closes: today's list would start with COIN2
+    const q = await s.ask('/sell 2', /Sell \$COIN2 .*\?\nThat's #2 on the list I showed you/);
+    assert.ok(q, '#2 is still COIN2, the coin you saw at #2');
+    assert.deepEqual(s.open(), ['COIN2', 'COIN3'], 'nothing sold before "Yes"');
+  } finally {
+    await s.close();
+  }
+});
+
+test('L19: the 🔴 sell question shows when the position was opened', async () => {
+  const s = await setup();
+  try {
+    const n = s.world.sent.length;
+    s.world.tap(`s?:p:a:${s.mints[2]}`, 1);
+    await waitFor(() => s.world.edits.some((e) => /Yes, sell \$COIN3 \(opened /.test(JSON.stringify(e.markup ?? {}))), { what: 'question with time' });
+    assert.ok(s.world.sent.length >= n);
   } finally {
     await s.close();
   }

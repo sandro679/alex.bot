@@ -6,6 +6,7 @@
 //  - several starts before the notice was delivered become ONE notice ("Started 3 times since …");
 //  - quick restarts with nothing changed, right after a delivered notice, are summed up in one
 //    message instead of repeating the full notice. Anything important is never held back.
+import { SALE_REFUSAL, SWITCH_REFUSAL, holdText } from './wallet-identity.js';
 
 import { esc, modeLabel } from './format.js';
 
@@ -26,7 +27,7 @@ export function forcePracticeMode(data) {
 }
 
 /** The facts the startup notice reports. Plain data: saved with the notice. */
-export function startupFacts({ data, previousMode, unrecognizedMode, settings, createdWallet = null, warnings = [] }) {
+export function startupFacts({ data, previousMode, unrecognizedMode, settings, createdWallet = null, warnings = [], hold = null }) {
   const count = (mode) => Object.keys(data.positions?.[mode] ?? {}).length;
   const live = count('live');
   const s = settings ?? {};
@@ -46,18 +47,19 @@ export function startupFacts({ data, previousMode, unrecognizedMode, settings, c
     wallets: Object.keys(data.wallets ?? {}).length,
     createdWallet,
     warnings: [...warnings],
+    hold: hold ? { kind: hold.kind, reasons: [...(hold.reasons ?? [hold.kind])] } : null, // R1.3 wallet-identity hold
   };
 }
 
 /** Facts that make a notice important: never held back by the quiet window. */
 export function isImportant(f) {
-  return f.wasLive || !!f.unrecognizedMode || f.warnings.length > 0 || !!f.createdWallet;
+  return f.wasLive || !!f.unrecognizedMode || f.warnings.length > 0 || !!f.createdWallet || !!f.hold || !!f.holdEarlier;
 }
 
 /** Two starts with the same key have nothing new to report. */
 export function factsKey(f) {
-  const { mode, wasLive, unrecognizedMode, positions, liveExits, paused, wallets, createdWallet, warnings } = f;
-  return JSON.stringify({ mode, wasLive, unrecognizedMode, positions, liveExits, paused, wallets, createdWallet, warnings });
+  const { mode, wasLive, unrecognizedMode, positions, liveExits, paused, wallets, createdWallet, warnings, hold = null } = f;
+  return JSON.stringify({ mode, wasLive, unrecognizedMode, positions, liveExits, paused, wallets, createdWallet, warnings, hold });
 }
 
 /** Merges the facts of an undelivered notice with a newer start's facts: nothing important is lost. */
@@ -69,6 +71,9 @@ function mergeFacts(old, now) {
     unrecognizedMode: now.unrecognizedMode ?? old?.unrecognizedMode ?? null,
     createdWallet: now.createdWallet ?? old?.createdWallet ?? null,
     warnings: [...new Set([...(old?.warnings ?? []), ...now.warnings])],
+    hold: now.hold ?? null,
+    // A hold set at an earlier start of this notice is never lost by merging (R1.3).
+    holdEarlier: now.hold ? null : (old?.hold ?? old?.holdEarlier ?? null),
   };
 }
 
@@ -87,7 +92,7 @@ export function renderStartupNotice(f, { starts = { count: 1, firstAt: null }, r
   if (replacesMaybeSent) lines.push('<i>This replaces a start message that may already have reached you.</i>');
   if (f.wasLive) {
     lines.push(
-      '⚠️ Before this restart you were in 💰 live mode. Every restart returns to practice: <b>no new real-money buys</b> until you confirm again with /live CONFIRM (or 💰 Go live in ℹ️ Status).',
+      `⚠️ Before this restart you were in 💰 live mode. Every restart returns to practice. <b>${SWITCH_REFUSAL.split('.')[0]}.</b>`,
     );
   }
   if (f.unrecognizedMode) lines.push(`⚠️ The saved mode was not readable (${esc(f.unrecognizedMode)}), so I started in practice.`);
@@ -95,10 +100,11 @@ export function renderStartupNotice(f, { starts = { count: 1, firstAt: null }, r
   if (f.positions.live) {
     const n = f.positions.live;
     const exits = f.liveExits.length ? `, ${f.liveExits.join(', ')}` : '';
-    lines.push(
-      `Your ${n} live position${n === 1 ? ' is' : 's are'} still managed with real money: copied sells, missed-sell checks${exits}.${f.liveExits.length ? '' : ' (Stop-loss and take-profit are off in your settings.)'} To sell: /sell live all`,
-    );
+    // R1.3: never claims live positions are managed. They are watched; nothing is sold.
+    lines.push(`Your ${n} live position${n === 1 ? ' is' : 's are'} watched (copied sells, missed-sell checks${exits}): you get an alert when one would sell. ${SALE_REFUSAL.split('.')[0]}.${f.liveExits.length ? '' : ' (Stop-loss and take-profit are off in your settings.)'}`);
   }
+  if (f.hold) lines.push(`⛔ <b>Wallet check:</b> ${esc((f.hold.reasons ?? [f.hold.kind]).map(holdText).join('; '))}. Live positions are kept exactly as saved.`);
+  else if (f.holdEarlier) lines.push(`⛔ At an earlier start: ${esc(holdText(f.holdEarlier.kind))} (cleared now).`);
   if (f.paused) lines.push('⏸ Buying is paused. /resume to copy buys again.');
   lines.push(`Copying ${f.wallets} wallet${f.wallets === 1 ? '' : 's'}.${f.wallets ? '' : ' Add one with /add ADDRESS name'}`);
   if (f.createdWallet) lines.push(`\n🆕 Created a new bot wallet:\n<code>${esc(f.createdWallet)}</code>\nSee /wallet for how to fund it and open it in Phantom.`);

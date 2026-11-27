@@ -62,6 +62,12 @@ export async function createApp({
       ctx.bot = await startBot(config, { log });
     } catch (e) {
       ctx.startError = e.message;
+      if (e.safeStop) {
+        // R1.3 safe stop: the dashboard stays up and shows why; nothing is traded or written.
+        ctx.safeStop = { ...e.safeStop, text: e.text };
+        log.error(e.message);
+        return;
+      }
       log.error(`Could not start the bot: ${e.stack || e.message}`);
       throw e;
     } finally {

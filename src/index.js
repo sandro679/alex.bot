@@ -17,6 +17,35 @@ import { esc } from './format.js';
 import { AiAgent } from './ai.js';
 import { createToolbox } from './assistant-tools.js';
 import { forcePracticeMode, startupFacts, queueStartupNotice, addStartupWarning, takeDroppedWarning, takeQuietSummary, STARTUP_QUIET_MS } from './startup.js';
+import { classifyIdentity, readMarkerFile, appendMarkers, IdentityDiagnostics, holdText, findMalformedLive, quarantineMalformed, embeddedMatches } from './wallet-identity.js';
+import { preserveOriginal } from './preserve.js';
+
+/** R1.3: the bot stopped without changing anything (see Store.enterSafeStop). */
+export class SafeStopError extends Error {
+  constructor(text, safeStop) {
+    super(text.replace(/<[^>]+>/g, ''));
+    this.text = text;
+    this.safeStop = safeStop;
+  }
+}
+
+function safeStopText(s) {
+  const head = '⛔ <b>Alex Bot stopped safely.</b> Nothing is traded (practice or live).';
+  if (s.reason === 'state-changed') return `${head}\n<code>state.json</code> was changed by another program while Alex Bot was starting (two copies running?). Nothing was overwritten. Close the other copy, then start again.`;
+  if (s.reason === 'preserve-failed') return `${head}\nSome saved live positions are damaged, and I couldn't keep an exact copy of the saved state (${esc(s.detail)}), so I changed nothing. Check that the disk isn't full or read-only, then start again.`;
+  if (s.reason === 'missing') return `${head}\n<code>state.json</code> is missing, but files that may hold your positions exist. Nothing was changed or deleted. Restore a backup by hand (copy it to data/state.json), or wait for the recovery update.`;
+  return `${head}\nSaved state can't be read (${esc(s.detail)}). Nothing was changed or deleted. Restore a backup by hand, or wait for the recovery update.`;
+}
+
+/** Tells the owner (best effort, sent directly: nothing may be written), then stops. */
+async function safeStop(config, store, log) {
+  const text = safeStopText(store.safeStop);
+  if (config.telegramToken && config.telegramOwnerId) {
+    const tg = new Telegram({ token: config.telegramToken, ownerId: config.telegramOwnerId, apiBase: config.telegramApiBase, log });
+    await Promise.race([tg.send(text).catch((e) => log.warn(`Could not send the safe-stop message: ${e.message}`)), new Promise((r) => setTimeout(r, 5000).unref?.())]);
+  }
+  throw new SafeStopError(text, store.safeStop);
+}
 
 /** Logs to the console, and also to a file when the app runs in the background. */
 export function makeLogger({ file = null } = {}) {
@@ -45,6 +74,27 @@ export function makeLogger({ file = null } = {}) {
 
 export async function startBot(config, { log = makeLogger() } = {}) {
   const store = new Store(path.join(config.dataDir, 'state.json'), { log });
+  // R1.3 (S1, S2, S4): saved state that can't be trusted: stop, changing nothing.
+  if (store.safeStop) return safeStop(config, store, log);
+  // R1.3 (S5): damaged live entries. First an exact, verified copy of the original file (W1), then
+  // the entries are set aside in state.quarantine with the original embedded. Any failure: safe stop.
+  let quarantined = null;
+  const malformed = findMalformedLive(store.data);
+  if (malformed.length) {
+    const pres = preserveOriginal({ dataDir: config.dataDir, bytes: store.originalBytes });
+    if (!pres.ok) {
+      store.enterSafeStop('preserve-failed', `${pres.step}: ${pres.error}`);
+      return safeStop(config, store, log);
+    }
+    if (pres.dirSync === 'unavailable') log.warn('Folder sync is unavailable on Windows: the preserved copy\'s contents are on the disk; the exact original is also kept inside state.json');
+    const q = quarantineMalformed(store.data, malformed, { preserved: pres, original: store.originalBytes, now: Date.now() });
+    if (!q.ok) {
+      store.enterSafeStop('preserve-failed', q.error);
+      return safeStop(config, store, log);
+    }
+    quarantined = q.batch;
+    log.warn(`${malformed.length} damaged live position entr${malformed.length === 1 ? 'y was' : 'ies were'} set aside; the exact original is kept in data/${pres.file}`);
+  }
   // R1.2: every start is in practice mode, whatever was saved, before anything can trade. Positions
   // are not touched: live positions keep being managed with their own mode.
   const { previousMode, unrecognizedMode } = forcePracticeMode(store.data);
@@ -52,6 +102,31 @@ export async function startBot(config, { log = makeLogger() } = {}) {
   if (unrecognizedMode) log.warn(`The saved mode was not readable (${unrecognizedMode}); started in practice mode`);
   const { keypair, created } = loadOrCreateKeypair(config.walletFile);
   if (created) log.info(`Created a new bot wallet: ${keypair.address} (saved in ${config.walletFile})`);
+
+  // R1.3: the wallet-identity check, before anything can trade. A hold is status and marking only (the
+  // safety lock already refuses all live trading). Every live position present during a hold gets a
+  // permanent marker, kept in the state and in the append-only data/sale-locks.jsonl (an old backup
+  // can't remove one). The hold is saved in the same forced save as the switch to practice (below).
+  const markerFile = path.join(config.dataDir, 'sale-locks.jsonl');
+  const fileMarkers = readMarkerFile(markerFile);
+  const identity = classifyIdentity({ data: store.data, address: keypair.address, created, now: Date.now(), fileMarkers });
+  const identityWarnings = [];
+  if (!fileMarkers.ok) {
+    log.error(`data/sale-locks.jsonl could not be read (${fileMarkers.error}); it was not changed, and every live position is treated as affected`);
+    identityWarnings.push("The sale-lock record file (data/sale-locks.jsonl) could not be read. It was not changed; every live position is treated as affected.");
+  } else {
+    // The file gets every marker it doesn't have yet (append only, never rewritten).
+    const inFile = new Set(fileMarkers.entries.map((m) => `${m.mint}|${m.openedAt ?? ''}|${m.buyTx ?? ''}`));
+    const missing = (store.data.walletRecovery?.markers ?? []).filter((m) => !inFile.has(`${m.mint}|${m.openedAt ?? ''}|${m.buyTx ?? ''}`));
+    try {
+      appendMarkers(markerFile, missing);
+    } catch (e) {
+      log.error(`Could not add to data/sale-locks.jsonl: ${e.message}`);
+      identityWarnings.push("I couldn't add to the sale-lock record file (data/sale-locks.jsonl); the markers are kept in the saved state.");
+    }
+  }
+  if (identity.hold) log.warn(`Wallet check: ${holdText(identity.hold.kind)} (live positions are kept exactly as saved; the safety lock refuses all live trading)`);
+  if (identity.lifted) log.info('Wallet check: the earlier hold no longer applies (markers stay; the safety lock still refuses all live trading)');
 
   const rpc = new Rpc(config.rpcUrl, { log });
   const jupiter = new Jupiter({ apiKey: config.jupiterApiKey, baseUrl: config.jupiterBaseUrl });
@@ -125,14 +200,23 @@ export async function startBot(config, { log = makeLogger() } = {}) {
   // to practice (a crash can't lose it, or the fact that the bot was live). Sent once Telegram is up.
   const noticeOpts = { now: tg.cmdLog.now(), markup: MAIN_KEYBOARD, protections: protectionsLine(trader.settings()), timezone: config.timezone };
   const tgData = tg.cmdLog.data;
-  const warnings = [...store.loadWarnings];
+  const warnings = [...store.loadWarnings, ...identityWarnings];
   const dropped = takeDroppedWarning(tgData, noticeOpts);
   if (dropped) warnings.push(dropped);
-  const facts = startupFacts({ data: store.data, previousMode, unrecognizedMode, settings: trader.settings(), createdWallet: created ? keypair.address : null, warnings });
+  const facts = startupFacts({ data: store.data, previousMode, unrecognizedMode, settings: trader.settings(), createdWallet: created ? keypair.address : null, warnings, hold: identity.hold });
   const startup = queueStartupNotice(tgData, facts, noticeOpts);
   try {
-    store.saveNow();
+    if (quarantined) {
+      // 7a–7e: only if state.json is still exactly what was read at start; then check the saved copy.
+      store.saveNowChecked(store.originalBytes);
+      const back = JSON.parse(fs.readFileSync(store.file, 'utf8'));
+      if (!embeddedMatches(back.quarantine?.batches?.at(-1)?.original, store.originalBytes)) throw Object.assign(new Error('the saved copy of the original did not read back exactly'), { code: 'READBACK' });
+    } else store.saveNow();
   } catch (e) {
+    if (quarantined) {
+      store.enterSafeStop(e.code === 'STATE_CHANGED' ? 'state-changed' : 'preserve-failed', e.message);
+      return safeStop(config, store, log);
+    }
     // Fail safe: memory says practice, so nothing can buy live. The notice says the switch is NOT
     // saved (the next start switches again). It is still delivered from memory.
     log.error(`Could not save the switch to practice mode and the startup notice: ${e.message}. Running in practice anyway.`);
@@ -166,6 +250,11 @@ export async function startBot(config, { log = makeLogger() } = {}) {
   // when Telegram confirms it. Quiet restarts get one summary when the quiet window ends.
   await tg.flushOutbox();
   if (tgData.startup?.deliveredAt == null && startup.queued) log.info('Startup notice is waiting to be delivered (it stays in the outbox until Telegram confirms it)');
+  // R1.3: finalized lookups of the held live positions' buys. Diagnostic only (they name likely original
+  // wallets); no result ever lifts a hold.
+  const diagnostics = store.data.walletHold ? new IdentityDiagnostics({ store, rpc, address: keypair.address, log }) : null;
+  diagnostics?.start();
+  bot.diagnostics = diagnostics;
   let quietTimer = null;
   if (startup.quiet) {
     const until = (tgData.startup?.delivered?.at ?? Date.now()) + STARTUP_QUIET_MS - Date.now();
@@ -178,6 +267,7 @@ export async function startBot(config, { log = makeLogger() } = {}) {
 
   const stop = async () => {
     if (quietTimer) clearTimeout(quietTimer);
+    diagnostics?.stop();
     watchdog.stop();
     stream.stop();
     trader.stop();
@@ -213,7 +303,16 @@ async function main() {
     process.exit(1);
   }
   process.on('unhandledRejection', (e) => log.error(`Unhandled: ${e?.stack || e}`));
-  const bot = await startBot(config, { log });
+  let bot;
+  try {
+    bot = await startBot(config, { log });
+  } catch (e) {
+    if (!e.safeStop) throw e;
+    // R1.3 safe stop: stay up doing nothing (no restart loop on a server), changing nothing.
+    log.error(e.message);
+    setInterval(() => {}, 1 << 30);
+    return;
+  }
   const shutdown = async (sig) => {
     log.info(`${sig} received, saving and stopping…`);
     await bot.stop();

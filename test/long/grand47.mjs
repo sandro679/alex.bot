@@ -1,6 +1,6 @@
 // 20-minute grand test: the whole app (bot + Telegram + dashboard) against a chaotic fake Solana, with a real
 // headless browser clicking the screen and a fake Telegram user poking commands and buttons. Phases: defaults →
-// all v4.6 trading features on → restart (from a prepared saved live mode with live positions: must start in practice) → live positions managed by recording stand-ins, the bot staying in practice → feed outages → two-copies conflict →
+// all v4.6 trading features on → restart (from a prepared saved live mode with live positions: must start in practice) → live positions watched while the safety lock refuses every live sale (R1.3), the bot staying in practice → feed outages → two-copies conflict →
 // back to practice → panic sell. Rules ("invariants") are checked every second; everything odd is written down.
 import fs from 'node:fs';
 import { tripView as vsTripView, vsSummary } from '../../src/vs.js';
@@ -581,28 +581,33 @@ const schedule = [
     startPhase('after restart');
   }],
   [at(10), async () => {
-    startPhase('live positions managed (stand-ins, bot in practice)');
+    startPhase('live positions watched, sales blocked (safety lock, bot in practice)');
     const t = trader();
-    const r = { check: 'live positions managed', exits: {}, problems: [] };
+    const r = { check: 'live positions watched, sales blocked', exits: {}, problems: [] };
     const [sl, copied, missed, kept] = liveFixture;
     price.set(sl.mint, 40); // −60%: under the 50% stop-loss
     copied.tr.holding.set(copied.mint, 1_000_000);
     cleanSell(copied.tr, copied.mint); // the trader sells everything: copied
     missed.tr.holding.delete(missed.mint); // the trader sold where the bot can't see it: the missed-sell check
     world.balances.delete(`${missed.tr.a}:${missed.mint}`);
+    // R1.3 requirement change (approved): the safety lock refuses every live sale until R4. These three
+    // triggers used to sell through the stand-in; now each must be recorded as a blocked exit of the
+    // right kind and reason, with the position kept unchanged and nothing sold.
+    const kinds = { 'stop-loss': ['stop-loss', /stop-loss/], 'copied sell': ['copied', /sold everything/], 'missed sell': ['missed-sell', /no longer holds/] };
     for (const f of [sl, copied, missed]) {
+      const [kind, why] = kinds[f.expect];
       try {
-        await waitFor(() => !t.book('live')[f.mint], { what: `${f.expect} of ${f.mint.slice(0, 6)}`, timeoutMs: 240_000, intervalMs: 500 });
-        const h = [...t.state.history].reverse().find((x) => x.mode === 'live' && x.side === 'sell' && x.mint === f.mint);
-        const ok = { 'stop-loss': /stop-loss/, 'copied sell': /sold everything/, 'missed sell': /no longer holds/ }[f.expect].test(h?.reason ?? '');
-        r.exits[f.expect] = ok ? 'ok' : `sold, but reason was ${h?.reason}`;
-        if (!ok) r.problems.push(`${f.expect}: ${h?.reason}`);
+        const rec = await waitFor(() => (t.state.walletRecovery?.blockedExits ?? []).find((b) => b.mint === f.mint && b.kind === kind), { what: `${f.expect} of ${f.mint.slice(0, 6)} blocked`, timeoutMs: 240_000, intervalMs: 500 });
+        const ok = why.test(rec.lastReason ?? '') && t.book('live')[f.mint]?.amount === '1000000';
+        r.exits[f.expect] = ok ? 'blocked' : `blocked, but reason ${rec.lastReason} / position ${JSON.stringify(t.book('live')[f.mint] ?? null)}`;
+        if (!ok) r.problems.push(`${f.expect}: ${r.exits[f.expect]}`);
       } catch (e) {
-        r.exits[f.expect] = 'not sold';
+        r.exits[f.expect] = 'not blocked';
         r.problems.push(`${f.expect}: ${e.message}`);
       }
     }
-    if (!t.book('live')[kept.mint] && !liveSwaps.some((x) => x.inputMint === kept.mint)) r.problems.push('the kept live position vanished without a sale');
+    for (const f of liveFixture) if (!t.book('live')[f.mint]) r.problems.push(`the live position ${f.mint.slice(0, 6)} vanished`);
+    if (liveSwaps.length) r.problems.push(`${liveSwaps.length} live swap requests (must be 0)`);
     r.liveSells = liveSwaps.filter((x) => x.side === 'sell').length;
     r.liveBuyAttempts = liveBuyAttempts;
     r.mode = t.state.mode;
@@ -611,7 +616,7 @@ const schedule = [
     if (!phase.liveExitsOk) violate('live exits', JSON.stringify(r));
     checks.push(r);
     log('CHECK', JSON.stringify(r));
-    startPhase('practice traffic, live positions still managed');
+    startPhase('practice traffic, live positions watched');
   }],
   [at(14), async () => {
     startPhase('feed outages');
@@ -717,7 +722,9 @@ async function appStep(k) {
     if (k % 45 === 0) {
       const S = lastState;
       const list = S?.positions?.[S.mode] ?? [];
-      if (list.length) await call('/api/sell', { mode: S.mode, mint: list[Math.floor(Math.random() * list.length)].mint }).catch(() => {});
+      const p = list[Math.floor(Math.random() * list.length)];
+      // L19 (R1.3): a dashboard sale names the exact position it was shown for (as the page does).
+      if (p) await call('/api/sell', { mode: S.mode, mint: p.mint, openedAt: p.openedAt }).catch(() => {});
     }
     if (k % 110 === 0) {
       // Since v4.6.2 the check runs in the background: ask, then wait for it like the screen does.
@@ -1129,7 +1136,7 @@ for (const m of world.sent) {
 }
 const report = {
   minutes: MINUTES,
-  phasesOk: { restartKeptEverything: phase.restartOk, liveExitsManaged: phase.liveExitsOk ?? false, liveBuyAttempts, panicSellEmptied: phase.panicOk },
+  phasesOk: { restartKeptEverything: phase.restartOk, liveSalesBlocked: phase.liveExitsOk ?? false, liveBuyAttempts, panicSellEmptied: phase.panicOk },
   traderActivity: counts,
   telegramUser: tgCounts,
   browserActions: Object.values(uiCounts).reduce((a, b) => a + b, 0),

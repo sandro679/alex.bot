@@ -61,7 +61,11 @@ test('saved mode live: practice in memory AND on disk at once; live and practice
     assert.match(text, /🧪 PRACTICE/);
     assert.match(text, /Before this restart you were in 💰 live mode/);
     assert.match(text, /Positions: 1 practice · 2 live/);
-    assert.match(text, /Your 2 live positions are still managed with real money/);
+    // R1.3 requirement change (approved): watched, never "managed"; and the wallet-identity hold is
+    // reported (the first start creates the bot wallet, but live positions already exist).
+    assert.match(text, /Your 2 live positions are watched .*The bot will not sell live positions while the safety lock is active\./);
+    assert.doesNotMatch(text, /still managed/);
+    assert.match(text, /⛔ <b>Wallet check:<\/b> a new bot wallet was created at this start, but there are live positions/);
     assert.deepEqual(records(k, 'liveSwap'), [], 'nothing live happened');
     assert.deepEqual(records(k, 'setMode'), [], 'nothing asked for live');
   } finally {
@@ -170,7 +174,9 @@ test('Telegram unreachable for 5 starts: one notice when it is back ("Started 6 
 test('quick identical restarts: no repeated notice; a restart from live inside the window is reported at once; the summary comes when the window ends', async () => {
   const k = await crashWorld();
   try {
-    k.writeState(prepared({ mode: 'practice', live: 1, practice: 0 }));
+    // R1.3: a practice position here. Live positions recorded without the buying wallet now always
+    // set a wallet-identity hold, which is important and never held back (tested below).
+    k.writeState(prepared({ mode: 'practice', live: 0, practice: 1 }));
     await k.start(); // the first start creates the bot wallet: an important fact, reported
     await waitFor(() => startups(k).length === 1, { what: 'first notice' });
     await k.stop();
@@ -214,7 +220,9 @@ test('quick identical restarts: no repeated notice; a restart from live inside t
   }
 });
 
-test('after a restart from live, new live buys need a fresh, explicit confirmation (stand-in records the request)', async () => {
+// R1.3 requirement change (approved): the live lock refuses live mode until R4. This test used to show that
+// /live CONFIRM (only) asked for the switch once; now every route is refused and nothing is asked for.
+test('after a restart from live, live mode stays off: a stale tap, /live and /live CONFIRM are all refused; no switch is asked for', async () => {
   const k = await crashWorld({ standIns: true });
   try {
     k.writeState(prepared({ live: 1, practice: 0 }));
@@ -233,27 +241,30 @@ test('after a restart from live, new live buys need a fresh, explicit confirmati
     await waitFor(() => k.world.sent.length > n, { what: '/live answer' });
     await sleep(300);
     assert.deepEqual(records(k, 'setMode'), []);
+    assert.match(k.world.sent.at(-1).text, /Live mode is locked/);
     k.world.say('/live CONFIRM');
-    await waitFor(() => records(k, 'setMode').length === 1, { what: 'the confirmed request' });
-    assert.deepEqual(records(k, 'setMode').map((r) => r.m), ['live']);
-    assert.equal(k.state().mode, 'practice', 'the stand-in refused it: the bot never went live');
+    await waitFor(() => k.sent(/Live mode stays off while the safety lock is active\. Nothing was changed\./).length === 1, { what: 'the refusal' });
+    await sleep(300);
+    assert.deepEqual(records(k, 'setMode'), [], 'no switch was asked for');
+    assert.equal(k.state().mode, 'practice', 'the bot never went live');
   } finally {
     await k.close();
   }
 });
 
-test('code: exactly three places can switch to live, each behind an explicit confirmation; startup only ever sets practice', () => {
+// R1.3 requirement change (approved): no place in the bot asks to switch to live any more (it used to be
+// exactly three, each behind a confirmation); setMode itself refuses live first, before any change.
+test('code: no place in the bot switches to live; setMode refuses live first; startup only ever sets practice', () => {
   const sites = [];
   for (const f of fs.readdirSync(path.join(ROOT, 'src')).filter((x) => x.endsWith('.js'))) {
     const lines = fs.readFileSync(path.join(ROOT, 'src', f), 'utf8').split('\n');
-    lines.forEach((l, i) => /setMode\('live'\)/.test(l) && sites.push({ f, i, ctx: lines.slice(Math.max(0, i - 25), i + 1).join('\n') }));
+    lines.forEach((l, i) => !/^\s*(\/\/|\*|\/\*)/.test(l) && /setMode\(\s*['"`]live['"`]\s*\)/.test(l) && sites.push(`${f}:${i + 1}`));
   }
-  assert.equal(sites.length, 3, JSON.stringify(sites.map((s) => `${s.f}:${s.i + 1}`)));
-  for (const s of sites) assert.match(s.ctx, /liveCheck/, `${s.f}:${s.i + 1} checks the wallet first`);
-  assert.ok(sites.some((s) => s.f === 'commands.js' && /'live!'/.test(s.ctx)), 'the 💰 tap');
-  assert.ok(sites.some((s) => s.f === 'commands.js' && /CONFIRM/.test(s.ctx)), '/live CONFIRM');
-  assert.ok(sites.some((s) => s.f === 'dashboard.js' && /confirm/.test(s.ctx)), 'the dashboard with confirm');
+  assert.deepEqual(sites, [], 'no code calls setMode("live")');
+  const trader = fs.readFileSync(path.join(ROOT, 'src', 'trader.js'), 'utf8');
+  assert.match(trader, /  setMode\(mode\) \{\n    const refused = liveSwitchRefusal\(mode\);[^\n]*\n    if \(refused\) throw /, 'setMode refuses live as its first statement');
   const startup = fs.readFileSync(path.join(ROOT, 'src', 'startup.js'), 'utf8');
   assert.match(startup, /data\.mode = 'practice';/);
   assert.doesNotMatch(startup, /mode = 'live'|setMode/);
 });
+

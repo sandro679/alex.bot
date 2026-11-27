@@ -7,6 +7,7 @@ import { signTransaction } from './wallet.js';
 import { orderError } from './jupiter.js';
 import { esc, short, fmtSol, fmtSigned, fmtToken, pct, chartLink, txLink, tokenName, modeLabel } from './format.js';
 import { tripView } from './vs.js';
+import { LIVE_LOCK, liveLocked, liveSwitchRefusal, recordBlockedExit, blockedExitAlert, alertButton } from './wallet-identity.js';
 
 const LAMPORTS_PER_SOL = 1e9;
 export const MODES = ['live', 'practice'];
@@ -24,6 +25,44 @@ const MAX_ROUND_TRIP_LOSS = 0.2; // selling right back after buying may cost at 
 export const TRAIL_ARM = 1.2; // the trailing stop starts working once a position is up 20%
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const minBig = (a, b) => (a < b ? a : b);
+
+/**
+ * R1.3: the raw amount a live sale of `fraction` would sell: the whole on-chain balance for a full
+ * sale (the recorded amount if it couldn't be read), otherwise that share of the recorded amount,
+ * capped by the balance. Pure: live sales stay locked until R4, which tests their execution.
+ */
+export function liveSaleAmount({ fraction, posAmount, onChain = null }) {
+  const share = (base) => (base * BigInt(Math.round(fraction * 1_000_000))) / 1_000_000n;
+  const base = onChain ?? posAmount;
+  return fraction >= 1 ? base : minBig(base, share(posAmount));
+}
+
+/**
+ * R1.3: the position record for a buy (pure). Live positions also record the public address of
+ * the wallet that bought (`buyWallet`): it proves which wallet made the buy, nothing more.
+ */
+export function buildPosition({ mode, ev, result, info, owner, signature, now, gap, traderPrice, wallet = null }) {
+  const costSol = Number(result.inAmount) / LAMPORTS_PER_SOL;
+  return {
+    mint: ev.mint,
+    symbol: info?.symbol ?? null,
+    name: info?.name ?? null,
+    decimals: ev.decimals,
+    amount: result.outAmount.toString(),
+    costSol,
+    peakSol: costSol,
+    realizedSol: 0,
+    source: owner,
+    openedAt: now,
+    buyTx: result.signature,
+    traderTx: signature,
+    entryGapPct: gap != null ? Math.round(gap * 1000) / 10 : null,
+    boughtSol: costSol, // never changes: what the whole position cost, for "bot vs trader"
+    // What the trader paid and later gets back for this coin (their own result, next to ours).
+    trader: { buyPrice: traderPrice, buyAmount: ev.amount.toString(), soldAmount: '0', soldSol: 0, out: false },
+    ...(mode === 'live' ? { buyWallet: wallet } : {}),
+  };
+}
 
 /** Adds one of the trader's sells to what they got back for a coin. */
 function addTraderSell(t, ev, now) {
@@ -335,6 +374,7 @@ export class CopyTrader extends EventEmitter {
   // ---------------------------------------------------------------- buying
 
   async copyBuy(owner, ev, signature, receivedAt) {
+    if (liveLocked(this.mode)) return this.refuseLive('buy', ev.mint); // R1.3 live lock
     return this.copyBuyAs(this.mode, owner, ev, signature, receivedAt);
   }
 
@@ -401,6 +441,7 @@ export class CopyTrader extends EventEmitter {
   }
 
   async doBuy(mode, owner, ev, signature, receivedAt, s) {
+    if (liveLocked(mode)) return this.refuseLive('buy', ev.mint); // R1.3 live lock: before any side effect
     const who = esc(this.walletName(owner));
     const lamports = BigInt(Math.round(s.buySol * LAMPORTS_PER_SOL));
     const infoPromise = this.rpc.getTokenInfo(ev.mint).catch(() => null);
@@ -478,24 +519,7 @@ export class CopyTrader extends EventEmitter {
     const info = await Promise.race([infoPromise, sleep(1500).then(() => null)]);
     const costSol = Number(result.inAmount) / LAMPORTS_PER_SOL;
     const lagSec = Math.max(0, (this.now() - receivedAt) / 1000);
-    const pos = {
-      mint: ev.mint,
-      symbol: info?.symbol ?? null,
-      name: info?.name ?? null,
-      decimals: ev.decimals,
-      amount: result.outAmount.toString(),
-      costSol,
-      peakSol: costSol,
-      realizedSol: 0,
-      source: owner,
-      openedAt: this.now(),
-      buyTx: result.signature,
-      traderTx: signature,
-      entryGapPct: gap != null ? Math.round(gap * 1000) / 10 : null,
-      boughtSol: costSol, // never changes: what the whole position cost, for "bot vs trader"
-      // What the trader paid and later gets back for this coin (their own result, next to ours).
-      trader: { buyPrice: traderPrice, buyAmount: ev.amount.toString(), soldAmount: '0', soldSol: 0, out: false },
-    };
+    const pos = buildPosition({ mode, ev, result, info, owner, signature, now: this.now(), gap, traderPrice, wallet: mode === 'live' ? (this.keypair?.address ?? null) : null });
     this.book(mode)[ev.mint] = pos;
     this.daily().spent[mode] += costSol;
     this.state.stats[mode].buys++;
@@ -602,7 +626,7 @@ export class CopyTrader extends EventEmitter {
         continue;
       }
       const what = fraction === 1 ? 'everything' : `${Math.round(fraction * 100)}%`;
-      await this.sellPosition(mode, ev.mint, fraction, `${this.walletName(owner)} sold ${what}`, { traderSig: signature, retries: 2 });
+      await this.sellPosition(mode, ev.mint, fraction, `${this.walletName(owner)} sold ${what}`, { traderSig: signature, retries: 2, kind: 'copied' });
     }
   }
 
@@ -611,7 +635,8 @@ export class CopyTrader extends EventEmitter {
    * `retries`: quick extra tries when a sell fails on a passing error (a busy Jupiter, a dropped
    * connection), used for copied sells and when you sell yourself. Only the last failure is reported.
    */
-  async sellPosition(mode, mint, fraction, reason, { traderSig = null, auto = false, retries = 0 } = {}) {
+  async sellPosition(mode, mint, fraction, reason, { traderSig = null, auto = false, retries = 0, kind = null, source = null } = {}) {
+    if (liveLocked(mode)) return this.blockLiveSale(mint, fraction, reason, { traderSig, auto, kind, source }); // R1.3 live lock
     const key = `${mode}:${mint}`;
     while (this.inFlight.has(key)) await this.inFlight.get(key).catch(() => {});
     const pos = this.book(mode)[mint];
@@ -641,6 +666,11 @@ export class CopyTrader extends EventEmitter {
   }
 
   async doSell(mode, pos, fraction, reason, traderSig, auto = false, quietFail = false) {
+    // R1.3 live lock: before the balance read and before either place that removes a position.
+    if (liveLocked(mode)) {
+      this.refuseLive('sell', pos.mint);
+      return null;
+    }
     const posAmount = BigInt(pos.amount);
     const share = (base) => (base * BigInt(Math.round(fraction * 1_000_000))) / 1_000_000n;
     let amount;
@@ -658,8 +688,7 @@ export class CopyTrader extends EventEmitter {
         await this.notify(`ℹ️ The bot wallet no longer holds ${tokenName(pos)} (sold or moved outside the bot?), so I removed it from the positions.`);
         return null;
       }
-      const base = onChain ?? posAmount;
-      amount = fraction >= 1 ? base : minBig(base, share(posAmount));
+      amount = liveSaleAmount({ fraction, posAmount, onChain });
     } else {
       amount = fraction >= 1 ? posAmount : share(posAmount);
     }
@@ -756,9 +785,43 @@ The last ${streak} trades copied from them all lost money (your limit is ${n} in
 To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`);
   }
 
+  // ---------------------------------------------------------------- R1.3 live lock
+
+  /** A refused live action: logged (at most every 10 min per action and coin), nothing else happens. */
+  refuseLive(action, mint) {
+    const key = `${action}:${mint ?? ''}`;
+    this.liveRefusedAt ??= new Map();
+    const now = this.now();
+    if (!(now - (this.liveRefusedAt.get(key) ?? 0) < 600_000)) {
+      this.liveRefusedAt.set(key, now);
+      this.log.warn(`Live ${action} refused${mint ? ` (${mint})` : ''}: the safety lock is active`);
+    }
+    return null;
+  }
+
+  /**
+   * A live sale the lock refused (any route: copied, price exits, missed sell, manual). Nothing is
+   * sold and the position is not touched: the event is recorded, and the owner is alerted (with a
+   * limit), with a one-time button to mute alerts for this exact position.
+   */
+  async blockLiveSale(mint, fraction, reason, { traderSig = null, auto = false, kind = null, source = null } = {}) {
+    const pos = this.book('live')[mint];
+    if (!pos) return null;
+    const k = kind ?? (traderSig ? 'copied' : auto ? 'auto' : 'manual');
+    const now = this.now();
+    const { alert } = recordBlockedExit(this.state, { mint, symbol: pos.symbol ?? null, kind: k, traderSig, source, fraction, reason, openedAt: pos.openedAt ?? null, buyTx: pos.buyTx ?? null, pos }, now);
+    this.refuseLive('sell', mint);
+    let markup = null;
+    if (alert) markup = { inline_keyboard: [[{ text: '🔕 Mute alerts for this coin', callback_data: `lm!:${alertButton(this.state, pos, 'mute', now)}` }]] };
+    this.store.save();
+    if (alert) await this.notify(blockedExitAlert(tokenName(pos), esc(reason)), { replyMarkup: markup });
+    return null;
+  }
+
   // ---------------------------------------------------------------- swaps
 
   async liveSwap(inputMint, outputMint, amount, { attempts = 1, since = null, maxAgeMs = Infinity, firstOrder = null } = {}) {
+    if (LIVE_LOCK) throw Object.assign(new Error('live trading is locked by the safety lock (nothing was ordered or signed)'), { retryable: false, liveLocked: true });
     if (!this.keypair) throw new Error('no bot wallet loaded');
     const s = this.settings();
     let lastErr = null;
@@ -860,19 +923,19 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
           const change = value / pos.costSol - 1;
           const fromPeak = pos.peakSol > 0 ? value / pos.peakSol - 1 : 0;
           if (s.stopLossPct && change <= -s.stopLossPct / 100) {
-            await this.sellPosition(mode, pos.mint, 1, `stop-loss hit (${pct(change)})`, { auto: true });
+            await this.sellPosition(mode, pos.mint, 1, `stop-loss hit (${pct(change)})`, { auto: true, kind: 'stop-loss' });
           } else if (s.takeProfitPct && change >= s.takeProfitPct / 100) {
-            await this.sellPosition(mode, pos.mint, 1, `take-profit hit (${pct(change)})`, { auto: true });
+            await this.sellPosition(mode, pos.mint, 1, `take-profit hit (${pct(change)})`, { auto: true, kind: 'take-profit' });
           } else if (s.ladderPct && !pos.ladderDone && change >= s.ladderPct / 100) {
             // Take-profit ladder: lock in half the win once, let the rest ride.
-            const r = await this.sellPosition(mode, pos.mint, 0.5, `take-profit ladder: sold half at ${pct(change)}`, { auto: true });
+            const r = await this.sellPosition(mode, pos.mint, 0.5, `take-profit ladder: sold half at ${pct(change)}`, { auto: true, kind: 'ladder' });
             const left = this.book(mode)[pos.mint];
             if (r && left) {
               left.ladderDone = true;
               this.store.save();
             }
           } else if (s.trailingStopPct && pos.peakSol >= pos.costSol * TRAIL_ARM && fromPeak <= -s.trailingStopPct / 100) {
-            await this.sellPosition(mode, pos.mint, 1, `trailing stop: fell ${pct(fromPeak)} from its peak (${pct(pos.peakSol / pos.costSol - 1)}); now ${pct(change)}`, { auto: true });
+            await this.sellPosition(mode, pos.mint, 1, `trailing stop: fell ${pct(fromPeak)} from its peak (${pct(pos.peakSol / pos.costSol - 1)}); now ${pct(change)}`, { auto: true, kind: 'trailing' });
           }
         }
       }
@@ -898,7 +961,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
             continue;
           }
           if (bal.amount === 0n) {
-            await this.sellPosition(mode, pos.mint, 1, `${this.walletName(pos.source)} no longer holds it (sold while the bot wasn't looking)`, { auto: true });
+            await this.sellPosition(mode, pos.mint, 1, `${this.walletName(pos.source)} no longer holds it (sold while the bot wasn't looking)`, { auto: true, kind: 'missed-sell' });
           }
         }
       }
@@ -1039,6 +1102,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
   /** Positions opened before v4.7 get what can be worked out: what they cost, and the trader's price from the entry gap. */
   prepareTraderTracking() {
     for (const mode of MODES) {
+      if (mode === 'live') continue; // R1.3: live records stay exactly as saved while the live lock is on
       for (const pos of Object.values(this.book(mode))) {
         if (pos.boughtSol == null) {
           const buy = [...this.state.history].reverse().find((h) => h.side === 'buy' && h.mode === mode && h.mint === pos.mint);
@@ -1138,6 +1202,8 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
   }
 
   setMode(mode) {
+    const refused = liveSwitchRefusal(mode); // R1.3 live lock: first, before anything changes
+    if (refused) throw Object.assign(new Error(refused), { liveLocked: true });
     this.state.mode = mode;
     this.store.save();
   }

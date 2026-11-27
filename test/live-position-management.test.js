@@ -1,12 +1,18 @@
-// R1.2 (L1): after a restart the bot is in practice, but live positions that were already open keep
-// every exit: copied sales (full and partial), stop-loss, take-profit, the ladder (once), the trailing
-// stop, the missed-sell check and manual sales. The bot never leaves practice in these tests: the live
-// positions are prepared data, the bot wallet has only an address, and the trader's liveSwap is a
-// recording stand-in (nothing is signed or sent). Each sale uses the position's own mode.
+// R1.2 (L1) + R1.3 (global live lock): after a restart the bot is in practice, and live positions that
+// were already open are WATCHED by every exit check: copied sales (full and partial), stop-loss,
+// take-profit, the ladder, the trailing stop, the missed-sell check and manual sales. Until R4 the live
+// lock refuses every live sale: each decision is recorded as a blocked exit (coin, kind, intended
+// fraction, reason), the owner is alerted (with a limit), and nothing is sold or changed. The bot never
+// leaves practice in these tests: the live positions are prepared data, the bot wallet has only an
+// address, and the trader's liveSwap is a recording stand-in, which must never be called.
+//
+// R1.3 requirement change (approved): these tests used to assert one stand-in live sale per trigger.
+// They now assert the same trigger decision as a blocked-exit record, plus 0 stand-in calls; the
+// amounts are checked through liveSaleAmount (the pure calculation). Execution and retries: R4.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CopyTrader } from '../src/trader.js';
+import { CopyTrader, liveSaleAmount } from '../src/trader.js';
 import { makeTx, tb, randomAddress, tmpStore, FakeJupiter, FakeRpc, quietLog, addressOnlyWallet, liveStandIn } from './helpers.js';
 
 const SOL = 1_000_000_000;
@@ -51,101 +57,130 @@ async function restartedBot({ defaults = {}, live = 1, practiceToo = false } = {
 
 const sells = (swaps, mint) => swaps.filter((c) => c.side === 'sell' && (!mint || c.inputMint === mint));
 const lastSale = (t, mint, mode = 'live') => [...t.state.history].reverse().find((h) => h.mint === mint && h.side === 'sell' && h.mode === mode);
+const blocked = (t, mint, kind) => (t.state.walletRecovery?.blockedExits ?? []).filter((b) => (!mint || b.mint === mint) && (!kind || b.kind === kind));
+/** What the blocked sale would have sold (the pure calculation; nothing is executed). */
+const intended = (t, b) => liveSaleAmount({ fraction: b.fraction, posAmount: BigInt(t.book('live')[b.mint].amount), onChain: UNITS });
+const NO_SALE = /The bot will not sell live positions while the safety lock is active\. No sale was attempted\./;
 
-test('copied full sale: the live position is sold with real money (stand-in), the practice one on paper', async () => {
-  const { trader, A, mints, swaps, jupiter } = await restartedBot({ practiceToo: true });
-  const [M] = mints;
-  await trader.processTx(sellTx(A, M, 1000, 0), 's', [A], Date.now());
-  assert.equal(sells(swaps, M).length, 1);
-  assert.equal(sells(swaps, M)[0].amount, UNITS, 'all the wallet holds');
-  assert.equal(trader.book('live')[M], undefined);
-  assert.equal(trader.book('practice')[M], undefined);
-  assert.match(lastSale(trader, M, 'live').reason, /sold everything/);
-  assert.ok(lastSale(trader, M, 'practice'));
+/** Nothing live happened, and the live positions are exactly as prepared. */
+function nothingLive(t, swaps, jupiter, before) {
+  assert.equal(swaps.length, 0, 'the live stand-in was never called');
   assert.ok(jupiter.orders.every((o) => !o.taker), 'nothing ever fetched a real (signable) order');
-  assert.equal(trader.state.mode, 'practice');
+  if (before) assert.deepEqual(Object.keys(t.book('live')).sort(), before, 'every live position is still there');
+  assert.equal(t.state.mode, 'practice');
+}
+
+test('copied full sale: blocked for the live position (recorded, alerted, not sold); the practice one is sold on paper', async () => {
+  const { trader, A, mints, swaps, jupiter, alerts } = await restartedBot({ practiceToo: true });
+  const [M] = mints;
+  const before = JSON.stringify(trader.book('live')[M]);
+  await trader.processTx(sellTx(A, M, 1000, 0), 's', [A], Date.now());
+  nothingLive(trader, swaps, jupiter, [M]);
+  const [b] = blocked(trader, M, 'copied');
+  assert.equal(b.event, 's', 'the trader sale it was for');
+  assert.equal(b.fraction, 1);
+  assert.match(b.lastReason, /sold everything/);
+  assert.equal(intended(trader, b), UNITS, 'it would have sold all the wallet holds');
+  const after = trader.book('live')[M];
+  assert.equal(after.amount, String(UNITS), 'the live position is unchanged');
+  assert.deepEqual(Object.keys(JSON.parse(before)).filter((k) => k !== 'trader'), Object.keys(after).filter((k) => k !== 'trader'));
+  assert.equal(trader.book('practice')[M], undefined, 'the practice position was sold (on paper), as before');
+  assert.ok(lastSale(trader, M, 'practice'));
+  assert.equal(lastSale(trader, M, 'live'), undefined);
+  assert.equal(alerts.filter((a) => NO_SALE.test(a)).length, 1, 'one alert, saying no sale was attempted');
 });
 
-test('copied partial sales: 50%, then 30% of the rest, then the rest; amounts exact', async () => {
-  const { trader, A, mints, swaps } = await restartedBot();
+test('copied partial sales: 50%, then 30%, then the rest: three blocked records with the exact fractions; nothing sold', async () => {
+  const { trader, A, mints, swaps, jupiter, alerts } = await restartedBot();
   const [M] = mints;
   await trader.processTx(sellTx(A, M, 1000, 500), 's1', [A], Date.now());
-  assert.equal(sells(swaps, M)[0].amount, 500_000n);
-  assert.equal(trader.book('live')[M].amount, '500000');
   await trader.processTx(sellTx(A, M, 500, 350), 's2', [A], Date.now());
-  assert.equal(sells(swaps, M)[1].amount, 150_000n);
-  assert.equal(trader.book('live')[M].amount, '350000');
   await trader.processTx(sellTx(A, M, 350, 0), 's3', [A], Date.now());
-  assert.equal(sells(swaps, M)[2].amount, 350_000n);
-  assert.equal(trader.book('live')[M], undefined);
-  assert.equal(sells(swaps).length, 3);
+  nothingLive(trader, swaps, jupiter, [M]);
+  const bs = blocked(trader, M, 'copied');
+  assert.deepEqual(bs.map((b) => b.event), ['s1', 's2', 's3']);
+  assert.deepEqual(bs.map((b) => b.fraction), [0.5, 0.3, 1]);
+  // The position is not reduced (nothing was sold), so each intended amount is of the full position.
+  assert.deepEqual(bs.map((b) => intended(trader, b)), [500_000n, 300_000n, 1_000_000n]);
+  assert.equal(trader.book('live')[M].amount, String(UNITS));
+  assert.equal(alerts.filter((a) => NO_SALE.test(a)).length, 3, 'one alert per new trader sale');
 });
 
-test('stop-loss, take-profit, trailing stop: one live sale each, for the right reason', async () => {
+test('stop-loss, take-profit, trailing stop: one blocked record each, for the right reason; nothing sold', async () => {
   {
     const { trader, mints, swaps, jupiter } = await restartedBot({ defaults: { stopLossPct: 40 } });
     jupiter.prices[mints[0]] = 50; // −50%
     await trader.checkExits();
-    assert.equal(sells(swaps).length, 1);
-    assert.match(lastSale(trader, mints[0]).reason, /stop-loss/);
+    nothingLive(trader, swaps, jupiter, mints);
+    assert.equal(blocked(trader).length, 1);
+    assert.match(blocked(trader, mints[0], 'stop-loss')[0].lastReason, /stop-loss/);
   }
   {
     const { trader, mints, swaps, jupiter } = await restartedBot({ defaults: { takeProfitPct: 50 } });
     jupiter.prices[mints[0]] = 200; // +100%
     await trader.checkExits();
-    assert.equal(sells(swaps).length, 1);
-    assert.match(lastSale(trader, mints[0]).reason, /take-profit/);
+    nothingLive(trader, swaps, jupiter, mints);
+    assert.equal(blocked(trader).length, 1);
+    assert.match(blocked(trader, mints[0], 'take-profit')[0].lastReason, /take-profit/);
   }
   {
     const { trader, mints, swaps, jupiter } = await restartedBot({ defaults: { trailingStopPct: 30 } });
     jupiter.prices[mints[0]] = 200; // up to +100%: the peak is recorded, nothing sold
     await trader.checkExits();
-    assert.equal(sells(swaps).length, 0);
+    assert.equal(blocked(trader).length, 0);
     jupiter.prices[mints[0]] = 130; // −35% from the peak
     await trader.checkExits();
-    assert.equal(sells(swaps).length, 1);
-    assert.match(lastSale(trader, mints[0]).reason, /trailing/i);
+    nothingLive(trader, swaps, jupiter, mints);
+    assert.equal(blocked(trader).length, 1);
+    assert.match(blocked(trader, mints[0], 'trailing')[0].lastReason, /trailing/i);
   }
 });
 
-test('the ladder sells half once, never twice', async () => {
-  const { trader, mints, swaps, jupiter } = await restartedBot({ defaults: { ladderPct: 100 } });
+test('the ladder: blocked as a half sale, one record however often it is checked; the ladder flag stays unset', async () => {
+  const { trader, mints, swaps, jupiter, alerts } = await restartedBot({ defaults: { ladderPct: 100 } });
   const [M] = mints;
   jupiter.prices[M] = 250; // +150%
   await trader.checkExits();
-  assert.equal(sells(swaps, M).length, 1);
-  assert.equal(sells(swaps, M)[0].amount, UNITS / 2n);
-  assert.equal(trader.book('live')[M].ladderDone, true);
   await trader.checkExits();
   await trader.checkExits();
-  assert.equal(sells(swaps, M).length, 1, 'the ladder runs once');
+  nothingLive(trader, swaps, jupiter, [M]);
+  const bs = blocked(trader, M, 'ladder');
+  assert.equal(bs.length, 1, 'one record, not one per check');
+  assert.equal(bs[0].count, 3);
+  assert.equal(bs[0].fraction, 0.5);
+  assert.equal(intended(trader, bs[0]), UNITS / 2n, 'it would have sold half');
+  assert.equal(trader.book('live')[M].ladderDone, undefined, 'not marked as done: nothing was sold');
+  assert.equal(alerts.filter((a) => NO_SALE.test(a)).length, 1, 'one alert per kind per 24 h');
 });
 
-test('the missed-sell check sells a live position the trader no longer holds', async () => {
-  const { trader, rpc, A, mints, swaps } = await restartedBot();
+test('the missed-sell check: blocked for a live position the trader no longer holds; the position is kept', async () => {
+  const { trader, rpc, A, mints, swaps, jupiter } = await restartedBot();
   rpc.tokenBalances.set(`${A}:${mints[0]}`, 0n);
   await trader.reconcile();
-  assert.equal(sells(swaps).length, 1);
-  assert.match(lastSale(trader, mints[0]).reason, /no longer holds/);
+  nothingLive(trader, swaps, jupiter, mints);
+  assert.match(blocked(trader, mints[0], 'missed-sell')[0].lastReason, /no longer holds/);
 });
 
-test('with every price exit off, copied sales and the missed-sell check still run', async () => {
+test('with every price exit off, copied sales and the missed-sell check are still evaluated (and blocked)', async () => {
   const { trader, rpc, A, mints, swaps, jupiter } = await restartedBot({ live: 2 });
   jupiter.prices[mints[0]] = 1; // −99%: nothing happens, all price exits are off
   await trader.checkExits();
-  assert.equal(sells(swaps).length, 0);
+  assert.equal(blocked(trader).length, 0);
   await trader.processTx(sellTx(A, mints[0], 1000, 0), 's', [A], Date.now());
   rpc.tokenBalances.set(`${A}:${mints[1]}`, 0n);
   await trader.reconcile();
-  assert.equal(sells(swaps).length, 2);
+  nothingLive(trader, swaps, jupiter, [...mints].sort());
+  assert.equal(blocked(trader, mints[0], 'copied').length, 1);
+  assert.equal(blocked(trader, mints[1], 'missed-sell').length, 1);
 });
 
-test('a manual sale of a live position uses that position (live), with the stand-in', async () => {
-  const { trader, mints, swaps } = await restartedBot();
-  await trader.sellPosition('live', mints[0], 1, 'sold from Telegram (/sell)');
-  assert.equal(sells(swaps).length, 1);
-  assert.equal(sells(swaps)[0].inputMint, mints[0]);
-  assert.equal(trader.book('live')[mints[0]], undefined);
+test('a manual sale of a live position is refused and recorded (no alert, the owner is answered directly)', async () => {
+  const { trader, mints, swaps, jupiter, alerts } = await restartedBot();
+  const r = await trader.sellPosition('live', mints[0], 1, 'sold from Telegram (/sell)', { kind: 'manual', source: 'telegram' });
+  assert.equal(r, null);
+  nothingLive(trader, swaps, jupiter, mints);
+  assert.equal(blocked(trader, mints[0], 'manual')[0].event, 'telegram');
+  assert.equal(alerts.length, 0);
 });
 
 test('new buys after the restart are practice: 30 copied buys, 0 live requests, 0 new live positions', async () => {

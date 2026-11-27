@@ -95,16 +95,20 @@ test('stress: 20 coins bought and sold at almost the same moment end up consiste
   assert.equal(trader.inFlight.size, 0);
 });
 
-test('stress (live path, bot stays in practice, stand-ins): 15 buys at once: one live buy request per position, none twice', async () => {
+// R1.3 requirement change (approved): live buys are refused at the top of doBuy. This used to check one
+// live buy request per position under concurrency; now 15 simultaneous live buys must all be refused
+// with nothing ordered, nothing called and nothing left in flight. Concurrency of real buys stays
+// covered by the practice stress tests above; live buy execution is tested in R4.
+test('stress (live path, R1.3 live lock): 15 live buys at once are all refused: 0 orders, 0 stand-in calls, 0 positions, nothing left in flight', async () => {
   const kp = addressOnlyWallet();
   const { trader, jupiter } = setup({ keypair: kp, defaults: { maxOpenPositions: 6, dailyLimitSol: 100 } });
-  // Each stand-in answer takes 0–25 ms, like a real network, so the buys overlap.
   const calls = liveStandIn(trader, { quote: (_i, _o, amount) => amount / 1000n });
   const recorded = trader.liveSwap;
   trader.liveSwap = async (...a) => (await sleep(Math.random() * 25), recorded(...a));
   const A = randomAddress();
   await trader.addWallet(A, 'a');
   await trader.refreshBalance();
+  const spentBefore = trader.daily().spent.live;
   const mints = Array.from({ length: 15 }, () => randomAddress());
   for (const m of mints) jupiter.prices[m] = 1000;
   await Promise.all(
@@ -114,10 +118,10 @@ test('stress (live path, bot stays in practice, stand-ins): 15 buys at once: one
     }),
   );
   assert.equal(trader.state.mode, 'practice', 'the bot never left practice');
-  assert.equal(Object.keys(trader.book('live')).length, 6);
-  assert.equal(calls.length, 6, 'one live buy request per position');
-  assert.equal(new Set(calls.map((c) => c.firstOrder?.requestId)).size, 6, 'no order used twice');
-  assert.ok(calls.every((c) => jupiter.pending.get(c.firstOrder?.requestId)?.taker === kp.address));
+  assert.equal(Object.keys(trader.book('live')).length, 0);
+  assert.equal(calls.length, 0, 'no live buy request');
+  assert.equal(jupiter.orders.length, 0, 'no order of any kind');
+  assert.equal(trader.daily().spent.live, spentBefore);
   assert.equal(trader.inFlight.size, 0);
 });
 

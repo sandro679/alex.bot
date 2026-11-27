@@ -35,17 +35,18 @@ export class Rpc {
     return json.result;
   }
 
-  async getTransaction(signature) {
+  /** `commitment`: 'confirmed' by default; R1.3's wallet check asks for 'finalized' (the fallback below keeps it). */
+  async getTransaction(signature, { commitment = 'confirmed' } = {}) {
     try {
       return await this.call('getTransaction', [
         signature,
-        { encoding: 'jsonParsed', commitment: 'confirmed', maxSupportedTransactionVersion: this.maxTxVersion },
+        { encoding: 'jsonParsed', commitment, maxSupportedTransactionVersion: this.maxTxVersion },
       ]);
     } catch (e) {
-      // Very old RPCs don't accept version 1; fall back once.
+      // Very old RPCs don't accept version 1; fall back once (same commitment).
       if (e.code === -32602 && this.maxTxVersion === 1) {
         this.maxTxVersion = 0;
-        return this.getTransaction(signature);
+        return this.getTransaction(signature, { commitment });
       }
       throw e;
     }

@@ -25,12 +25,23 @@ test('daily backups: one copy per day, only the last 7 kept, never overwritten',
   assert.equal(fs.readdirSync(path.join(dir, 'backups')).length, 7, 'bad names are ignored');
 });
 
-test('a damaged state.json is set aside and the bot starts fresh (nothing crashes)', () => {
+// R1.3 requirement change (approved, S1): a damaged state.json used to be renamed to .broken-… and the bot
+// started with an empty portfolio. Now nothing is renamed, written or deleted: the store enters a safe
+// stop (no saves, no backups) and the bot doesn't trade at all. Nothing crashes.
+test('a damaged state.json is left exactly as it is: safe stop, nothing renamed or written (nothing crashes)', () => {
   const dir = tmpDir();
-  fs.writeFileSync(path.join(dir, 'state.json'), '{ this is not json');
-  const store = new Store(path.join(dir, 'state.json'), { log: quietLog });
-  assert.equal(store.data.mode, 'practice');
-  assert.ok(fs.readdirSync(dir).some((f) => f.startsWith('state.json.broken-')));
+  const file = path.join(dir, 'state.json');
+  fs.writeFileSync(file, '{ this is not json');
+  const before = fs.readFileSync(file);
+  const store = new Store(file, { log: quietLog });
+  assert.equal(store.data.mode, 'practice', 'in memory only');
+  assert.equal(store.safeStop.reason, 'unreadable');
+  assert.deepEqual(fs.readdirSync(dir), ['state.json'], 'nothing renamed or added');
+  assert.throws(() => store.saveNow(), /safe stop/);
+  store.save();
+  store.backup('2026-11-27');
+  assert.ok(fs.readFileSync(file).equals(before), 'the original bytes are unchanged');
+  assert.deepEqual(fs.readdirSync(dir), ['state.json']);
   // Older saved files without the newer fields still load.
   fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ mode: 'live', wallets: { X: { name: 'x' } }, daily: { date: '2026-11-01', spent: { practice: 1 } } }));
   const s2 = new Store(path.join(dir, 'state.json'), { log: quietLog });

@@ -70,21 +70,26 @@ fs.copyFileSync(path.join(ROOT, '.env.example'), path.join(root, '.env.example')
 const app = await createApp({ rootDir: root, port: 0, env: world.env, log: quietLog, onQuit: () => {} });
 try {
   await waitFor(() => app.ctx.bot?.tg?.polledOnce, { what: 'bot ready', timeoutMs: 15_000 });
+  // R1.3: the safety lock refuses these three routes before they reach setMode (so they can't hit the
+  // tripwire any more); each must show its refusal. The app's own trader is then tried directly: the
+  // tripwire must still catch it there.
+  const refusal = /Live mode stays off while the safety lock is active/;
   await attempt('Telegram /live CONFIRM', async () => {
-    const before = T.hits.length;
     world.say('/live CONFIRM');
-    await waitFor(() => T.hits.length > before, { what: 'tripwire', timeoutMs: 10_000 });
+    await waitFor(() => world.sent.some((m) => refusal.test(m.text)), { what: 'refusal', timeoutMs: 10_000 });
   });
   await attempt('Telegram 💰 live! tap', async () => {
-    const before = T.hits.length;
+    const n = world.sent.filter((m) => refusal.test(m.text)).length;
     const msg = world.sent.at(-1);
     world.tap('live!', msg.id);
-    await waitFor(() => T.hits.length > before, { what: 'tripwire', timeoutMs: 10_000 });
+    await waitFor(() => world.sent.filter((m) => refusal.test(m.text)).length > n, { what: 'refusal', timeoutMs: 10_000 });
   });
   await attempt('dashboard /api/mode live', async () => {
     const r = await fetch(`${app.url}api/mode`, { method: 'POST', headers: { 'content-type': 'application/json', 'X-Alex-Bot': '1' }, body: JSON.stringify({ mode: 'live', confirm: true }) });
-    if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
+    const body = await r.json().catch(() => ({}));
+    if (!(r.status === 400 && refusal.test(body.error ?? ''))) throw new Error(`not refused: HTTP ${r.status} ${JSON.stringify(body)}`);
   });
+  await attempt("the app's trader setMode('live')", () => app.ctx.bot.trader.setMode('live'));
   results.modeAfterAll = app.ctx.bot.trader.state.mode;
 } finally {
   await app.stop();

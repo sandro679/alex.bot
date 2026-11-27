@@ -44,21 +44,24 @@ test('facts: counts per mode, which live exits are on, what makes a notice impor
   assert.deepEqual(calm.liveExits, []);
 });
 
-test('the notice text: practice, was live, counts, live positions still managed (and when all exits are off)', () => {
+// R1.3 requirement change (approved): the notice never claims live positions are managed. They are
+// watched (with alerts), and the safety lock refuses live mode and every live sale until R4.
+test('the notice text: practice, was live, counts, live positions watched, not sold (and when all exits are off)', () => {
   const data = { positions: { live: { a: pos('a') }, practice: { c: pos('c'), d: pos('d') } }, wallets: {} };
   const tg = {};
   queueStartupNotice(tg, startupFacts({ data, previousMode: 'live', unrecognizedMode: null, settings: SETTINGS }), { now: 1000, protections: '🛡 Protections: …' });
   const text = tg.outbox[0].text;
   assert.match(text, /Bot started<\/b> · 🧪 PRACTICE/);
   assert.match(text, /Before this restart you were in 💰 live mode/);
-  assert.match(text, /no new real-money buys<\/b> until you confirm again with \/live CONFIRM/);
+  assert.match(text, /Every restart returns to practice\. <b>Live mode stays off while the safety lock is active\.<\/b>/);
   assert.match(text, /Positions: 2 practice · 1 live/);
-  assert.match(text, /Your 1 live position is still managed with real money: copied sells, missed-sell checks, stop-loss 40%/);
+  assert.match(text, /Your 1 live position is watched \(copied sells, missed-sell checks, stop-loss 40%[^)]*\): you get an alert when one would sell\. The bot will not sell live positions while the safety lock is active\./);
+  assert.doesNotMatch(text, /still managed|managed with real money|\/live CONFIRM/);
   assert.match(text, /🛡 Protections/);
   assert.doesNotMatch(text, /I restarted while/, 'never looks like a Stage D notice');
   const off = {};
   queueStartupNotice(off, startupFacts({ data, previousMode: 'practice', unrecognizedMode: null, settings: {} }), { now: 1000 });
-  assert.match(off.outbox[0].text, /copied sells, missed-sell checks\. \(Stop-loss and take-profit are off in your settings\.\)/);
+  assert.match(off.outbox[0].text, /copied sells, missed-sell checks\): you get an alert when one would sell\. The bot will not sell live positions while the safety lock is active\. \(Stop-loss and take-profit are off in your settings\.\)/);
   const none = {};
   queueStartupNotice(none, startupFacts({ data: { positions: { live: {}, practice: {} }, wallets: {} }, previousMode: 'practice', unrecognizedMode: null, settings: {} }), { now: 1 });
   assert.doesNotMatch(none.outbox[0].text, /live mode|still managed/);

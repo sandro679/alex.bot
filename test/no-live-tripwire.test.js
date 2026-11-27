@@ -48,15 +48,21 @@ test('tripwire: every route into live mode, signing or execution is caught and r
       'crypto.createSign',
       'WebCrypto subtle.sign',
       'wallet.js signTransaction',
-      'Telegram /live CONFIRM',
-      'Telegram 💰 live! tap',
-      'dashboard /api/mode live',
+      "the app's trader setMode('live')",
     ];
     for (const name of routes) {
       assert.ok(res[name], `route not tried: ${name}`);
       assert.ok(res[name].hits >= 1, `not caught: ${name} (${JSON.stringify(res[name])})`);
+      assert.equal(res[name].threw, true, `did not stop: ${name}`);
     }
-    for (const name of routes.slice(0, 11)) assert.equal(res[name].threw, true, `did not stop: ${name}`);
+    // R1.3 requirement change (approved): these routes used to reach the tripwire; the safety lock now
+    // refuses them first, with its message, so nothing reaches setMode (0 hits). The app's own trader
+    // is still caught directly (above).
+    for (const name of ['Telegram /live CONFIRM', 'Telegram 💰 live! tap', 'dashboard /api/mode live']) {
+      assert.ok(res[name], `route not tried: ${name}`);
+      assert.equal(res[name].threw, false, `not refused with the lock's message: ${name} (${JSON.stringify(res[name])})`);
+      assert.equal(res[name].hits, 0, `reached the tripwire instead of being refused first: ${name}`);
+    }
     assert.equal(res.modeAfterAll, 'practice', 'the app never went live');
     assert.notEqual(r.status, 0, 'a process with tripwire hits exits with a failure code');
     const recs = fs.readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -78,7 +84,7 @@ test('stand-ins and the tripwire are test-only: the bot never imports or reaches
   // copyBuyAs: defined once, called by the bot only from copyBuy with the current mode.
   const trader = read('src/trader.js');
   assert.equal((trader.match(/copyBuyAs\(/g) ?? []).length, 2, 'definition + the one call in copyBuy');
-  assert.match(trader, /async copyBuy\(owner, ev, signature, receivedAt\) \{\n\s*return this\.copyBuyAs\(this\.mode, owner, ev, signature, receivedAt\);/);
+  assert.match(trader, /async copyBuy\(owner, ev, signature, receivedAt\) \{\n\s*if \(liveLocked\(this\.mode\)\) return this\.refuseLive\('buy', ev\.mint\);[^\n]*\n\s*return this\.copyBuyAs\(this\.mode, owner, ev, signature, receivedAt\);/);
   for (const f of SRC.filter((x) => !x.endsWith('trader.js'))) assert.doesNotMatch(read(f), /copyBuyAs/, f);
   // The package's start scripts never load anything from test/.
   const pkg = JSON.parse(read('package.json'));

@@ -15,6 +15,7 @@ import { AI_PROVIDERS } from './ai.js';
 import { updateEnvFile } from './envfile.js';
 import { tripView, vsSummary } from './vs.js';
 import { startupNoticeStatus } from './startup.js';
+import { SWITCH_REFUSAL, SALE_REFUSAL, liveLocked, safetyStatus } from './wallet-identity.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui');
 const STATIC = {
@@ -229,6 +230,7 @@ export function botView(bot, ctx) {
     today: t.todayReport(),
     // R1.2: read-only. Never says a startup notice was delivered unless Telegram confirmed it.
     startupNotice: startupNoticeStatus(bot.store?.data?.telegram),
+    safety: safetyStatus(t.state), // R1.3: read-only (the lock, holds, markers, blocked exits, quarantine)
     team: teamStatus(bot),
     dash: dashView(bot),
     pc: { windows: !!ctx.isWindows },
@@ -249,7 +251,7 @@ async function route(ctx, method, pathname, body) {
 
   if (method === 'GET' && pathname === '/api/ping') return { ok: true, app: 'alex-bot', root: ctx.rootDir, running: !!bot };
   if (method === 'GET' && pathname === '/api/state') {
-    if (!bot) return { setupDone: false, version: VERSION, starting: !!ctx.starting, setup: ctx.setup.view(), error: ctx.startError ?? null };
+    if (!bot) return { setupDone: false, version: VERSION, starting: !!ctx.starting, setup: ctx.setup.view(), error: ctx.startError ?? null, ...(ctx.safeStop ? { safeStop: { reason: ctx.safeStop.reason, text: ctx.safeStop.text.replace(/<[^>]+>/g, '') } } : {}) };
     return { setupDone: true, version: VERSION, ...botView(bot, ctx) };
   }
   if (method !== 'POST') fail('Not found', 404);
@@ -338,10 +340,32 @@ async function route(ctx, method, pathname, body) {
     case '/api/sell': {
       needBot();
       const mode = MODES.includes(body.mode) ? body.mode : fail('Bad mode');
-      const list = body.mint === 'all' ? t.positionsList(mode) : [t.book(mode)[body.mint] ?? fail('That position is already closed.')];
+      if (liveLocked(mode)) {
+        // R1.3 live lock: recorded as a refused manual sale; nothing is sold.
+        const mints = body.mint === 'all' ? t.positionsList(mode).map((p) => p.mint) : [body.mint];
+        for (const m of mints) await t.blockLiveSale(m, 1, 'you asked to sell it from the dashboard', { kind: 'manual', source: 'dashboard' });
+        fail(SALE_REFUSAL);
+      }
+      // L19 (R1.3): a dashboard sale is bound to the exact position it was shown for (openedAt, and
+      // buyTx when given). "Sell all" with the list shown sells only those positions; without a list it
+      // sells what is open now (like /sell all).
+      const bound = (c, p) => !!p && c?.openedAt != null && Number(c.openedAt) === p.openedAt && (c.buyTx === undefined || (c.buyTx ?? null) === (p.buyTx ?? null));
+      let list;
+      let skipped = 0;
+      if (body.mint === 'all') {
+        if (Array.isArray(body.positions)) {
+          list = body.positions.map((c) => t.book(mode)[c?.mint]).filter((p, i) => bound(body.positions[i], p));
+          skipped = body.positions.length - list.length;
+        } else list = t.positionsList(mode);
+      } else {
+        const p = t.book(mode)[body.mint] ?? fail('That position is already closed.');
+        if (body.openedAt == null) fail("This sell button isn't tied to one position (it's from before an update). Nothing was sold. Refresh the page and try again.");
+        if (!bound(body, p)) fail('That position is closed, and the coin was bought again since. Nothing was sold.');
+        list = [p];
+      }
       const results = [];
       for (const p of list) results.push(await t.sellPosition(mode, p.mint, 1, 'you sold it from the dashboard', { retries: 2 }));
-      return { sold: results.filter(Boolean).length, tried: list.length };
+      return { sold: results.filter(Boolean).length, tried: list.length, ...(skipped ? { skipped } : {}) };
     }
     case '/api/pause':
       needBot();
@@ -369,11 +393,7 @@ async function route(ctx, method, pathname, body) {
       }
       if (body.mode !== 'live') fail('Bad mode');
       if (body.confirm !== true) fail('Please confirm first.');
-      const check = await t.liveCheck();
-      if (!check.ok) fail(`The bot wallet has ${check.balanceSol.toFixed(4)} SOL. Send at least ${check.neededSol.toFixed(4)} SOL to it first.`);
-      t.setMode('live');
-      await bot.tg.send('💰 <b>Live mode is ON</b> (switched from the dashboard). New copied buys use real SOL. After any restart, Alex Bot returns to practice mode. Fresh explicit confirmation is required before new live purchases.');
-      return { ok: true };
+      fail(SWITCH_REFUSAL); // R1.3 live lock: nothing is checked or switched
     }
     case '/api/positions/values': {
       needBot();
@@ -418,7 +438,13 @@ async function route(ctx, method, pathname, body) {
       if (!bot.ai) fail('Chat is off. Add an AI key first.');
       const text = String(body.text ?? '').trim();
       if (!text) fail('Type a message first.');
-      return bot.ai.chat('app', text);
+      const reply = await bot.ai.chat('app', text);
+      // L19 (R1.3): bind AI-prepared sell buttons to the positions open now.
+      for (const a of reply.actions ?? []) {
+        if (a.kind === 'sell' && t.book(a.mode)?.[a.mint]) Object.assign(a, { openedAt: t.book(a.mode)[a.mint].openedAt, buyTx: t.book(a.mode)[a.mint].buyTx ?? null });
+        if (a.kind === 'sell_all' && MODES.includes(a.mode)) a.positions = t.positionsList(a.mode).map((p) => ({ mint: p.mint, openedAt: p.openedAt, buyTx: p.buyTx ?? null }));
+      }
+      return reply;
     }
     case '/api/ai/reset':
       needBot();

@@ -7,6 +7,7 @@ import { esc, short, fmtSol, fmtSigned, pct, ago, chartLink, accountLink, tokenN
 import { MODES } from './trader.js';
 import { teamText } from './team.js';
 import { tripView, vsSummary, vsSentence } from './vs.js';
+import { LIVE_LOCK, SWITCH_REFUSAL, SALE_REFUSAL, liveLocked, useAlertButton, alertButton, safetyStatus, holdText } from './wallet-identity.js';
 
 const MAX_WALLETS = 25;
 const btn = (text, data) => ({ text, callback_data: data });
@@ -44,7 +45,11 @@ const VIEW_TAPS = new Set(['v', 's?', 's-', 'x', 'live?', 'sa?', 'rm?', 'sc-']);
 // addresses it was created for. A record works once; after 24 hours it is gone.
 const CONFIRM_KEEP_MS = 24 * 60 * 60 * 1000;
 const CONFIRM_KEEP_MAX = 50;
-const coinOf = (p) => ({ mint: p.mint, ...(p.symbol ? { symbol: p.symbol } : {}) });
+// L19 (R1.3): a confirmation is bound to the exact position (mode, coin, openedAt, buyTx), so a stale
+// button can never sell a newly opened position of the same coin.
+const coinOf = (p) => ({ mint: p.mint, ...(p.symbol ? { symbol: p.symbol } : {}), ...(p.openedAt != null ? { openedAt: p.openedAt } : {}), ...(p.buyTx ? { buyTx: p.buyTx } : {}) });
+/** Is this coin record bound to exactly this open position? */
+const samePosition = (c, pos) => !!pos && c.openedAt != null && c.openedAt === pos.openedAt && (c.buyTx ?? null) === (pos.buyTx ?? null);
 /** "$PEPE (Abc1…xyz9)" in HTML: the symbol and the address, so the coin is unmistakable. */
 const coinName = (c) => `${c.symbol ? `$${esc(c.symbol)}` : 'a coin'} (<code>${short(c.mint)}</code>)`;
 const coinNames = (coins) => coins.map(coinName).join(', ');
@@ -193,6 +198,11 @@ export class Commands {
         case 's?': {
           // Sell button: ask first. The "Yes" button is bound to this exact coin and works once.
           const [m, where, mint] = rest;
+          if (liveLocked(MODE_OF[m])) {
+            await buttons(null);
+            await this.refuseLiveSale([mint], 'telegram');
+            break;
+          }
           const pos = t.book(MODE_OF[m])[mint];
           if (!pos) {
             await buttons(null);
@@ -200,7 +210,7 @@ export class Commands {
             break;
           }
           const id = this.createConfirm({ mode: MODE_OF[m], coins: [coinOf(pos)], where });
-          await buttons(inline([[btn(`✅ Yes, sell ${pos.symbol ? `$${pos.symbol}` : 'it'}`, `sc!:${id}`), btn('✖ No', `sc-:${id}`)]]));
+          await buttons(inline([[btn(`✅ Yes, sell ${pos.symbol ? `$${pos.symbol}` : 'it'} (opened ${this.openedLabel(pos)})`.slice(0, 64), `sc!:${id}`), btn('✖ No', `sc-:${id}`)]]));
           break;
         }
         case 'sc!': {
@@ -213,6 +223,10 @@ export class Commands {
           }
           if (c.usedAt || c.cancelledAt) {
             await this.reply(`${c.cancelledAt ? 'You said no to this sale' : 'This sell button was already used'}, so I didn't sell anything.`);
+            break;
+          }
+          if (!Array.isArray(c.coins) || c.coins.some((x) => x.openedAt == null)) {
+            await this.reply("This sell button is from before an update and isn't tied to one position, so I didn't sell anything. Open 📊 Positions to sell.");
             break;
           }
           c.usedAt = t.now(); // saved together with the coin addresses, before any sale begins
@@ -239,17 +253,30 @@ export class Commands {
           break;
         }
         case 's!': {
-          // A "Yes" button from before Stage C: it names its coin's address, so it can only sell that coin.
+          // A "Yes" button from before Stage C names only a coin, not a position (L19): it never sells.
+          // It asks again, bound to the position open now, with its opening time.
           const [m, where, mint] = rest;
           await buttons(null);
+          if (liveLocked(MODE_OF[m])) {
+            await this.refuseLiveSale([mint], 'telegram');
+            break;
+          }
           const pos = t.book(MODE_OF[m])[mint];
-          await this.sellCoins(MODE_OF[m], [pos ? coinOf(pos) : this.knownCoin(mint)], 'you sold it from Telegram');
+          if (!pos) {
+            await this.reply(`${coinName(this.knownCoin(mint))} is already sold, so I didn't sell anything.`);
+            break;
+          }
+          await this.askToSell(MODE_OF[m], coinOf(pos), 'from an old sell button (I ask again, so the right position is sold)');
           if (where === 'l') await edit(this.positionsView());
           break;
         }
         case 'sa?': {
           // "Sell all": the confirmation lists the exact coins and sells only those.
           const mode = MODE_OF[rest[0]];
+          if (liveLocked(mode)) {
+            await this.refuseLiveSale(t.positionsList(mode).map((p) => p.mint), 'telegram');
+            break;
+          }
           const coins = t.positionsList(mode).map(coinOf);
           if (!coins.length) {
             await this.reply(`No open ${mode} positions to sell.`);
@@ -311,12 +338,28 @@ export class Commands {
           await edit(this.liveView());
           break;
         case 'live!': {
-          const check = await t.liveCheck();
-          if (check.ok && t.mode !== 'live') {
-            t.setMode('live');
-            await this.reply('💰 <b>Live mode is ON.</b> New copied buys use real SOL. After any restart, Alex Bot returns to practice mode. Fresh explicit confirmation is required before new live purchases. Tap ℹ️ Status → 🧪 Practice to switch back, or ⏸ Pause to stop new buys.');
+          // R1.3: the safety lock refuses live mode until R4. Nothing is checked or switched.
+          await this.reply(`🔒 ${SWITCH_REFUSAL}`);
+          await edit(this.statusView());
+          break;
+        }
+        case 'lm!':
+        case 'lu!': {
+          // Mute / unmute alerts for one exact live position (alerts only: never a sale).
+          await buttons(null);
+          const b = t.state.walletRecovery?.buttons?.[rest[0]];
+          const res = useAlertButton(t.state, rest[0], b ? t.book('live')[b.mint] : null, t.now());
+          if (!res.ok) {
+            await this.reply(res.text);
+            break;
           }
-          await edit(check.ok ? this.statusView() : this.liveView());
+          const pos = t.book('live')[res.mint];
+          const other = alertButton(t.state, pos, res.action === 'mute' ? 'unmute' : 'mute', t.now());
+          t.store.save();
+          await this.reply(
+            res.action === 'mute' ? `🔕 Alerts muted for ${tokenName(pos)} (live). ${SALE_REFUSAL.split('.')[0]}.` : `🔔 Alerts on again for ${tokenName(pos)} (live). ${SALE_REFUSAL.split('.')[0]}.`,
+            inline([[btn(res.action === 'mute' ? '🔔 Unmute alerts' : '🔕 Mute alerts', `${res.action === 'mute' ? 'lu!' : 'lm!'}:${other}`)]]),
+          );
           break;
         }
         case 'x':
@@ -373,6 +416,11 @@ export class Commands {
     ];
     if (this.keypair && t.solBalance != null) lines.push(`Bot wallet: ${fmtSol(Number(t.solBalance) / 1e9)} SOL`);
     if (t.solPriceUsd) lines.push(`SOL price: $${t.solPriceUsd.toFixed(2)}`);
+    const safety = safetyStatus(t.state);
+    lines.push(`🔒 Safety lock: live positions are watched, not bought or sold.`);
+    if (safety.hold) lines.push(`⛔ Wallet check: ${esc(safety.hold.text)}.`);
+    if (safety.blockedExits.total) lines.push(`Live sales not made (safety lock): ${safety.blockedExits.total}`);
+    if (safety.quarantine) lines.push(`Damaged live entries set aside: ${safety.quarantine.reduce((a, q) => a + q.entries, 0)} (original kept in data/preserved)`);
     return {
       text: lines.join('\n'),
       markup: inline([
@@ -405,6 +453,10 @@ export class Commands {
       });
       blocks.push([`<b>Open positions</b> · ${modeLabel(mode)}`, ...lines, `Total: ${fmtSol(cost)} → ${fmtSol(value)} SOL (${fmtSigned(value - cost)})`].join('\n'));
       const m = modeKey(mode);
+      if (liveLocked(mode)) {
+        blocks[blocks.length - 1] += `\n🔒 ${SALE_REFUSAL.split('.')[0]}.`;
+        continue;
+      }
       const sellButtons = list.map((p, i) => btn(`🔴 Sell ${i + 1}${p.symbol ? ` $${p.symbol}` : ''}`.slice(0, 30), `s?:${m}:l:${p.mint}`));
       for (let i = 0; i < sellButtons.length; i += 2) rows.push(sellButtons.slice(i, i + 2));
       if (list.length > 1) rows.push([btn(`🔴 Sell all ${mode}`, `sa?:${m}`)]);
@@ -495,6 +547,9 @@ export class Commands {
   async liveView() {
     const t = this.trader;
     if (t.mode === 'live') return this.statusView();
+    if (LIVE_LOCK) {
+      return { text: `🔒 <b>Live mode is locked.</b>\n${SWITCH_REFUSAL}\nLive positions are watched, not bought or sold.`, markup: inline([[btn('✖ Close', 'v:st')]]) };
+    }
     const s = t.settings();
     let check;
     try {
@@ -611,6 +666,7 @@ export class Commands {
     const t = this.trader;
     let mode = t.mode;
     if (MODES.includes((args[0] ?? '').toLowerCase())) mode = args.shift().toLowerCase();
+    if (liveLocked(mode)) return this.refuseLiveSale(t.positionsList(mode).map((p) => p.mint), 'telegram');
     const list = t.positionsList(mode);
     if (!list.length) return this.reply(`No open ${mode} positions to sell.`);
     const arg = (args[0] ?? '').toLowerCase();
@@ -625,6 +681,11 @@ export class Commands {
       const pos = t.book(mode)[coin.mint];
       if (!pos) {
         await this.reply(`${where[0].toUpperCase()}${where.slice(1)} was ${coinName(coin)}, and it's already sold. I didn't sell anything else.`);
+        return this.show(this.positionsView());
+      }
+      if (shown && !samePosition(coin, pos)) {
+        // L19: that list showed an earlier position of this coin (or is from before an update).
+        await this.reply(`${where[0].toUpperCase()}${where.slice(1)} was ${coinName(coin)}${coin.openedAt != null ? ` opened ${this.openedLabel(coin)}` : ''}. That position is closed${pos ? ` (the coin was bought again at ${this.openedLabel(pos)})` : ''}. Nothing sold.`);
         return this.show(this.positionsView());
       }
       return this.askToSell(mode, coinOf(pos), where);
@@ -647,7 +708,7 @@ export class Commands {
   askToSell(mode, coin, where) {
     const id = this.createConfirm({ mode, coins: [coin], where: 'n' });
     return this.reply(
-      `Sell ${coinName(coin)}?\nThat's ${where}.${mode === 'live' ? '\n💰 <b>Live mode: real money.</b>' : ''}`,
+      `Sell ${coinName(coin)}${coin.openedAt != null ? ` (opened ${this.openedLabel(coin)})` : ''}?\nThat's ${where}.${mode === 'live' ? '\n💰 <b>Live mode: real money.</b>' : ''}`,
       inline([[btn(`✅ Yes, sell ${coin.symbol ? `$${coin.symbol}` : 'it'}`.slice(0, 60), `sc!:${id}`), btn('✖ No', `sc-:${id}`)]]),
     );
   }
@@ -857,6 +918,22 @@ export class Commands {
     return d.confirms;
   }
 
+  /** L19: when a position was opened ("14:05", or "26 Nov 14:05" if not today), in the bot's time zone. */
+  openedLabel(p) {
+    const t = this.trader;
+    const opts = { hour: '2-digit', minute: '2-digit', timeZone: t.timezone };
+    const day = (ms) => new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: t.timezone }).format(ms);
+    const time = new Intl.DateTimeFormat('en-GB', opts).format(p.openedAt);
+    return day(p.openedAt) === day(t.now()) ? time : `${day(p.openedAt)} ${time}`;
+  }
+
+  /** R1.3: a live sale asked for by hand (Telegram): recorded as refused, and answered. Nothing is sold. */
+  async refuseLiveSale(mints, source) {
+    const t = this.trader;
+    for (const mint of mints) await t.blockLiveSale(mint, 1, 'you asked to sell it', { kind: 'manual', source });
+    return this.reply(`🔒 ${SALE_REFUSAL}`);
+  }
+
   createConfirm({ mode, coins, all = false, where = 'n' }) {
     const list = this.confirms();
     const now = this.trader.now();
@@ -877,6 +954,10 @@ export class Commands {
    */
   async sellCoins(mode, coins, reason) {
     const t = this.trader;
+    if (liveLocked(mode)) {
+      await this.refuseLiveSale(coins.map((c) => c.mint), 'telegram');
+      return { refused: true, locked: true };
+    }
     try {
       if (!this.tg.cmdLog?.annotate({ sale: { mode, coins } })) t.store.saveNow();
     } catch (e) {
@@ -884,10 +965,15 @@ export class Commands {
       await this.reply(`⚠️ I couldn't save to disk, so I didn't sell ${coinNames(coins)}. Nothing was sold.\nCheck that the disk isn't full, then try again.`);
       return { refused: true };
     }
-    const open = coins.filter((c) => t.book(mode)[c.mint]);
+    const open = coins.filter((c) => samePosition(c, t.book(mode)[c.mint]));
     const gone = coins.filter((c) => !t.book(mode)[c.mint]);
+    const reopened = coins.filter((c) => t.book(mode)[c.mint] && !samePosition(c, t.book(mode)[c.mint])); // L19
     if (open.length) await this.reply(`⏳ Selling ${open.length === 1 ? coinName(open[0]) : `${open.length} positions`}…`);
-    const result = { sold: [], alreadyClosed: [...gone], notSold: [] };
+    const result = { sold: [], alreadyClosed: [...gone], notSold: [], reopened };
+    if (reopened.length) {
+      const n = reopened.length;
+      await this.reply(`ℹ️ ${coinNames(reopened)}: the position this was for is closed, and the coin was bought again since. I didn't sell the new position${n === 1 ? '' : 's'}.`);
+    }
     for (const c of open) {
       const r = await t.sellPosition(mode, c.mint, 1, reason, { retries: 2 });
       if (r) result.sold.push(c);
@@ -1000,12 +1086,7 @@ export class Commands {
   async live(args) {
     const t = this.trader;
     if (t.mode === 'live') return this.show(this.statusView());
-    if ((args[0] ?? '').toUpperCase() === 'CONFIRM') {
-      const check = await t.liveCheck();
-      if (!check.ok) return this.show(this.liveView());
-      t.setMode('live');
-      return this.reply('💰 <b>Live mode is ON.</b> New copied buys use real SOL. After any restart, Alex Bot returns to practice mode. Fresh explicit confirmation is required before new live purchases. Send /practice to go back, or /pause to stop new buys.');
-    }
+    if ((args[0] ?? '').toUpperCase() === 'CONFIRM') return this.reply(`🔒 ${SWITCH_REFUSAL}`); // R1.3 live lock
     await this.show(this.liveView());
   }
 
@@ -1015,7 +1096,7 @@ export class Commands {
     t.setMode('practice');
     const liveOpen = t.positionsList('live').length;
     await this.reply(
-      `🧪 Practice mode is ON. New buys are simulated.${liveOpen ? `\nYou still have ${liveOpen} live position(s). Their sells are still copied with real money. To sell them now: <code>/sell live all</code>` : ''}`,
+      `🧪 Practice mode is ON. New buys are simulated.${liveOpen ? `\nYou have ${liveOpen} live position(s). They are watched. ${SALE_REFUSAL.split('.')[0]}.` : ''}`,
     );
   }
 

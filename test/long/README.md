@@ -27,14 +27,16 @@ start, or to `GRAND_OUT` if set. The test refuses to write results inside the pr
 
 - **Deterministic copy checks** (at the start and after the restart): with the traders, the
   simulated user and the chaos on hold, 5 clean buys must all be copied.
-- **Live positions managed (R1, replaces the old fake live phase):** while the bot is stopped for the
-  restart, 4 live positions and a saved `mode: live` are written into the state file; the bot must start in practice and its startup notice must say it was live. After the start,
-  the trader's `liveSwap` is a recording stand-in (it moves the fake chain's balances; nothing is
-  signed or sent). The check makes one coin hit its stop-loss, one trader sell everything (copied)
-  and one trader sell where the bot can't see it (missed-sell check); each must be sold for that
-  reason. Any live buy attempt, any execution, or the mode not being practice is a violation.
-  The stopped copy's saves are switched off at the restart (as if its process had exited; see L20 in
-  `CHANGES.md`), and the prepared file must be byte-for-byte unchanged when the new copy starts.
+- **Live positions watched, sales blocked (R1.2, then R1.3's safety lock):** while the bot is stopped
+  for the restart, 4 live positions and a saved `mode: live` are written into the state file; the bot
+  must start in practice and its startup notice must say it was live. After the start, one coin hits
+  its stop-loss, one trader sells everything (copied) and one trader sells where the bot can't see it
+  (missed-sell check). Since R1.3 each must be **recorded as a blocked exit** of that kind and reason,
+  with the position kept unchanged and nothing sold (it used to be sold through a recording stand-in;
+  live sale execution is tested in R4). Any live swap request, any live buy attempt, any execution, or
+  the mode not being practice is a violation. The stopped copy's saves are switched off at the restart
+  (as if its process had exited; see L20 in `CHANGES.md`), and the prepared file must be byte-for-byte
+  unchanged when the new copy starts.
 - **Pause check:** `/pause` typed, then the Resume button tapped. Buys are rejected while paused,
   sells are still copied, buys are copied again after the resume.
 - **Restart check:** the state saved at stop must match the state after start.

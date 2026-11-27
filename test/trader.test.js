@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CopyTrader } from '../src/trader.js';
+import { CopyTrader, buildPosition, liveSaleAmount } from '../src/trader.js';
 import { detectSwaps } from '../src/parse.js';
 import { makeTx, tb, randomAddress, tmpStore, FakeJupiter, FakeRpc, quietLog, addressOnlyWallet, liveStandIn } from './helpers.js';
 
@@ -153,7 +153,11 @@ test('a sell that arrives while the buy is still running waits for it', async ()
   assert.equal(trader.state.stats.practice.sells, 1);
 });
 
-test('live path (bot stays in practice, stand-ins): buys once, then sells what the wallet really holds, retrying a failed sale', async () => {
+// R1.3 requirement change (approved): the live lock refuses live buys at the top of doBuy and live sales
+// in sellPosition/doSell. These tests used to execute the live buy and sale through stand-ins; now they
+// prove nothing live runs (0 stand-in calls, 0 orders, 0 RPC lookups), and keep the amount and record
+// checks through the pure buildPosition and liveSaleAmount. Execution and retries are tested in R4.
+test('live path (R1.3 live lock): the live buy is refused before any side effect; the sale is blocked; amounts and records stay covered by the pure functions', async () => {
   const MINT = randomAddress();
   const A = randomAddress();
   const kp = addressOnlyWallet();
@@ -162,58 +166,61 @@ test('live path (bot stays in practice, stand-ins): buys once, then sells what t
   const swaps = liveStandIn(trader, { quote: quoteFrom(jupiter) });
   await trader.addWallet(A, 'a');
   await trader.refreshBalance();
+  let infoLookups = 0;
+  const realInfo = rpc.getTokenInfo.bind(rpc);
+  rpc.getTokenInfo = (...x) => (infoLookups++, realInfo(...x));
 
   await liveBuy(trader, A, buyTx(A, MINT), 'b');
   assert.equal(trader.state.mode, 'practice', 'the bot never left practice');
-  const pos = trader.book('live')[MINT];
-  assert.ok(pos);
-  assert.equal(swaps.length, 1, 'one live buy request');
-  assert.equal(swaps[0].side, 'buy');
-  assert.equal(swaps[0].amount, 100_000_000n, '0.1 SOL in lamports');
-  assert.equal(jupiter.pending.get(swaps[0].firstOrder?.requestId)?.taker, kp.address, 'the order fetched for the price check is the one used');
-  assert.equal(jupiter.orders.filter((o) => o.taker === kp.address).length, 1);
-  assert.equal(pos.buyTx, 'standin_1');
-  assert.match(alerts.at(-1), /Bot spent 0\.1000 SOL/);
+  assert.equal(trader.book('live')[MINT], undefined, 'no live position');
+  assert.equal(swaps.length, 0, 'no live buy request');
+  assert.equal(jupiter.orders.length, 0, 'no order of any kind');
+  assert.equal(infoLookups, 0, 'refused before the first side effect');
+  assert.ok(!alerts.some((a) => /Bot spent|Copied BUY/.test(a)));
 
+  // The record a live buy would make (pure): the same fields as before, plus the buying wallet.
+  const ev = detectSwaps(buyTx(A, MINT), A).find((e) => e.side === 'buy');
+  const pos = buildPosition({ mode: 'live', ev, result: { signature: 'standin_1', inAmount: 100_000_000n, outAmount: 1_000_000n }, info: null, owner: A, signature: 'b', now: 1, gap: 0, traderPrice: null, wallet: kp.address });
+  assert.equal(pos.buyTx, 'standin_1');
+  assert.equal(pos.costSol, 0.1, '0.1 SOL in lamports');
+  assert.equal(pos.amount, '1000000');
+  assert.equal(pos.buyWallet, kp.address);
+
+  // A live position (prepared) and a copied sale: blocked; what it would sell is computed, not sold.
+  trader.book('live')[MINT] = pos;
   rpc.tokenBalances.set(`${kp.address}:${MINT}`, 999_000n); // a bit less than recorded (e.g. token fee)
-  const failed = new Error("the swap didn't go through (Jupiter code -1000: failed to land)");
-  failed.retryable = true;
-  swaps.failNext(failed); // the first sale attempt fails; the copied sale tries again
   await trader.processTx(sellTx(A, MINT, 1000, 0), 's', [A], Date.now());
-  assert.equal(trader.book('live')[MINT], undefined);
-  const sells = swaps.filter((c) => c.side === 'sell');
-  assert.equal(sells.length, 2, 'retried after a failed attempt');
-  assert.equal(sells[1].amount, 999_000n, 'sold what the wallet really holds');
-  assert.equal(sells[1].inputMint, MINT);
+  assert.equal(swaps.length, 0, 'no live sale request');
+  assert.equal(trader.book('live')[MINT], pos, 'the position is kept, unchanged');
+  assert.equal(liveSaleAmount({ fraction: 1, posAmount: BigInt(pos.amount), onChain: 999_000n }), 999_000n, 'it would sell what the wallet really holds');
+  assert.equal(liveSaleAmount({ fraction: 1, posAmount: BigInt(pos.amount), onChain: null }), 1_000_000n, 'or the recorded amount if the balance could not be read');
+  assert.equal(trader.state.walletRecovery.blockedExits[0].kind, 'copied');
   assert.equal(trader.state.mode, 'practice');
 });
 
-test('live path (bot stays in practice, stand-ins): a buy whose result is unknown is never retried, and is tracked if the tokens arrived', async () => {
+test('live path (R1.3 live lock): a buy is refused before it could have an unknown result; the recovered-buy record stays covered by buildPosition', async () => {
   const MINT = randomAddress();
   const A = randomAddress();
   const kp = addressOnlyWallet();
   const { trader, jupiter, rpc, alerts } = setup({ keypair: kp });
   trader.recoverWaitMs = 5;
   await trader.addWallet(A, 'a');
-  const lost = () => {
-    const e = new Error("can't reach Jupiter (connection dropped). The trade may or may not have gone through");
-    e.retryable = false;
-    e.unknownOutcome = true;
-    return e;
-  };
-  const swaps = liveStandIn(trader, { fail: [lost(), lost()] });
+  const swaps = liveStandIn(trader);
+  let recovers = 0;
+  trader.recoverUnknownBuy = async () => (recovers++, null);
   rpc.tokenBalances.set(`${kp.address}:${MINT}`, 4242n);
   await liveBuy(trader, A, buyTx(A, MINT), 'b');
-  assert.equal(swaps.length, 1, 'no second buy');
-  assert.equal(jupiter.orders.length, 1);
-  assert.equal(trader.book('live')[MINT].amount, '4242');
-  assert.match(alerts.at(-1), /Copied BUY/);
-
-  const M2 = randomAddress(); // this time the tokens never arrive
-  await liveBuy(trader, A, buyTx(A, M2), 'b2');
-  assert.equal(swaps.length, 2, 'one try for the second coin too');
-  assert.equal(trader.book('live')[M2], undefined);
-  assert.match(alerts.at(-1), /Couldn't copy/);
+  assert.equal(swaps.length, 0, 'no buy request');
+  assert.equal(jupiter.orders.length, 0);
+  assert.equal(recovers, 0, 'nothing to recover: nothing was sent');
+  assert.equal(trader.book('live')[MINT], undefined);
+  assert.ok(!alerts.some((a) => /Copied BUY|Couldn't copy/.test(a)));
+  // What a recovered buy (tokens arrived, no signature) is recorded as (pure).
+  const ev = detectSwaps(buyTx(A, MINT), A).find((e) => e.side === 'buy');
+  const pos = buildPosition({ mode: 'live', ev, result: { signature: null, inAmount: 100_000_000n, outAmount: 4242n }, info: null, owner: A, signature: 'b', now: 1, gap: null, traderPrice: null, wallet: kp.address });
+  assert.equal(pos.amount, '4242');
+  assert.equal(pos.buyTx, null);
+  assert.equal(pos.buyWallet, kp.address);
   assert.equal(trader.state.mode, 'practice');
 });
 
@@ -225,7 +232,11 @@ test('live path (bot stays in practice): refuses to buy when the wallet would dr
   await trader.addWallet(A, 'a');
   rpc.lamports = 100_000_000n; // 0.1 SOL
   await trader.refreshBalance();
+  let doBuys = 0;
+  const realDoBuy = trader.doBuy.bind(trader);
+  trader.doBuy = (...x) => (doBuys++, realDoBuy(...x));
   await liveBuy(trader, A, buyTx(A, randomAddress()), 'b');
+  assert.equal(doBuys, 0, 'refused before doBuy (and doBuy would refuse live anyway)');
   assert.equal(jupiter.orders.length, 0);
   assert.equal(swaps.length, 0);
   assert.match(alerts.at(-1), /Not enough SOL/);
@@ -422,7 +433,7 @@ test('scam filter: skips coins that cannot be sold back, or only at a big loss',
   assert.equal(trader.state.stats.practice.skipped, 3);
 });
 
-test('live path with all checks on (bot stays in practice, stand-ins): the price-check order is the one used, checked, then used once', async () => {
+test('live path with all checks on (R1.3 live lock): no live order is fetched, checked or used (order reuse: R4)', async () => {
   const MINT = randomAddress();
   const A = randomAddress();
   const kp = addressOnlyWallet();
@@ -432,19 +443,15 @@ test('live path with all checks on (bot stays in practice, stand-ins): the price
   await trader.addWallet(A, 'a');
   await trader.refreshBalance();
   await liveBuy(trader, A, buyTx(A, MINT), 'b');
-  assert.ok(trader.book('live')[MINT]);
-  const withTaker = jupiter.orders.filter((o) => o.taker);
-  assert.equal(withTaker.length, 1, 'the order used for the price check is the one used for the buy');
-  assert.equal(swaps.length, 1);
-  assert.equal(jupiter.pending.get(swaps[0].firstOrder?.requestId)?.taker, kp.address, 'the price-check order (for the bot wallet) is the one used');
-  assert.ok(jupiter.orders.some((o) => o.inputMint === MINT && !o.taker), 'a sell-back quote was checked');
-
-  // Live + chasing: nothing is used.
+  assert.equal(trader.book('live')[MINT], undefined);
+  assert.equal(jupiter.orders.filter((o) => o.taker).length, 0, 'no order for the bot wallet');
+  assert.equal(jupiter.orders.length, 0, 'not even a price check or sell-back quote');
+  assert.equal(swaps.length, 0);
   const FAR = randomAddress();
   jupiter.prices[FAR] = 2000;
   await liveBuy(trader, A, buyTx(A, FAR), 'far');
   assert.equal(trader.book('live')[FAR], undefined);
-  assert.equal(swaps.length, 1, 'no second live trade');
+  assert.equal(swaps.length, 0, 'no live trade');
   assert.equal(trader.state.mode, 'practice');
 });
 
