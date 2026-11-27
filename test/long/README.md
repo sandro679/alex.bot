@@ -55,9 +55,27 @@ start, or to `GRAND_OUT` if set. The test refuses to write results inside the pr
   2nd and the last periodic sample). Element counts on different screens range from about 1,900 to
   15,000, so the result depended on which screens those were: a 20-minute run failed with 1,895 → 4,883
   although its final count was lower than in runs that passed (6,399; 6,686) and page memory stayed
-  at 1.3–2.8 MB. The periodic samples are still kept in the report. The overview's lists are capped
-  (last 20 trades, 10 skips, 10 round trips, 8 closed), so the data on that screen stays comparable;
-  the chat history (up to 150 messages) stays in the page and is reported with each measurement.
+  at 1.3–2.8 MB. The periodic samples are still kept in the report.
+  *Limits of the comparison (found 27 Nov in the R1.2 review):*
+  - The Overview's own lists are capped: positions table 6 rows, log 18 lines, coin map 14 tiles,
+    ticker (open positions + 14 coins, drawn twice). These don't grow during a run.
+  - The **chat transcript is not capped in the page** (defect L21). Every trade and skip since the
+    page opened, plus every chat question and reply, stays in memory and, while the Chat tab is
+    hidden, in the page as it was last drawn. The 150-message limit applies only to the copy saved in
+    browser storage. So the hidden transcript is bigger at the end than at the start, and that is
+    counted in the end measurement. Estimated from the code, it explains most of the 12-minute
+    run's growth (1,787 → 4,367).
+  - The closed side panel keeps the last view it showed, which can differ between the two
+    measurements.
+  - Background updates continue during both measurements: the dashboard reloads its data every
+    2.5 s (and values every 30 s), the bot keeps running (price exits, Telegram, outbox), the test's
+    own state poll runs every second, and a dashboard action started just before can still finish
+    (a delayed click, a chat reply). At the start, prices still move and in-flight trades aren't
+    waited for. The settling rule (the same count 3 times in a row) makes it unlikely that a change
+    was half done, but doesn't stop changes.
+  - The `chatMessages` figure in each measurement counts only the messages the simulated user typed,
+    not trade cards, bot replies or skip lines.
+  These limits are recorded here as they are; the check and its thresholds are unchanged.
 
 ## Timing (Stage F)
 

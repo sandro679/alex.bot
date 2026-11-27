@@ -391,3 +391,11 @@ version of the long test, which passed because no message arrived at that moment
   1,895 → 4,883 elements although its final count was lower than in runs that passed and page memory
   stayed at 1.3–2.8 MB; counts differ between screens (about 1,900 to 15,000). Details in
   `test/long/README.md`.
+- Correction (27 Nov, R1.2 review): `test/long/README.md` said the Overview's lists were capped at
+  20 trades, 10 skips and 10 round trips (those are the Results panel's limits) and that the chat
+  history held up to 150 messages. The 150 limit applies only to the copy saved in browser storage;
+  the transcript in the page is not capped (defect L21, recorded for a separately approved fix). The
+  README now lists the Overview's real limits and the limits of the screen-leak comparison:
+  background updates continue during the measurements, the hidden transcript and the closed side
+  panel differ between them, and `chatMessages` counts only typed messages. Code, check and
+  thresholds unchanged; the R1.2 test results stand.
