@@ -138,10 +138,12 @@ test('L19 (dashboard): a sale names its exact position; a stale or unbound one s
     const p0 = s.t.book('practice')[s.P[0]];
     let r = await s.api('/api/sell', { mode: 'practice', mint: s.P[0] });
     assert.match(r.json.error, /isn't tied to one position/);
+    assert.match(r.json.error, /Nothing was sold\. Refresh the page and try again\./, 'the refusal tells you to refresh the page');
     r = await s.api('/api/sell', { mode: 'practice', mint: s.P[0], openedAt: p0.openedAt - 1 });
     assert.match(r.json.error, /bought again since\. Nothing was sold/);
     assert.ok(s.t.book('practice')[s.P[0]], 'still open');
-    // "Sell all" with the list shown: a position not on it (bought later) is not sold.
+    // "Sell all" with the list shown (the AI-prepared button's request; the dashboard's own "Sell all"
+    // and the panic button send no list, see decision 3 below): a position not on it is not sold.
     const shown = [{ mint: s.P[0], openedAt: p0.openedAt }];
     r = await s.api('/api/sell', { mode: 'practice', mint: 'all', positions: [...shown, { mint: s.P[1], openedAt: 1 }] });
     assert.equal(r.json.sold, 1);
@@ -169,6 +171,98 @@ test('L19 (dashboard AI buttons): an AI-prepared sell is bound to the position o
     const r = await s.api('/api/sell', { mode: one.mode, mint: one.mint, openedAt: one.openedAt, buyTx: one.buyTx });
     assert.match(r.json.error, /bought again since/);
     assert.ok(s.t.book('practice')[s.P[1]]);
+  } finally {
+    await s.close();
+  }
+});
+
+// R1.3 review decisions 3 and 4 (29 Nov). A practice position "bought after the page last refreshed":
+// a copy of an open one under a new coin, opened now.
+function addNewer(s, sym = 'P3') {
+  const mint = randomAddress();
+  s.t.book('practice')[mint] = { ...s.t.book('practice')[s.P[0]], mint, symbol: sym, openedAt: Date.now(), buyTx: null };
+  return mint;
+}
+
+test('decision 3: the dashboard "Sell all" and the panic button sell every position open on the server at that moment, and the result counts against that', async () => {
+  const s = await setup();
+  const hits = T.hits.length;
+  try {
+    // The page sends no list; a position the page never saw (bought after its last refresh) is sold too.
+    const newer = addNewer(s);
+    const open = s.t.positionsList('practice').length;
+    assert.equal(open, 3);
+    const r = await s.api('/api/sell', { mode: 'practice', mint: 'all' });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.sold, 3);
+    assert.equal(r.json.tried, 3, 'counted against what was open on the server');
+    assert.equal(r.json.message, 'Sold 3 of the 3 positions open.');
+    assert.equal(r.json.notIncluded, undefined);
+    assert.ok(!s.t.book('practice')[newer], 'the position the page never saw was sold');
+    assert.equal(s.t.positionsList('practice').length, 0);
+    // Nothing open: said plainly.
+    const none = await s.api('/api/sell', { mode: 'practice', mint: 'all' });
+    assert.equal(none.json.message, 'Nothing was open, so nothing was sold.');
+    // Live is still refused by the lock, for every live position open now; nothing reaches live code.
+    const live = await s.api('/api/sell', { mode: 'live', mint: 'all' });
+    assert.equal(live.status, 400);
+    assert.match(live.json.error, REFUSAL);
+    assert.equal(JSON.stringify(s.t.book('live')), s.liveBefore);
+    assert.equal(T.hits.length, hits);
+    // The page: its own "Sell all" and the panic button send no list, and show the server's count.
+    const ui = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'app.js'), 'utf8');
+    assert.match(ui, /api\('\/api\/sell', \{ mode: posTab, mint: 'all' \}\), \(r\) => r\.message \?\?/, 'Sell all: no list, server message');
+    assert.match(ui, /async function sellEverything[\s\S]*?api\('\/api\/sell', \{ mode: S\.mode, mint: 'all' \}\), \(r\) => `\$\{r\.message \?\?/, 'panic button: no list, server message');
+    assert.doesNotMatch(ui, /mint: 'all', positions: (list|S\.positions)/, 'no browser snapshot sent by Sell all or the panic button');
+  } finally {
+    await s.close();
+  }
+});
+
+test('decision 4: the AI "Sell all" button stays bound to the positions it showed; the result says how many were sold and that newer positions were not included', async () => {
+  const s = await setup();
+  try {
+    const bot = s.app.ctx.bot;
+    bot.ai = { chat: async () => ({ text: 'Here you go.', actions: [{ kind: 'sell_all', mode: 'practice', label: 'Sell all' }] }), reset() {} };
+    const [all] = (await s.api('/api/ai/chat', { text: 'sell everything' })).json.actions;
+    assert.deepEqual(all.positions.map((p) => p.mint).sort(), [...s.P].sort(), 'bound to the two positions shown');
+    // A newer position opens after the answer; tapping the button sells only the two shown.
+    const newer = addNewer(s);
+    const r = await s.api('/api/sell', { mode: all.mode, mint: 'all', positions: all.positions });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.sold, 2);
+    assert.equal(r.json.shown, 2);
+    assert.equal(r.json.notIncluded, 1);
+    assert.equal(r.json.message, 'Sold 2 of the 2 positions shown in that answer. Newer positions were not included: 1 position opened after that answer is still open.');
+    assert.ok(s.t.book('practice')[newer], 'the newer position is not sold');
+    assert.ok(!s.t.book('practice')[s.P[0]] && !s.t.book('practice')[s.P[1]]);
+  } finally {
+    await s.close();
+  }
+});
+
+test('decision 4: an AI "Sell all" whose shown position was bought again sells only what still matches, and says so', async () => {
+  const s = await setup();
+  try {
+    const bot = s.app.ctx.bot;
+    bot.ai = { chat: async () => ({ text: 'Here you go.', actions: [{ kind: 'sell_all', mode: 'practice', label: 'Sell all' }] }), reset() {} };
+    const [all] = (await s.api('/api/ai/chat', { text: 'sell everything' })).json.actions;
+    // P2 is sold elsewhere and bought again (a newer position of the same coin); P3 opens too.
+    const old = s.t.book('practice')[s.P[1]];
+    await s.t.sellPosition('practice', s.P[1], 1, 'copied sell');
+    s.t.book('practice')[s.P[1]] = { ...old, openedAt: Date.now() + 5 };
+    const newer = addNewer(s);
+    const r = await s.api('/api/sell', { mode: all.mode, mint: 'all', positions: all.positions });
+    assert.equal(r.json.sold, 1);
+    assert.equal(r.json.skipped, 1);
+    assert.equal(r.json.notIncluded, 2);
+    assert.equal(r.json.message, 'Sold 1 of the 2 positions shown in that answer. 1 was already closed or bought again since, so I left it alone. Newer positions were not included: 2 positions opened after that answer are still open.');
+    assert.ok(s.t.book('practice')[s.P[1]], 'the new P2 position is not sold');
+    assert.ok(s.t.book('practice')[newer]);
+    // The page: the AI button keeps the list it was given and shows the server's message.
+    const ui = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'app.js'), 'utf8');
+    assert.match(ui, /a\.kind === 'sell_all' \? \{ mode: a\.mode, mint: 'all', \.\.\.\(Array\.isArray\(a\.positions\) \? \{ positions: a\.positions \} : \{\}\) \}/);
+    assert.match(ui, /api\('\/api\/sell', sell\), \(r\) => `\$\{r\?\.message \?\? 'Sold\.'\} Details in Telegram\.`/);
   } finally {
     await s.close();
   }

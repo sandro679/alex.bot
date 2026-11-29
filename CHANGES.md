@@ -459,8 +459,22 @@ past 2^53); the original bytes are the authoritative record.
 **L19:** sell confirmations are bound to the exact position (`mode`, coin, `openedAt`, `buyTx`). A stale
 "Yes" never sells a newly opened position of the same coin; old records without a binding are refused;
 old "Yes" (`s!`) buttons ask again; `/sell N` refuses a listed position that was closed and bought again;
-the sell questions show when the position was opened; dashboard sales and AI-prepared dashboard buttons
-are bound too ("Sell all" sells only the positions shown).
+the sell questions show when the position was opened; single dashboard sales and AI-prepared dashboard
+buttons are bound too.
+- *Applies in practice and live (deliberate exception to "practice unchanged").* The R1.3 approvals
+  said practice behaviour stays unchanged except for safe stop; L19 changes how practice sales are
+  confirmed. Alex accepted this on 29 Nov as a clarification of the earlier approvals; it does not
+  allow any other practice change.
+- *Single dashboard sale:* needs the position's `openedAt`. A request without it is refused with
+  "…Nothing was sold. Refresh the page and try again."
+- *Dashboard "Sell all" and the panic button (review decision 3, 29 Nov):* they sell every position
+  open on the server at that moment, as in `90fe41d` (no list from the page, so a position bought after
+  the page last refreshed is sold too). The result counts against that: "Sold X of the Y positions
+  open." The R1.3 commit `4ba5aab` had made both send the page's list, which could leave out positions
+  opened in the last 2.5 seconds; that is reverted.
+- *AI-prepared "Sell all" (review decision 4):* stays bound to the positions that answer showed. The
+  result says how many were sold, any shown positions that were closed or bought again since, and that
+  newer positions were not included (with their number).
 
 **Dashboard:** a read-only banner ("Live trading is locked by the safety lock: live positions are
 watched, not bought or sold.") with any hold, its checks, likely original wallets, blocked sales and
@@ -486,6 +500,9 @@ quarantine; live sell buttons are shown as locked. No new controls.
 - `sell-binding`: old `s!` buttons sold at once → they ask again, bound to the open position.
 - `grand47`: the three live exits sold through a stand-in → recorded as blocked exits, 0 live swaps;
   dashboard random sales send `openedAt`.
+- `live-routes` (added 29 Nov, nothing removed): the L19 dashboard test also checks that the refusal
+  says to refresh the page; new tests for review decisions 3 (server-side "Sell all" and panic button,
+  page sends no list) and 4 (AI "Sell all" bound, result wording, a shown position bought again).
 
 **Not in R1.3:** R2 (saves, locks, writer check for all saves; the background save behaviour is
 unchanged), R3 (recovery itself; only "stop and preserve" is brought forward), R4 (live-sale safety,

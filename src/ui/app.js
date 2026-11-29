@@ -225,10 +225,11 @@ function actionButton(a) {
       if (r) push({ type: 'event', text: `Started copying ${a.name || fmt.short(a.address)}` });
     });
   }
-  // L19 (R1.3): bound to the positions this answer was for.
+  // L19 (R1.3): an AI "Sell all" stays bound to the positions this answer showed (newer ones are not
+  // included, and the result says so); a single AI sale is bound to its position.
   const sell = a.kind === 'sell_all' ? { mode: a.mode, mint: 'all', ...(Array.isArray(a.positions) ? { positions: a.positions } : {}) } : { mode: a.mode, mint: a.mint, openedAt: a.openedAt, buyTx: a.buyTx };
   if (a.mode === 'live') return btn(`🔒 ${a.label}`, 'ghost sm', null, { disabled: true, title: SAFETY_SALE });
-  return btn(`✅ ${a.label}`, 'danger sm', (e) => act(e.target, () => api('/api/sell', sell), 'Sold. Details in Telegram.'));
+  return btn(`✅ ${a.label}`, 'danger sm', (e) => act(e.target, () => api('/api/sell', sell), (r) => `${r?.message ?? 'Sold.'} Details in Telegram.`));
 }
 
 function walletName(address) {
@@ -554,7 +555,7 @@ function viewPositions() {
       btn('Refresh prices', 'ghost sm', (e) => act(e.target, () => api('/api/positions/values', {}), 'Prices updated')),
       list.length > 1 && posTab !== 'live'
         ? btn('Sell all', 'danger sm', async (e) => {
-            if (await modal({ title: `Sell all ${list.length} ${posTab} positions?`, confirmText: 'Sell all', danger: true })) await act(e.target, () => api('/api/sell', { mode: posTab, mint: 'all', positions: list.map((p) => ({ mint: p.mint, openedAt: p.openedAt })) }), (r) => `Sold ${r.sold} of ${r.tried}`);
+            if (await modal({ title: `Sell all ${list.length} ${posTab} positions?`, confirmText: 'Sell all', danger: true })) await act(e.target, () => api('/api/sell', { mode: posTab, mint: 'all' }), (r) => r.message ?? `Sold ${r.sold} of the ${r.tried} open.`);
           })
         : null,
     ),
@@ -1008,7 +1009,7 @@ async function sellEverything(button) {
   const n = S.positions[S.mode].length;
   const live = S.mode === 'live';
   const ok = await modal({ title: `Sell all ${n} position${n === 1 ? '' : 's'} now?`, body: [para(`I'll sell every open ${live ? 'LIVE (real money)' : 'practice'} position right away, at whatever price the market gives. This can't be undone.`)], confirmText: 'Sell everything', danger: true });
-  if (ok) await act(button, () => api('/api/sell', { mode: S.mode, mint: 'all', positions: S.positions[S.mode].map((p) => ({ mint: p.mint, openedAt: p.openedAt })) }), (r) => `Sold ${r.sold} of ${r.tried}. Details in Telegram.`);
+  if (ok) await act(button, () => api('/api/sell', { mode: S.mode, mint: 'all' }), (r) => `${r.message ?? `Sold ${r.sold} of the ${r.tried} open.`} Details in Telegram.`);
 }
 
 function setTab(next) {

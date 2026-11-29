@@ -346,16 +346,22 @@ async function route(ctx, method, pathname, body) {
         for (const m of mints) await t.blockLiveSale(m, 1, 'you asked to sell it from the dashboard', { kind: 'manual', source: 'dashboard' });
         fail(SALE_REFUSAL);
       }
-      // L19 (R1.3): a dashboard sale is bound to the exact position it was shown for (openedAt, and
-      // buyTx when given). "Sell all" with the list shown sells only those positions; without a list it
-      // sells what is open now (like /sell all).
+      // L19 (R1.3): a single dashboard sale is bound to the exact position it was shown for (openedAt,
+      // and buyTx when given). "Sell all":
+      // - the dashboard's own "Sell all" and the panic button send no list: they sell every position
+      //   open on the server at this moment (as in 90fe41d), and the result counts against that;
+      // - an AI-prepared "Sell all" button sends the positions its answer showed: only those are sold,
+      //   and the result says how many newer positions (opened since that answer) were not included.
       const bound = (c, p) => !!p && c?.openedAt != null && Number(c.openedAt) === p.openedAt && (c.buyTx === undefined || (c.buyTx ?? null) === (p.buyTx ?? null));
       let list;
       let skipped = 0;
+      let notIncluded = null;
       if (body.mint === 'all') {
         if (Array.isArray(body.positions)) {
-          list = body.positions.map((c) => t.book(mode)[c?.mint]).filter((p, i) => bound(body.positions[i], p));
-          skipped = body.positions.length - list.length;
+          const shown = body.positions;
+          list = shown.map((c) => t.book(mode)[c?.mint]).filter((p, i) => bound(shown[i], p));
+          skipped = shown.length - list.length;
+          notIncluded = t.positionsList(mode).filter((p) => !list.includes(p)).length;
         } else list = t.positionsList(mode);
       } else {
         const p = t.book(mode)[body.mint] ?? fail('That position is already closed.');
@@ -365,7 +371,17 @@ async function route(ctx, method, pathname, body) {
       }
       const results = [];
       for (const p of list) results.push(await t.sellPosition(mode, p.mint, 1, 'you sold it from the dashboard', { retries: 2 }));
-      return { sold: results.filter(Boolean).length, tried: list.length, ...(skipped ? { skipped } : {}) };
+      const sold = results.filter(Boolean).length;
+      const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+      let message;
+      if (body.mint === 'all' && notIncluded != null) {
+        message = `Sold ${sold} of the ${plural(body.positions.length, 'position', 'positions')} shown in that answer.`;
+        if (skipped) message += ` ${plural(skipped, 'was', 'were')} already closed or bought again since, so I left ${skipped === 1 ? 'it' : 'them'} alone.`;
+        message += ` Newer positions were not included: ${plural(notIncluded, 'position opened', 'positions opened')} after that answer ${notIncluded === 1 ? 'is' : 'are'} still open.`;
+      } else if (body.mint === 'all') {
+        message = list.length ? `Sold ${sold} of the ${plural(list.length, 'position', 'positions')} open.` : 'Nothing was open, so nothing was sold.';
+      }
+      return { sold, tried: list.length, ...(skipped ? { skipped } : {}), ...(notIncluded != null ? { shown: body.positions.length, notIncluded } : {}), ...(message ? { message } : {}) };
     }
     case '/api/pause':
       needBot();
