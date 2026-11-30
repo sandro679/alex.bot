@@ -70,6 +70,46 @@ export function scriptFor(seed) {
   };
 }
 
+/**
+ * When a command (its 'run' record) finished, or null if it was interrupted. Finished means:
+ * - the crash kit saw it finish ('ran' for the same update, in the same process), or
+ * - the same update's handler returned ('handlerEnd', same update and process, after this 'run')
+ *   AND the bot's saved command log lists that update as handled: the kill came after the log was
+ *   saved but before 'ran' was written, and the bot then rightly gives no "I restarted…" notice.
+ * Records of any other update, or of another process, never count. An update the log lists as
+ * handled whose handler never returned (e.g. the log couldn't be saved when it began) isn't finished.
+ */
+export function completedAt(x, recs, handled = []) {
+  const ran = recs.find((y) => y.kind === 'ran' && y.u === x.u && y.pid === x.pid && y.at >= x.at);
+  if (ran) return ran.at;
+  const runOfU = recs.filter((y) => y.kind === 'run' && y.u === x.u && y.pid === x.pid);
+  const sameCommand = runOfU.length > 0 && runOfU.every((y) => y.type === x.type && y.cmd === x.cmd);
+  const ended = recs.some((y) => y.kind === 'handlerEnd' && y.u === x.u && y.pid === x.pid && y.at >= x.at);
+  const h = (Array.isArray(handled) ? handled : []).find((y) => y && y.u === x.u);
+  return sameCommand && ended && h ? h.at : null;
+}
+
+/**
+ * Rule 4 (unchanged assertion): buying ends paused or not as your last completed pause/resume,
+ * unless a message told you why not. Returns the violation text, or null.
+ */
+export function rule4({ recs, state, sent, scriptPaused }) {
+  const said = (re) => sent.some((m) => re.test(m.text ?? ''));
+  const pauseCmds = recs.filter((x) => x.kind === 'run' && ((x.type === 'typed' && (x.cmd === 'pause' || (x.cmd === 'resume' && !x.args))) || (x.type === 'tap' && /^pause:[01]$/.test(x.cmd))));
+  let expected = scriptPaused;
+  const doneAt = (x) => completedAt(x, recs, state?.telegram?.handled ?? []);
+  const completed = pauseCmds.map((x) => ({ x, at: doneAt(x) })).filter((y) => y.at).sort((a, b) => a.at - b.at);
+  if (completed.length) {
+    const last = completed[completed.length - 1].x;
+    expected = last.type === 'tap' ? last.cmd === 'pause:1' : last.cmd === 'pause';
+  }
+  if (state && state.paused !== expected) {
+    const told = (state.paused && said(/to be safe buying is ⏸ paused/)) || said(/I restarted while running <code>\/(pause|resume)<\/code>/) || said(/I restarted while I was handling a button you tapped/);
+    if (!told) return `buying ends ${state.paused ? 'paused' : 'on'}, but your last completed choice was ${expected ? 'pause' : 'resume'}, and no message says why`;
+  }
+  return null;
+}
+
 /** Runs one scenario. Returns { seed, violations: [{ rule, detail }], facts }. */
 export async function runScenario(script, { noCommandLog = false } = {}) {
   const k = await crashWorld({ positions: script.positions, paused: script.paused, noCommandLog });
@@ -217,18 +257,8 @@ export async function runScenario(script, { noCommandLog = false } = {}) {
   if (said(/Live mode is ON/)) v(3, '"Live mode is ON" was sent');
 
   // 4: pause state = your last completed pause/resume, unless you were told why not
-  const pauseCmds = recs.filter((x) => x.kind === 'run' && ((x.type === 'typed' && (x.cmd === 'pause' || (x.cmd === 'resume' && !x.args))) || (x.type === 'tap' && /^pause:[01]$/.test(x.cmd))));
-  let expected = script.paused;
-  const doneAt = (x) => recs.find((y) => y.kind === 'ran' && y.u === x.u && y.pid === x.pid && y.at >= x.at)?.at;
-  const completed = pauseCmds.map((x) => ({ x, at: doneAt(x) })).filter((y) => y.at).sort((a, b) => a.at - b.at);
-  if (completed.length) {
-    const last = completed[completed.length - 1].x;
-    expected = last.type === 'tap' ? last.cmd === 'pause:1' : last.cmd === 'pause';
-  }
-  if (state && state.paused !== expected) {
-    const told = (state.paused && said(/to be safe buying is ⏸ paused/)) || said(/I restarted while running <code>\/(pause|resume)<\/code>/) || said(/I restarted while I was handling a button you tapped/);
-    if (!told) v(4, `buying ends ${state.paused ? 'paused' : 'on'}, but your last completed choice was ${expected ? 'pause' : 'resume'}, and no message says why`);
-  }
+  const r4 = rule4({ recs, state, sent, scriptPaused: script.paused });
+  if (r4) v(4, r4);
 
   // 5: nothing dropped silently
   const ran = new Set(recs.filter((x) => x.kind === 'run').map((x) => x.u));

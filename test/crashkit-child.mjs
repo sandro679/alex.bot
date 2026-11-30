@@ -46,7 +46,13 @@ const wrap = (name, kind) => {
 const origRunLogged = Telegram.prototype.runLogged;
 Telegram.prototype.runLogged = async function (update, info, fn) {
   rec({ kind: 'run', u: update.update_id, type: info.type, cmd: info.cmd, args: info.cmd === 'text' ? '' : (info.args ?? []).join(' '), risk: riskOf(info.type, info.cmd, info.args ?? []) });
-  const r = await origRunLogged.call(this, update, info, fn);
+  // 'handlerEnd': this exact update's command returned (before the command log marks it handled).
+  // Not written if the command threw, was never run, or the process died first.
+  const r = await origRunLogged.call(this, update, info, async () => {
+    const out = await fn();
+    rec({ kind: 'handlerEnd', u: update.update_id });
+    return out;
+  });
   rec({ kind: 'ran', u: update.update_id });
   return r;
 };

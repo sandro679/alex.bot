@@ -507,3 +507,22 @@ quarantine; live sell buttons are shown as locked. No new controls.
 **Not in R1.3:** R2 (saves, locks, writer check for all saves; the background save behaviour is
 unchanged), R3 (recovery itself; only "stop and preserve" is brought forward), R4 (live-sale safety,
 verification of purchases, the unlock), R-b.
+
+### Test kit: random crash test rule 4, completion-marker race (30 Nov)
+
+Found while verifying R1.3: seed 80 broke rule 4 ("buying ends paused, but your last completed choice
+was resume") 4 times in 200 runs on the new code **and** 4 in 200 on unchanged `95c8021`. Cause: the
+crash-kit child wrote its `ran` marker only after the bot's command log had already saved the command
+as handled; a kill in that 1–3 ms window made rule 4 treat a finished `/pause` as interrupted, while
+the bot (correctly) stayed paused and gave no "I restarted…" notice. The bot behaved correctly.
+
+- `test/crashkit-child.mjs`: new `handlerEnd` record with the exact Telegram update ID, written when
+  that update's command returns (not if it throws, never ran, or the process died first).
+- `test/randomcrash-kit.js`: `completedAt()` counts a command as finished when `ran` was seen (as
+  before), or when the same update's `handlerEnd` (same update, same process, after its `run`) exists
+  AND the bot's saved command log lists that update as handled. Records of another update or process
+  never count. Rule 4 moved into an exported `rule4()`; its assertion and accepted messages are
+  unchanged; no other rule changed.
+- `test/randomcrash-rule4.test.js`: 10 tests (C1–C6 completion cases, R1–R4 the whole rule).
+- Evidence: seed 80 × 200 with the fix: 0 failures on the new code and 0 on `95c8021` + the kit files
+  (was 4 and 4); the counter-check still catches 12 of 25, same seeds and rule counts.
