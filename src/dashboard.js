@@ -16,11 +16,13 @@ import { updateEnvFile } from './envfile.js';
 import { tripView, vsSummary } from './vs.js';
 import { startupNoticeStatus } from './startup.js';
 import { SWITCH_REFUSAL, SALE_REFUSAL, liveLocked, safetyStatus } from './wallet-identity.js';
+import { runSellAll, sellAllStatus, activeSellAll, busyText, describe } from './sell-all.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui');
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/sell-status.js': ['sell-status.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/icon.svg': ['icon.svg', 'image/svg+xml'],
   '/icon-192.png': ['icon-192.png', 'image/png'],
@@ -35,13 +37,14 @@ const SECURITY_HEADERS = {
 };
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, data = null) {
     super(message);
     this.status = status;
+    this.data = data;
   }
 }
-const fail = (message, status = 400) => {
-  throw new HttpError(status, message);
+const fail = (message, status = 400, data = null) => {
+  throw new HttpError(status, message, data);
 };
 
 function readJson(req) {
@@ -347,41 +350,74 @@ async function route(ctx, method, pathname, body) {
         fail(SALE_REFUSAL);
       }
       // L19 (R1.3): a single dashboard sale is bound to the exact position it was shown for (openedAt,
-      // and buyTx when given). "Sell all":
-      // - the dashboard's own "Sell all" and the panic button send no list: they sell every position
-      //   open on the server at this moment (as in 90fe41d), and the result counts against that;
-      // - an AI-prepared "Sell all" button sends the positions its answer showed: only those are sold,
-      //   and the result says how many newer positions (opened since that answer) were not included.
-      const bound = (c, p) => !!p && c?.openedAt != null && Number(c.openedAt) === p.openedAt && (c.buyTx === undefined || (c.buyTx ?? null) === (p.buyTx ?? null));
-      let list;
-      let skipped = 0;
-      let notIncluded = null;
-      if (body.mint === 'all') {
-        if (Array.isArray(body.positions)) {
-          const shown = body.positions;
-          list = shown.map((c) => t.book(mode)[c?.mint]).filter((p, i) => bound(shown[i], p));
-          skipped = shown.length - list.length;
-          notIncluded = t.positionsList(mode).filter((p) => !list.includes(p)).length;
-        } else list = t.positionsList(mode);
-      } else {
-        const p = t.book(mode)[body.mint] ?? fail('That position is already closed.');
-        if (body.openedAt == null) fail("This sell button isn't tied to one position (it's from before an update). Nothing was sold. Refresh the page and try again.");
-        if (!bound(body, p)) fail('That position is closed, and the coin was bought again since. Nothing was sold.');
-        list = [p];
-      }
-      const results = [];
-      for (const p of list) results.push(await t.sellPosition(mode, p.mint, 1, 'you sold it from the dashboard', { retries: 2 }));
-      const sold = results.filter(Boolean).length;
+      // and buyTx when given), checked again after any sale of the same coin has finished (`expect`).
+      // "Sell all" (the dashboard's own button, the panic button, an AI-prepared button) is one
+      // operation run by sell-all.js: one at a time per mode (shared with Telegram), positions fixed
+      // when it arrives, each checked again before and during its sale, and an exact report.
       const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-      let message;
-      if (body.mint === 'all' && notIncluded != null) {
-        message = `Sold ${sold} of the ${plural(body.positions.length, 'position', 'positions')} shown in that answer.`;
-        if (skipped) message += ` ${plural(skipped, 'was', 'were')} already closed or bought again since, so I left ${skipped === 1 ? 'it' : 'them'} alone.`;
-        message += ` Newer positions were not included: ${plural(notIncluded, 'position opened', 'positions opened')} after that answer ${notIncluded === 1 ? 'is' : 'are'} still open.`;
-      } else if (body.mint === 'all') {
-        message = list.length ? `Sold ${sold} of the ${plural(list.length, 'position', 'positions')} open.` : 'Nothing was open, so nothing was sold.';
+      if (body.mint === 'all') {
+        const shown = Array.isArray(body.positions) ? body.positions : null;
+        const coins = (shown ?? []).map((c) => ({
+          mint: String(c?.mint ?? ''),
+          ...(c?.symbol ? { symbol: String(c.symbol) } : {}),
+          openedAt: c?.openedAt != null ? Number(c.openedAt) : null,
+          ...(c?.buyTx !== undefined ? { buyTx: c.buyTx ?? null } : {}),
+        }));
+        const summarize = (report, op) => {
+          const sold = report.sold.length;
+          let first;
+          if (shown) {
+            const skipped = [...report.alreadyClosed, ...report.reopened].filter((x) => x.when === 'before confirmation').length;
+            const notIncluded = report.notIncluded.length;
+            first = `Sold ${sold} of the ${plural(shown.length, 'position', 'positions')} shown in that answer.`;
+            if (skipped) first += ` ${plural(skipped, 'was', 'were')} already closed or bought again since, so I left ${skipped === 1 ? 'it' : 'them'} alone.`;
+            first += ` Newer positions were not included: ${plural(notIncluded, 'position opened', 'positions opened')} after that answer ${notIncluded === 1 ? 'is' : 'are'} still open.`;
+          } else {
+            first = op.total ? `Sold ${sold} of the ${plural(op.total, 'position', 'positions')} open.` : 'Nothing was open, so nothing was sold.';
+          }
+          return describe(report, { first });
+        };
+        const run = await runSellAll({ t, mode, scope: shown ? 'bound' : 'open-now', coins, reason: 'you sold it from the dashboard', source: 'dashboard', requestId: body.requestId ?? null, summarize });
+        if (run.refused) fail(run.message);
+        if (run.busy) fail(busyText(run.active), 409, { inProgress: run.active });
+        const { op, report } = run;
+        const sold = report.sold.length;
+        const skipped = shown ? [...report.alreadyClosed, ...report.reopened].filter((x) => x.when === 'before confirmation').length : 0;
+        const message = op.message;
+        return {
+          id: op.id,
+          requestId: op.requestId,
+          state: op.state,
+          sold,
+          tried: op.total,
+          ...(skipped ? { skipped } : {}),
+          ...(shown ? { shown: shown.length, notIncluded: report.notIncluded.length } : {}),
+          message,
+          report,
+        };
       }
-      return { sold, tried: list.length, ...(skipped ? { skipped } : {}), ...(notIncluded != null ? { shown: body.positions.length, notIncluded } : {}), ...(message ? { message } : {}) };
+      const p = t.book(mode)[body.mint] ?? fail('That position is already closed.');
+      if (body.openedAt == null) fail("This sell button isn't tied to one position (it's from before an update). Nothing was sold. Refresh the page and try again.");
+      const bound = (c, q) => !!q && c?.openedAt != null && Number(c.openedAt) === q.openedAt && (c.buyTx === undefined || (c.buyTx ?? null) === (q.buyTx ?? null));
+      if (!bound(body, p)) fail('That position is closed, and the coin was bought again since. Nothing was sold.');
+      const expect = { openedAt: p.openedAt, ...(body.buyTx !== undefined ? { buyTx: body.buyTx ?? null } : {}) };
+      const res = await t.sellPosition(mode, p.mint, 1, 'you sold it from the dashboard', { retries: 2, expect });
+      if (res?.expectFailed === 'closed') fail('That position was closed by another sale while this one waited. Nothing was sold.');
+      if (res?.expectFailed === 'reopened') fail('That position is closed, and the coin was bought again since. Nothing was sold.');
+      return { sold: res ? 1 : 0, tried: 1 };
+    }
+    case '/api/sell-all/status': {
+      // The state of a "Sell all" operation, by the request ID the page sent (kept in the page's
+      // storage across a refresh), or the one running in a mode. Memory only: after a restart the bot
+      // doesn't know the request, and botStartedAt is different.
+      const bot = needBot();
+      const t = bot.trader;
+      const mode = MODES.includes(body.mode) ? body.mode : null;
+      return {
+        botStartedAt: bot.startedAt ?? null,
+        operation: body.requestId ? sellAllStatus(t, { requestId: body.requestId }) : null,
+        active: mode ? activeSellAll(t, mode) : null,
+      };
     }
     case '/api/pause':
       needBot();
@@ -499,7 +535,7 @@ export function createDashboardServer(ctx) {
       return send(200, fs.readFileSync(path.join(UI_DIR, file[0])), file[1]);
     } catch (e) {
       if (!(e instanceof HttpError)) ctx.log.error(`dashboard: ${e.stack || e.message}`);
-      return send(e.status ?? 400, { error: e.message });
+      return send(e.status ?? 400, { ...(e.data ?? {}), error: e.message });
     }
   });
   return server;

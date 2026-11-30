@@ -526,3 +526,54 @@ the bot (correctly) stayed paused and gave no "I restarted…" notice. The bot b
 - `test/randomcrash-rule4.test.js`: 10 tests (C1–C6 completion cases, R1–R4 the whole rule).
 - Evidence: seed 80 × 200 with the fix: 0 failures on the new code and 0 on `95c8021` + the kit files
   (was 4 and 4); the counter-check still catches 12 of 25, same seeds and rule counts.
+
+### R1.3: "Sell all" as one operation, and the after-wait check on sales you confirm (30 Nov)
+
+Decided with Alex on 30 Nov (design reviews B1–B5, outcomes, dashboard disconnects). Practice only;
+the global live lock and every live guard are unchanged (live "Sell all" is refused by the lock before
+any of this runs).
+
+- **One operation (`src/sell-all.js`)** for the dashboard's "Sell all", the panic button, the AI
+  "Sell all" (dashboard and Telegram), Telegram's "Sell all" question and `/sell all`.
+  - *One at a time per mode, shared by all of them.* A second request starts nothing and gets the
+    running operation (ID, where it came from, progress): HTTP 409 on the dashboard, a reply in
+    Telegram (the "Yes" button stays usable). In memory only: after a restart there is no lock and no
+    record (restart recovery is a separate, later design).
+  - *Fixed at confirmation* (when the request arrives, or when "Yes" is tapped): every position open
+    then, or the listed positions that still match then. Positions opened later are never part of it.
+  - *Checked twice:* right before each position's turn, and inside `sellPosition` after any sale of
+    the same coin has finished (`expect`, below). A closed position is `alreadyClosed`; one bought
+    again is `reopened` and the new position is never sold.
+  - *Outcomes:* `sold` (a recorded sale), `failed` (only a confirmed practice failure: the paper
+    sale's price request failed before anything was recorded, or nothing was left to sell), `unknown`
+    (anything not proven, including an error after a sale was recorded; every live failure would be
+    unknown until R4 defines proof), `alreadyClosed`, `reopened`, `notProcessed`, plus
+    `openedDuringSale` and `notIncluded` (bound lists). The first `unknown` stops the operation; nothing
+    is retried automatically.
+  - *Partial sales:* only recorded token amounts: `amountAtConfirmation`, `amountProcessed` and
+    `amountReducedSinceConfirmation`. Earlier sales of a position: "token amount not recorded" (the
+    original amount isn't stored; cost basis is not a token quantity, so nothing is derived from it).
+  - *Messages:* the first sentence is unchanged ("Sold X of the Y positions open.", or the AI
+    wording); more is added only when there is something to report.
+- **`sellPosition` `expect` option (`src/trader.js`):** `{ openedAt, buyTx }`, checked after the
+  wait for any in-flight sale of the coin; on a mismatch it sells nothing. Passed by every sale you
+  confirm (the runner, Telegram single sales: `s?`, `/sell N`, `/sell ADDRESS`, AI buttons; the
+  single dashboard sale). Automatic exits and copied sales pass none and are unchanged.
+- **Dashboard disconnects:** the operation keeps running when the browser goes away. Every page
+  "Sell all" carries a request ID saved in the browser's local storage before sending (it survives a
+  refresh, a closed tab or another tab; only a random ID and two times). After a dropped connection
+  or a reload the page asks `POST /api/sell-all/status` and shows one of: still running (progress),
+  the bot's final report, "the bot restarted, outcome unknown", or "can't reach the bot, outcome
+  unknown". It never says a sale finished without the bot's report. (`src/ui/sell-status.js`, served
+  as `/sell-status.js`.)
+- **Tests:** new `test/sell-all.test.js` (20 tests: binding before and during the wait, partial
+  amounts, every outcome, the shared lock, Telegram, single sales, disconnect, refresh, a real
+  SIGKILL restart via the new `test/dashboard-child.mjs`, a 40-second run with the server's request
+  limits lowered to 2 s, the page logic and storage). Requirement change: `live-lock` LK3 finds
+  `sellPosition` by name (`async sellPosition(`) instead of its full first line, so the new option
+  doesn't hide it; the assertion (the live-lock guard is its first statement) is unchanged. No other
+  existing test or assertion changed.
+- **Limits:** no restart recovery for a dashboard "Sell all" (Telegram's Stage C restart report is
+  unchanged); a practice sale finished just before a crash but not yet saved can reappear as open
+  (existing save behaviour, R2); the status request is a POST (the dashboard passes a body only to
+  POST requests).

@@ -635,11 +635,19 @@ export class CopyTrader extends EventEmitter {
    * `retries`: quick extra tries when a sell fails on a passing error (a busy Jupiter, a dropped
    * connection), used for copied sells and when you sell yourself. Only the last failure is reported.
    */
-  async sellPosition(mode, mint, fraction, reason, { traderSig = null, auto = false, retries = 0, kind = null, source = null } = {}) {
+  async sellPosition(mode, mint, fraction, reason, { traderSig = null, auto = false, retries = 0, kind = null, source = null, expect = null } = {}) {
     if (liveLocked(mode)) return this.blockLiveSale(mint, fraction, reason, { traderSig, auto, kind, source }); // R1.3 live lock
     const key = `${mode}:${mint}`;
     while (this.inFlight.has(key)) await this.inFlight.get(key).catch(() => {});
     const pos = this.book(mode)[mint];
+    // L19 (R1.3): a sale you confirmed (`expect` = the position's openedAt and buyTx) is checked again
+    // here, after any sale of the same coin has finished: a position that closed, or that was bought
+    // again since, is never sold. It sells nothing and says why. Automatic exits pass no `expect`.
+    if (expect) {
+      if (!pos) return { expectFailed: 'closed' };
+      if (pos.openedAt !== expect.openedAt || (expect.buyTx !== undefined && (pos.buyTx ?? null) !== (expect.buyTx ?? null))) return { expectFailed: 'reopened' };
+      expect.amount = pos.amount; // exactly what this sale is about to process (for the report)
+    }
     if (!pos) return null;
     const attempt = async () => {
       for (let i = 0; ; i++) {

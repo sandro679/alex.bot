@@ -46,6 +46,16 @@ function body(src, signature) {
   return rest.slice(0, end);
 }
 const firstStatement = (b) => b.split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('//'));
+/**
+ * The body of a method found by its name (e.g. "async sellPosition("), whatever its parameters are:
+ * exactly one definition must exist, and its line must open the body.
+ */
+function bodyByName(src, start) {
+  const defs = src.split('\n').filter((l) => l.startsWith(`  ${start}`));
+  assert.equal(defs.length, 1, `exactly one definition of ${start}`);
+  assert.ok(defs[0].trimEnd().endsWith('{'), `${start}: the definition line opens the body`);
+  return body(src, defs[0]);
+}
 
 // ---------------------------------------------------------------- LK3: the guards, by reading the code
 
@@ -61,7 +71,8 @@ test('LK3: the live lock is a constant, and each guard is the first statement of
   const t = read('src/trader.js');
   assert.equal(firstStatement(body(t, 'async copyBuy(owner, ev, signature, receivedAt) {')), "if (liveLocked(this.mode)) return this.refuseLive('buy', ev.mint); // R1.3 live lock");
   assert.equal(firstStatement(body(t, 'async doBuy(mode, owner, ev, signature, receivedAt, s) {')), "if (liveLocked(mode)) return this.refuseLive('buy', ev.mint); // R1.3 live lock: before any side effect");
-  assert.match(firstStatement(body(t, 'async sellPosition(mode, mint, fraction, reason, { traderSig = null, auto = false, retries = 0, kind = null, source = null } = {}) {')), /^if \(liveLocked\(mode\)\) return this\.blockLiveSale\(/);
+  // Found by name, so new options don't hide it (30 Nov: `expect` was added); the assertion is unchanged.
+  assert.match(firstStatement(bodyByName(t, 'async sellPosition(')), /^if \(liveLocked\(mode\)\) return this\.blockLiveSale\(/);
   assert.equal(firstStatement(body(t, 'async doSell(mode, pos, fraction, reason, traderSig, auto = false, quietFail = false) {')), 'if (liveLocked(mode)) {');
   assert.match(firstStatement(body(t, "async liveSwap(inputMint, outputMint, amount, { attempts = 1, since = null, maxAgeMs = Infinity, firstOrder = null } = {}) {")), /^if \(LIVE_LOCK\) throw /);
   assert.match(firstStatement(body(t, 'setMode(mode) {')), /^const refused = liveSwitchRefusal\(mode\);/);

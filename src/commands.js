@@ -8,6 +8,7 @@ import { MODES } from './trader.js';
 import { teamText } from './team.js';
 import { tripView, vsSummary, vsSentence } from './vs.js';
 import { LIVE_LOCK, SWITCH_REFUSAL, SALE_REFUSAL, liveLocked, useAlertButton, alertButton, safetyStatus, holdText } from './wallet-identity.js';
+import { runSellAll, busyText, describe, label } from './sell-all.js';
 
 const MAX_WALLETS = 25;
 const btn = (text, data) => ({ text, callback_data: data });
@@ -230,7 +231,7 @@ export class Commands {
             break;
           }
           c.usedAt = t.now(); // saved together with the coin addresses, before any sale begins
-          const res = await this.sellCoins(c.mode, c.coins, c.all ? 'you sold everything from Telegram' : 'you sold it from Telegram');
+          const res = await this.sellCoins(c.mode, c.coins, c.all ? 'you sold everything from Telegram' : 'you sold it from Telegram', { all: !!c.all, scope: 'bound' });
           if (res.refused) delete c.usedAt; // nothing was saved and nothing sold: the button may be tried again
           if (c.where === 'l') await edit(this.positionsView());
           break;
@@ -670,7 +671,7 @@ export class Commands {
     const list = t.positionsList(mode);
     if (!list.length) return this.reply(`No open ${mode} positions to sell.`);
     const arg = (args[0] ?? '').toLowerCase();
-    if (arg === 'all') return this.sellCoins(mode, list.map(coinOf), 'you sold it with /sell');
+    if (arg === 'all') return this.sellCoins(mode, list.map(coinOf), 'you sold it with /sell', { all: true, scope: 'open-now' });
     if (/^\d+$/.test(arg)) {
       const n = Number(arg);
       const shown = this.logData().shown?.[mode];
@@ -952,38 +953,84 @@ export class Commands {
    * record. If that save fails, nothing is sold. A coin that is already closed is reported, and no
    * other coin is ever sold in its place.
    */
-  async sellCoins(mode, coins, reason) {
+  /**
+   * Sells the given coins' positions. `all` ("Sell all": the question's list, or /sell all) runs as
+   * one operation through sell-all.js: one at a time per mode, shared with the dashboard. Every sale is
+   * bound to the exact position (openedAt, buyTx) and checked again after any sale of the same coin
+   * has finished; a position that closed or was bought again is never sold.
+   */
+  async sellCoins(mode, coins, reason, { all = false, scope = 'bound' } = {}) {
     const t = this.trader;
     if (liveLocked(mode)) {
       await this.refuseLiveSale(coins.map((c) => c.mint), 'telegram');
       return { refused: true, locked: true };
     }
-    try {
-      if (!this.tg.cmdLog?.annotate({ sale: { mode, coins } })) t.store.saveNow();
-    } catch (e) {
-      this.log.error(`could not save before selling: ${e.message}`);
-      await this.reply(`⚠️ I couldn't save to disk, so I didn't sell ${coinNames(coins)}. Nothing was sold.\nCheck that the disk isn't full, then try again.`);
-      return { refused: true };
+    const saveFirst = async () => {
+      try {
+        if (!this.tg.cmdLog?.annotate({ sale: { mode, coins } })) t.store.saveNow();
+        return true;
+      } catch (e) {
+        this.log.error(`could not save before selling: ${e.message}`);
+        await this.reply(`⚠️ I couldn't save to disk, so I didn't sell ${coinNames(coins)}. Nothing was sold.\nCheck that the disk isn't full, then try again.`);
+        return false;
+      }
+    };
+    const reopenedText = (xs) => `ℹ️ ${coinNames(xs)}: the position this was for is closed, and the coin was bought again since. I didn't sell the new position${xs.length === 1 ? '' : 's'}.`;
+    const closedText = (xs) => `ℹ️ ${coinNames(xs)} ${xs.length === 1 ? 'was' : 'were'} already sold, so I didn't sell ${xs.length === 1 ? 'it' : 'them'} again. Nothing else was sold.`;
+    if (all) {
+      const strict = coins.map((c) => ({ ...c, buyTx: c.buyTx ?? null })); // like samePosition: no buyTx means none
+      const run = await runSellAll({
+        t,
+        mode,
+        scope,
+        coins: strict,
+        reason,
+        source: 'telegram',
+        beforeStart: saveFirst,
+        onConfirmed: async ({ included, report }) => {
+          if (included.length) await this.reply(`⏳ Selling ${included.length === 1 ? coinName(included[0]) : `${included.length} positions`}…`);
+          if (report.reopened.length) await this.reply(reopenedText(report.reopened));
+        },
+      });
+      if (run.busy) {
+        await this.reply(`⏳ ${esc(busyText(run.active))}`);
+        return { refused: true, busy: true };
+      }
+      if (run.refused || run.op.state === 'not-started') return { refused: true };
+      const { report } = run;
+      const reopenedLater = report.reopened.filter((x) => x.when !== 'before confirmation');
+      if (reopenedLater.length) await this.reply(reopenedText(reopenedLater));
+      if (report.alreadyClosed.length) await this.reply(closedText(report.alreadyClosed));
+      const extra = [describe(report, { closedReopened: false })];
+      if (scope === 'bound' && report.notIncluded.length) {
+        const n = report.notIncluded.length;
+        extra.push(`Not included (opened after the question): ${report.notIncluded.map(label).join(', ')}. ${n === 1 ? 'It is' : 'They are'} still open.`);
+      }
+      const text = extra.filter(Boolean).join(' ');
+      if (text) await this.reply(`ℹ️ ${esc(text)}`);
+      return { op: run.op, report, sold: report.sold, alreadyClosed: report.alreadyClosed, reopened: report.reopened, notSold: [...report.failed, ...report.unknown, ...report.notProcessed] };
     }
+    if (!(await saveFirst())) return { refused: true };
     const open = coins.filter((c) => samePosition(c, t.book(mode)[c.mint]));
     const gone = coins.filter((c) => !t.book(mode)[c.mint]);
     const reopened = coins.filter((c) => t.book(mode)[c.mint] && !samePosition(c, t.book(mode)[c.mint])); // L19
     if (open.length) await this.reply(`⏳ Selling ${open.length === 1 ? coinName(open[0]) : `${open.length} positions`}…`);
     const result = { sold: [], alreadyClosed: [...gone], notSold: [], reopened };
-    if (reopened.length) {
-      const n = reopened.length;
-      await this.reply(`ℹ️ ${coinNames(reopened)}: the position this was for is closed, and the coin was bought again since. I didn't sell the new position${n === 1 ? '' : 's'}.`);
-    }
+    if (reopened.length) await this.reply(reopenedText(reopened));
+    const reopenedLater = [];
     for (const c of open) {
-      const r = await t.sellPosition(mode, c.mint, 1, reason, { retries: 2 });
-      if (r) result.sold.push(c);
+      const r = await t.sellPosition(mode, c.mint, 1, reason, { retries: 2, expect: { openedAt: c.openedAt, buyTx: c.buyTx ?? null } });
+      if (r?.expectFailed === 'reopened') reopenedLater.push(c); // bought again while this sale waited (L19)
+      else if (r?.expectFailed === 'closed') result.alreadyClosed.push(c);
+      else if (r) result.sold.push(c);
       else if (!t.book(mode)[c.mint]) result.alreadyClosed.push(c); // something else sold it first
       else result.notSold.push(c);
     }
-    if (result.alreadyClosed.length) {
-      const n = result.alreadyClosed.length;
-      await this.reply(`ℹ️ ${coinNames(result.alreadyClosed)} ${n === 1 ? 'was' : 'were'} already sold, so I didn't sell ${n === 1 ? 'it' : 'them'} again. Nothing else was sold.`);
+    if (reopenedLater.length) {
+      result.reopened.push(...reopenedLater);
+      await this.reply(reopenedText(reopenedLater));
     }
+    if (result.alreadyClosed.length) await this.reply(closedText(result.alreadyClosed));
     return result;
   }
 

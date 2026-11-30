@@ -2,6 +2,8 @@
 // Sidebar = the bot and the wallets it copies; middle = the conversation (with live trade cards);
 // right = the bot's "desk" (positions, wallets, settings, money).
 
+import { newRequestId, saveEntry, loadEntry, clearEntry, decide, TEXT as SELL_TEXT, MODES as SELL_MODES } from './sell-status.js';
+
 const $ = (sel) => document.querySelector(sel);
 
 /** Builds elements safely: text is never parsed as HTML. */
@@ -28,7 +30,23 @@ const para = (...c) => h('p', {}, ...c);
 const code = (t) => h('code', {}, t);
 const ol = (items) => h('ol', {}, items.map((i) => h('li', {}, i)));
 
+// R1.3 (30 Nov): every "Sell all" the page sends (its own button, the panic button, an AI-prepared
+// button) gets a request ID that is remembered in the browser before it is sent, so after a dropped
+// connection or a refresh the page can ask the bot what became of it (sell-status.js).
+const sellStore = () => {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+};
+
 async function api(path, body) {
+  const sellAll = path === '/api/sell' && body?.mint === 'all' && SELL_MODES.includes(body.mode);
+  if (sellAll) {
+    body = { ...body, requestId: newRequestId() };
+    saveEntry(sellStore(), body.mode, { requestId: body.requestId, mode: body.mode, sentAt: Date.now(), botStartedAt: S?.dash?.startedAt ?? null });
+  }
   let res;
   try {
     res = await fetch(path, {
@@ -37,11 +55,58 @@ async function api(path, body) {
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch {
+    if (sellAll) {
+      followSellAll(body.mode);
+      throw new Error(SELL_TEXT.lost);
+    }
     throw new Error("Couldn't reach Alex Bot's engine (the connection dropped). Is the black Alex Bot window still open? Try again.");
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Error ${res.status}`);
+  if (!res.ok) {
+    if (sellAll) {
+      // Another "Sell all" is running: follow that one instead.
+      const other = data.inProgress;
+      if (other?.requestId) {
+        saveEntry(sellStore(), body.mode, { requestId: other.requestId, mode: body.mode, sentAt: Date.now(), botStartedAt: S?.dash?.startedAt ?? null });
+        followSellAll(body.mode);
+      } else clearEntry(sellStore(), body.mode);
+    }
+    throw Object.assign(new Error(data.error || `Error ${res.status}`), { status: res.status, data });
+  }
+  if (sellAll) clearEntry(sellStore(), body.mode);
   return data;
+}
+
+/** Asks the bot about a remembered "Sell all" until there is an answer to show (see sell-status.js). */
+const sellFollow = {};
+async function followSellAll(mode) {
+  if (sellFollow[mode]) return;
+  sellFollow[mode] = true;
+  let shown = null;
+  try {
+    for (;;) {
+      const entry = loadEntry(sellStore(), mode);
+      if (!entry) return;
+      let answer = null;
+      try {
+        const res = await fetch('/api/sell-all/status', { method: 'POST', headers: { 'X-Alex-Bot': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ requestId: entry.requestId, mode }) });
+        if (res.ok) answer = await res.json();
+      } catch {
+        answer = null;
+      }
+      const d = decide(entry, answer);
+      if (d.kind !== shown || d.kind === 'running') toast(d.kind === 'done' ? `${d.message} Details in Telegram.` : d.message, d.kind === 'done' || d.kind === 'running' ? 'ok' : 'err');
+      shown = d.kind;
+      if (!d.keep) {
+        clearEntry(sellStore(), mode);
+        refresh();
+        return;
+      }
+      await new Promise((r) => setTimeout(r, d.kind === 'unreachable' ? 5000 : 3000));
+    }
+  } finally {
+    sellFollow[mode] = false;
+  }
 }
 
 const fmt = {
@@ -1798,6 +1863,11 @@ $('#input').addEventListener('keydown', (e) => {
   }
 });
 
-refresh().then(refreshValues);
+refresh()
+  .then(() => {
+    // A "Sell all" sent before this page was (re)loaded: show what became of it.
+    for (const m of SELL_MODES) if (loadEntry(sellStore(), m)) followSellAll(m);
+  })
+  .then(refreshValues);
 setInterval(refresh, 2500);
 setInterval(refreshValues, 30_000);
