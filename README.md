@@ -199,10 +199,20 @@ dashboard say so, and the live coins are kept exactly as saved. Put the original
 and restart. Never send that file to anyone.
 
 **Damaged saved data:** if `data/state.json` can't be read, or is missing while backups or older copies
-exist, Alex Bot stops safely: it trades nothing (practice or live) and changes or deletes nothing. To
-continue, copy a backup from `data/backups/` to `data/state.json` by hand and start again. If only some
-saved live coins are damaged, the exact original file is kept in `data/preserved/` (and inside
-`state.json`), the damaged entries are set aside, and practice continues.
+exist, Alex Bot stops safely: nothing is traded, and nothing is deleted. The damaged file is copied to
+`data/preserved/` (checked byte for byte). Open the dashboard: it lists the backups and older copies
+with what each holds; choose one to restore (or copy one to `data/state.json` by hand). After a
+restore, **all trading stays stopped** (no buys, no automatic exits, no sales) until you review the
+restored positions on the dashboard (they are shown next to the wallet's actual balances, read only)
+and tap *Finish review*. If only some saved live coins are damaged, the exact original file is kept in
+`data/preserved/` (and inside `state.json`), the damaged entries are set aside, and practice continues.
+
+**One copy at a time:** Alex Bot refuses to start if another copy already uses the same data folder,
+or (on the same computer) the same bot wallet; it says why on the dashboard and changes nothing. If
+saving to disk fails, it tells you, stops copying new buys (sells and exits continue) and keeps
+trying; when saving works again, buys resume. If another program changes `data/state.json` while the
+bot runs, it doesn't overwrite it and stops all trading until you restart. These checks don't cover
+other computers or v4.7.0: **never run two copies with the same wallet or Telegram bot.**
 
 ---
 

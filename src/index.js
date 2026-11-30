@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadConfig, validateConfig } from './config.js';
+import { loadConfig, validateConfig, VERSION } from './config.js';
 import { Store } from './store.js';
 import { loadOrCreateKeypair } from './wallet.js';
 import { Rpc } from './rpc.js';
@@ -19,6 +19,8 @@ import { createToolbox } from './assistant-tools.js';
 import { forcePracticeMode, startupFacts, queueStartupNotice, addStartupWarning, takeDroppedWarning, takeQuietSummary, STARTUP_QUIET_MS } from './startup.js';
 import { classifyIdentity, readMarkerFile, appendMarkers, IdentityDiagnostics, holdText, findMalformedLive, quarantineMalformed, embeddedMatches } from './wallet-identity.js';
 import { preserveOriginal } from './preserve.js';
+import { acquireFolderLock, acquireWalletLock } from './instance-lock.js';
+import { pendingReview } from './recovery.js';
 
 /** R1.3: the bot stopped without changing anything (see Store.enterSafeStop). */
 export class SafeStopError extends Error {
@@ -33,8 +35,8 @@ function safeStopText(s) {
   const head = '⛔ <b>Alex Bot stopped safely.</b> Nothing is traded (practice or live).';
   if (s.reason === 'state-changed') return `${head}\n<code>state.json</code> was changed by another program while Alex Bot was starting (two copies running?). Nothing was overwritten. Close the other copy, then start again.`;
   if (s.reason === 'preserve-failed') return `${head}\nSome saved live positions are damaged, and I couldn't keep an exact copy of the saved state (${esc(s.detail)}), so I changed nothing. Check that the disk isn't full or read-only, then start again.`;
-  if (s.reason === 'missing') return `${head}\n<code>state.json</code> is missing, but files that may hold your positions exist. Nothing was changed or deleted. Restore a backup by hand (copy it to data/state.json), or wait for the recovery update.`;
-  return `${head}\nSaved state can't be read (${esc(s.detail)}). Nothing was changed or deleted. Restore a backup by hand, or wait for the recovery update.`;
+  if (s.reason === 'missing') return `${head}\n<code>state.json</code> is missing, but files that may hold your positions exist. Nothing was changed or deleted. Open the dashboard to choose a backup to restore (or copy one to data/state.json by hand).`;
+  return `${head}\nSaved state can't be read (${esc(s.detail)}). Nothing was deleted. Open the dashboard to choose a backup to restore (or restore one by hand).`;
 }
 
 /** Tells the owner (best effort, sent directly: nothing may be written), then stops. */
@@ -73,7 +75,24 @@ export function makeLogger({ file = null } = {}) {
 }
 
 export async function startBot(config, { log = makeLogger() } = {}) {
+  // R2: one copy per data folder (OS-held slot + data/alex-bot.lock), taken before anything is read
+  // or written. A refusal (LockRefusedError) changes nothing.
+  const locks = { folder: await acquireFolderLock(config.dataDir, { version: VERSION, log }), wallet: null };
+  try {
+    return await startLocked(config, { log, locks });
+  } catch (e) {
+    // Not started (or safe stop, which writes nothing): the folder and the wallet are free again.
+    await locks.wallet?.release().catch(() => {});
+    await locks.folder.release().catch(() => {});
+    throw e;
+  }
+}
+
+async function startLocked(config, { log, locks }) {
   const store = new Store(path.join(config.dataDir, 'state.json'), { log });
+  // R3: a restored state waits for your review: all trading stays stopped (store.tradingStop).
+  const review = store.safeStop ? null : pendingReview(config.dataDir);
+  if (review) store.recoveryReview = review;
   // R1.3 (S1, S2, S4): saved state that can't be trusted: stop, changing nothing.
   if (store.safeStop) return safeStop(config, store, log);
   // R1.3 (S5): damaged live entries. First an exact, verified copy of the original file (W1), then
@@ -102,6 +121,8 @@ export async function startBot(config, { log = makeLogger() } = {}) {
   if (unrecognizedMode) log.warn(`The saved mode was not readable (${unrecognizedMode}); started in practice mode`);
   const { keypair, created } = loadOrCreateKeypair(config.walletFile);
   if (created) log.info(`Created a new bot wallet: ${keypair.address} (saved in ${config.walletFile})`);
+  // R2: one copy per bot wallet on this computer (even from another folder), before anything is saved.
+  locks.wallet = await acquireWalletLock(keypair.address);
 
   // R1.3: the wallet-identity check, before anything can trade. A hold is status and marking only (the
   // safety lock already refuses all live trading). Every live position present during a hold gets a
@@ -166,7 +187,19 @@ export async function startBot(config, { log = makeLogger() } = {}) {
     tg.send(`⚠️ The live feed could not subscribe: ${esc(error?.message)}\n${hint}`);
   });
 
-  const bot = { store, trader, stream, tg, keypair, ai: null, startedAt: Date.now() };
+  const bot = { store, trader, stream, tg, keypair, rpc, ai: null, startedAt: Date.now() };
+  // R2: saving problems are reported, never a crash. While saving fails, no new buys (sells and exits
+  // continue); when it works again, buys resume. If another program changes state.json, nothing is
+  // overwritten and all trading stops until a restart.
+  store.onSaveFailure = (f) => {
+    tg.send(`⚠️ <b>I can't save to disk</b> (${esc(f.error)}).\nUntil saving works again I'm <b>not copying new buys</b>; sells and exits continue. I keep trying by myself. Check that the disk isn't full.`).catch(() => {});
+  };
+  store.onSaveRecovered = (f) => {
+    tg.send(`✅ Saving to disk works again (after ${f.count} failed attempt${f.count === 1 ? '' : 's'}). Copying buys again.`).catch(() => {});
+  };
+  store.onWriterConflict = (c) => {
+    tg.send(`⛔ <b>${esc(c.detail)}</b> while I was running (another copy of Alex Bot, or another program?).\nI did <b>not</b> overwrite it, and I've <b>stopped all trading</b>: no buys and no sells. Close the other program or copy, then restart Alex Bot.`).catch(() => {});
+  };
   const commands = new Commands({ trader, tg, keypair, rpc, stream, log, getAi: () => bot.ai, getBot: () => bot });
   bot.commands = commands;
   const toolbox = createToolbox({ trader, keypair, stream, commands, dataDir: config.dataDir, getBot: () => bot });
@@ -201,6 +234,8 @@ export async function startBot(config, { log = makeLogger() } = {}) {
   const noticeOpts = { now: tg.cmdLog.now(), markup: MAIN_KEYBOARD, protections: protectionsLine(trader.settings()), timezone: config.timezone };
   const tgData = tg.cmdLog.data;
   const warnings = [...store.loadWarnings, ...identityWarnings];
+  // Plain text: startup warnings are escaped when the notice is built.
+  if (review) warnings.push(`♻️ The saved state was restored from ${review.restoredFrom ?? 'a backup (the review record is unreadable)'}. ALL TRADING IS STOPPED until you finish the review on the dashboard: positions are not managed meanwhile (no stop-loss, no copied sells, no sales).`);
   const dropped = takeDroppedWarning(tgData, noticeOpts);
   if (dropped) warnings.push(dropped);
   const facts = startupFacts({ data: store.data, previousMode, unrecognizedMode, settings: trader.settings(), createdWallet: created ? keypair.address : null, warnings, hold: identity.hold });
@@ -272,7 +307,14 @@ export async function startBot(config, { log = makeLogger() } = {}) {
     stream.stop();
     trader.stop();
     tg.stop();
-    store.saveNow();
+    try {
+      store.saveNow();
+    } catch (e) {
+      log.error(`Could not save while stopping: ${e.message}`);
+    }
+    store.close(); // L20: a stopped copy never writes again
+    await locks.wallet?.release();
+    await locks.folder.release();
   };
   bot.stop = stop;
   return bot;
@@ -307,6 +349,11 @@ async function main() {
   try {
     bot = await startBot(config, { log });
   } catch (e) {
+    if (e.lockRefused) {
+      // R2: another copy holds this folder or wallet: say why and exit, changing nothing.
+      log.error(e.message);
+      process.exit(1);
+    }
     if (!e.safeStop) throw e;
     // R1.3 safe stop: stay up doing nothing (no restart loop on a server), changing nothing.
     log.error(e.message);

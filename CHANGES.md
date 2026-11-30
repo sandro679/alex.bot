@@ -587,3 +587,77 @@ that resets a refused tunnel at once crashes the process running the trap. Pre-e
 `2636cb8`; a timing race, reproduced 200 of 200 times with a client that resets right after the
 `CONNECT`. Fix: the refused socket ignores its own errors; every tunnel is still recorded and refused.
 Regression test in `tools/security/test/security.test.mjs` (fails without the fix).
+
+### R2: saves, one copy per folder and per wallet, the writer check, L20 (accepted design, 26 Nov)
+
+Practice only; the global live lock and every live guard are unchanged.
+
+- **Saves (L2, `src/store.js`).** Saves stay synchronous. A change counter: "unsaved" clears only after a
+  save that started after the latest change. A save requested during a save runs once afterwards
+  (nested-save guard). `saveSeq` is stored in `state.json` and grows by one per successful save. A
+  failing background save no longer ends the process: it is recorded, reported once in Telegram
+  ("I can't save to disk"), and retried (5 s, growing to 60 s). **While saving fails, no new buys;
+  sells and exits continue.** When a save works again: reported, and buys resume.
+- **Writer check.** Before every save, `state.json` must still be exactly what this copy last wrote
+  (or read at start: SHA-256 and size). Changed, created or deleted by another program: nothing is
+  overwritten, you are told, and **all trading stops** (no buys, no sells) until a restart. Detection
+  only, after the fact: not a substitute for the coexistence rule.
+- **One copy per data folder (`src/instance-lock.js`).** An OS-held slot per folder (Windows: named
+  pipe `\\.\pipe\alexbot-folder-…`; Linux: abstract socket), named from the folder's real path, plus
+  `data/alex-bot.lock` (computer, PID, start identity, boot, token, slot, version), created
+  atomically (hard link; exclusive create where hard links aren't supported). A lock file is stale
+  only when it was written on this computer, its slot is gone ("doesn't exist" / "refused" only), we
+  hold our own slot, and on Linux its PID isn't running with the recorded start identity and boot. A
+  blank or unreadable lock file: refuse to start, file kept. Taken before anything is read or written;
+  released on stop (the file is removed only if it is still ours); a refused start changes nothing.
+- **One copy per bot wallet on this computer.** A second OS-held slot named from a hash of the wallet's
+  public address: two v4.8.0 copies can't use the same wallet, even from different folders.
+  **Limits:** no protection across computers; v4.7.0 doesn't know these locks; not a cross-machine lock.
+  The coexistence rule stays mandatory.
+- **L20.** `Telegram.stop()` abandons the waiting poll (abort), runs nothing it returns, and stops
+  mid-batch (the rest is delivered again at the next start). After `stop()` the store writes nothing.
+- **App / command line.** A refused start shows its reason on the dashboard (no bot, nothing changed);
+  the command-line start prints it and exits.
+- **Tests:** `test/r2-saves.test.js` (S1–S5 saves and failures, W1–W4 writer check, L20 store and
+  Telegram, K12 app), `test/instance-lock.test.js` (K1–K11, including a SIGKILL-stale lock and a
+  15-round two-process race), helper `test/lock-child.mjs`.
+- **Deliberate test changes (follow the accepted design, not weakened):**
+  - `telegram-crash` "the disk breaks once the sale has started" expected v4.7.0's behaviour (a
+    failed background save stops the bot). R2 changes that by design: the bot keeps running, tells
+    you, stops new buys and keeps retrying. The test now checks that, and keeps every safety check of
+    the old test: the sale ran once, a kill and restart don't repeat it, COIN2 is untouched, the
+    report says COIN1 is still open.
+  - The crash kit's disk fault moved from replacing `Store.saveNow` to the disk itself (opening a
+    save's temp file under the test folder fails with ENOSPC), so failed saves go through the bot's
+    real failure handling. All 29 Telegram crash tests and the random crash scenarios pass with it.
+  - The long test's restart phase saved the stopped copy itself and then switched its saves off (the
+    L20 workaround). With L20 fixed, a stopped copy refuses to save, so the test now checks exactly
+    that, and compares the restarted copy with what the stopped copy actually saved on disk.
+- **Windows:** named-pipe behaviour is covered here by unit tests only; the lock race on real Windows
+  is part of the Windows test run on Alex's PC (release gate: lock races on Windows and Linux).
+
+### R3: recovering a damaged or missing state.json (accepted design, 26 Nov)
+
+Builds on R1.3's safe stop ("stop and preserve"); practice only; the live lock is unchanged.
+
+- **Copy, never rename (`src/recovery.js`).** On a safe stop for an unreadable, missing (with recoverable
+  files) or badly structured `state.json`, the damaged file is copied to `data/preserved/` and checked
+  byte for byte (R1.3's `preserveOriginal`). If that copy fails, recovery is **read only**: candidates are
+  listed, nothing can be restored from the dashboard. A missing `state.json` with backups or older copies
+  is recovery, never a fresh start. Other safe stops (another program changed the file, a failed copy
+  of damaged live entries) are not recovered here.
+- **Candidates, read only:** daily backups, `.broken` copies, temp files and preserved copies, each
+  checked (valid JSON and structure) with what it holds (positions per mode, wallets, last trade).
+- **Restore (dashboard, asks first):** the chosen file's exact bytes become `state.json`, only if the
+  candidate is still exactly what was shown (SHA-256) and `state.json` is still exactly what recovery
+  found; then read back. A refused or failed restore changes nothing. Recovery writes (the copy and the
+  restore) happen while holding the folder lock (R2).
+- **Review:** after a restore, `data/recovery-review.json` keeps **all trading stopped** (no buys, no
+  automatic exits, no manual sales: Telegram and dashboard refuse up front) across restarts, and you
+  are told positions are not managed meanwhile. The dashboard shows each restored position next to the
+  wallet's **actual balance read from the chain** (read only; practice positions are marked as paper);
+  *Finish review* (asks first) resumes trading and keeps the marker as a dated record. An unreadable
+  marker still counts as a pending review. No daily backups or pruning during recovery or review.
+- **Tests:** `test/recovery.test.js` (RC1–RC9: listing read only, the verified copy, exact-byte
+  restore, five refused restores that change nothing, the app flow with a restart during review, a
+  missing file, read-only recovery, an unreadable marker).

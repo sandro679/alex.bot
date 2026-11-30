@@ -311,7 +311,11 @@ test('if the bot cannot save when your Yes tap arrives: refused with a message, 
   );
 });
 
-test('the disk breaks once the sale has started: the bot stops (as in v4.7.0); after the restart it is not sold again and the report names COIN1', async () => {
+// R2 (accepted design, deliberate change): a failed background save no longer stops the bot as in
+// v4.7.0. It tells you, stops copying new buys, keeps the sale going and keeps retrying. The safety
+// checks of the old test stay: the sale runs once, it is not repeated after a restart (the disk
+// never recorded it, so the report still says COIN1 is open), and COIN2 is untouched.
+test('the disk breaks once the sale has started: the bot keeps running and tells you (R2); after a kill and restart it is not sold again and the report names COIN1', async () => {
   await withWorld(
     { positions: 2, failSavesAtSell: true },
     async (k) => {
@@ -319,14 +323,18 @@ test('the disk breaks once the sale has started: the bot stops (as in v4.7.0); a
       const { ask, yes } = await askSell(k);
       await sleep(400);
       k.world.tap(yes, ask.id);
-      await waitFor(() => !k.alive(), { what: 'the bot stops on the failed background save', timeoutMs: 10_000 });
+      await waitFor(() => k.sent(/I can't save to disk/).length, { what: 'the save-failure notice', timeoutMs: 10_000 });
+      assert.ok(k.sent(/not copying new buys/).length, 'buys stop; sells and exits continue');
+      await sleep(800);
+      assert.ok(k.alive(), 'the bot keeps running (R2)');
+      assert.deepEqual(sellTaps(k), [1], 'the sale ran once');
+      await k.kill(); // the disk is still broken: nothing about the sale reached it
       await k.start(); // the disk works again
       await sleep(SETTLE);
       assert.deepEqual(sellTaps(k), [1], 'not run again');
       assert.ok(k.openCoins().includes('COIN2'), 'COIN2 untouched');
       assert.ok(reported(k, 'COIN1', 'still open'), 'the sale was never saved, so COIN1 is still open on disk');
     },
-    { expectCrash: /test fault: disk write failed/ },
   );
 });
 

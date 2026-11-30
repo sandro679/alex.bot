@@ -162,12 +162,12 @@ export class Telegram {
     this.onCommand = null;
   }
 
-  async api(method, body = {}, timeoutMs = 15_000) {
+  async api(method, body = {}, timeoutMs = 15_000, { signal = null } = {}) {
     const res = await netFetch('Telegram', `${this.apiBase}/bot${this.token}/${method}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
     });
     const json = await res.json().catch(() => ({}));
     if (!json.ok) {
@@ -255,6 +255,8 @@ export class Telegram {
 
   stop() {
     this.running = false;
+    // L20 (R2): abandon the poll that is waiting; whatever it would return is ignored (see loop).
+    this.pollAbort?.abort();
   }
 
   async loop() {
@@ -263,7 +265,10 @@ export class Telegram {
         // The first call (timeout 0) only collects what piled up while the bot was off (and the next
         // ones too, while they come back full).
         const backlog = !this.polledOnce || Boolean(this.backlogContinues);
-        const updates = await this.api('getUpdates', { offset: this.offset, timeout: backlog ? 0 : 50, allowed_updates: ['message', 'callback_query'] }, 65_000);
+        this.pollAbort = new AbortController();
+        const updates = await this.api('getUpdates', { offset: this.offset, timeout: backlog ? 0 : 50, allowed_updates: ['message', 'callback_query'] }, 65_000, { signal: this.pollAbort.signal });
+        // L20 (R2): stopped while this poll was waiting: run nothing from it.
+        if (!this.running) break;
         this.lastPollOkAt = Date.now();
         this.lastPollError = null;
         // Two copies of Alex Bot fight over the same Telegram bot ("409 Conflict"). Once 90 s pass
@@ -282,6 +287,7 @@ export class Telegram {
         }
         let skippedTaps = 0;
         for (const u of updates) {
+          if (!this.running) break; // L20: stopped mid-batch: the rest is delivered again next start
           this.offset = u.update_id + 1;
           // A button tapped while the bot was off (e.g. "Sell" or "Go live" hours ago) is not run now:
           // the moment has passed. Old typed commands are skipped in handleUpdate.

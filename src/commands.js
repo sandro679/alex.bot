@@ -965,6 +965,11 @@ export class Commands {
       await this.refuseLiveSale(coins.map((c) => c.mint), 'telegram');
       return { refused: true, locked: true };
     }
+    // R2/R3: all trading stopped (another program changed state.json, or a review is waiting).
+    if (t.store?.tradingStop) {
+      await this.reply(`⛔ Nothing was sold: ${esc(t.store.tradingStop)}.`);
+      return { refused: true };
+    }
     const saveFirst = async () => {
       try {
         if (!this.tg.cmdLog?.annotate({ sale: { mode, coins } })) t.store.saveNow();

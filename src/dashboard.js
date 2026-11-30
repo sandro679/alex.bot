@@ -17,6 +17,7 @@ import { tripView, vsSummary } from './vs.js';
 import { startupNoticeStatus } from './startup.js';
 import { SWITCH_REFUSAL, SALE_REFUSAL, liveLocked, safetyStatus } from './wallet-identity.js';
 import { runSellAll, sellAllStatus, activeSellAll, busyText, describe } from './sell-all.js';
+import { finishReview } from './recovery.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui');
 const STATIC = {
@@ -234,6 +235,9 @@ export function botView(bot, ctx) {
     // R1.2: read-only. Never says a startup notice was delivered unless Telegram confirmed it.
     startupNotice: startupNoticeStatus(bot.store?.data?.telegram),
     safety: safetyStatus(t.state), // R1.3: read-only (the lock, holds, markers, blocked exits, quarantine)
+    // R2/R3: saving problems and a stop of all trading (another program changed state.json, or a
+    // restored state waits for your review).
+    storage: { saveFail: bot.store.saveFail ? { since: bot.store.saveFail.since, count: bot.store.saveFail.count, error: bot.store.saveFail.error } : null, tradingStop: bot.store.tradingStop, recoveryReview: bot.store.recoveryReview ?? null },
     team: teamStatus(bot),
     dash: dashView(bot),
     pc: { windows: !!ctx.isWindows },
@@ -254,12 +258,56 @@ async function route(ctx, method, pathname, body) {
 
   if (method === 'GET' && pathname === '/api/ping') return { ok: true, app: 'alex-bot', root: ctx.rootDir, running: !!bot };
   if (method === 'GET' && pathname === '/api/state') {
-    if (!bot) return { setupDone: false, version: VERSION, starting: !!ctx.starting, setup: ctx.setup.view(), error: ctx.startError ?? null, ...(ctx.safeStop ? { safeStop: { reason: ctx.safeStop.reason, text: ctx.safeStop.text.replace(/<[^>]+>/g, '') } } : {}) };
+    if (!bot) return { setupDone: false, version: VERSION, starting: !!ctx.starting, setup: ctx.setup.view(), error: ctx.startError ?? null, ...(ctx.safeStop ? { safeStop: { reason: ctx.safeStop.reason, text: ctx.safeStop.text.replace(/<[^>]+>/g, '') } } : {}), ...(ctx.recovery ? { recovery: { readOnly: !!ctx.recovery.readOnly, reason: ctx.recovery.reason ?? null, preserved: ctx.recovery.preserved ?? null } } : {}), ...(ctx.lockRefused ? { lockRefused: true } : {}) };
     return { setupDone: true, version: VERSION, ...botView(bot, ctx) };
+  }
+  // R3 recovery (no bot: a safe stop with recovery). Read-only list of candidates.
+  if (method === 'GET' && pathname === '/api/recovery') {
+    if (!ctx.recovery) fail('Nothing to recover.', 404);
+    return { readOnly: !!ctx.recovery.readOnly, reason: ctx.recovery.reason ?? null, preserved: ctx.recovery.preserved ?? null, candidates: ctx.recoveryCandidates() };
   }
   if (method !== 'POST') fail('Not found', 404);
 
   switch (pathname) {
+    // ---------------- R3 recovery
+    case '/api/recovery/restore': {
+      if (!ctx.recovery) fail('Nothing to recover.');
+      if (body.confirm !== true) fail('Confirm the restore first.');
+      const marker = await ctx.restore({ file: String(body.file ?? ''), sha256: String(body.sha256 ?? '') });
+      return { restored: marker.restoredFrom, review: true };
+    }
+    case '/api/recovery/review': {
+      // Read only: each position as restored, with the wallet's actual balance read from the chain.
+      const b = needBot();
+      if (!b.store.recoveryReview) fail('There is no review waiting.');
+      const rows = [];
+      for (const mode of ['live', 'practice']) {
+        for (const p of b.trader.positionsList(mode)) {
+          let actual = null;
+          let note = null;
+          if (mode === 'practice') note = 'practice (paper): nothing on the chain';
+          else {
+            try {
+              actual = (await b.rpc.getTokenBalance(b.keypair.address, p.mint)).amount.toString();
+            } catch (e) {
+              note = `couldn't read the balance (${e.message})`;
+            }
+          }
+          rows.push({ mode, mint: p.mint, symbol: p.symbol ?? null, decimals: p.decimals, recorded: String(p.amount), actual, note });
+        }
+      }
+      return { label: 'Actual wallet balances, read from the chain. Nothing here creates positions or trades.', restoredFrom: b.store.recoveryReview.restoredFrom, rows };
+    }
+    case '/api/recovery/finish-review': {
+      const b = needBot();
+      if (!b.store.recoveryReview) fail('There is no review waiting.');
+      if (body.confirm !== true) fail('Confirm that you reviewed the positions first.');
+      finishReview(ctx.dataDir());
+      b.store.recoveryReview = null;
+      ctx.log.info('Recovery review finished: trading resumes');
+      b.tg.send('✅ Review finished. Trading resumes (the restored positions are managed again).').catch(() => {});
+      return { ok: true };
+    }
     // ---------------- first-run setup
     case '/api/setup/telegram':
       return ctx.setup.checkTelegram(body.token);
@@ -349,6 +397,8 @@ async function route(ctx, method, pathname, body) {
         for (const m of mints) await t.blockLiveSale(m, 1, 'you asked to sell it from the dashboard', { kind: 'manual', source: 'dashboard' });
         fail(SALE_REFUSAL);
       }
+      // R2/R3: all trading stopped (another program changed state.json, or a review is waiting).
+      if (t.store.tradingStop) fail(`Nothing was sold: ${t.store.tradingStop}.`);
       // L19 (R1.3): a single dashboard sale is bound to the exact position it was shown for (openedAt,
       // and buyTx when given), checked again after any sale of the same coin has finished (`expect`).
       // "Sell all" (the dashboard's own button, the panic button, an AI-prepared button) is one

@@ -361,6 +361,9 @@ function setupStep() {
 }
 
 function setupNodes() {
+  // R1.3/R3: a safe stop (with recovery, when it applies); R2: another copy holds this folder/wallet.
+  if (S.safeStop) return [botMsg(S.safeStop.text, true), S.recovery ? recoveryMsg() : null].filter(Boolean);
+  if (S.lockRefused) return [botMsg(S.error ?? 'Another Alex Bot is running with this data folder or wallet.', true)];
   const st = S.setup;
   const u = st.telegram.username;
   const out = [hello("Hey, I'm Alex Bot 👋", "I copy the trades of wallets you pick, and you can talk to me like a teammate. Let's set me up: 4 quick steps, about 5 minutes, all free.")];
@@ -394,6 +397,76 @@ function setupNodes() {
   if (S.starting) out.push(botWorking('Starting…'));
   if (S.error) out.push(botMsg(S.error, true));
   return tail();
+}
+
+// R3: recovery after a safe stop. The candidates are read only; restoring one asks first, writes
+// its exact bytes to state.json, and starts the bot with all trading stopped until you review.
+let recoveryList = null;
+let recoveryLoading = false;
+function loadRecovery() {
+  if (recoveryLoading) return;
+  recoveryLoading = true;
+  api('/api/recovery')
+    .then((r) => (recoveryList = r))
+    .catch((e) => (recoveryList = { error: e.message }))
+    .finally(() => {
+      recoveryLoading = false;
+      renderTranscript(false, true);
+    });
+}
+function recoveryMsg() {
+  if (!recoveryList) {
+    loadRecovery();
+    return botWorking('Looking for backups…');
+  }
+  if (recoveryList.error) return botMsg(`Couldn't list the backups: ${recoveryList.error}`, true);
+  const when = (t) => (t ? new Date(t).toLocaleString() : '?');
+  const rows = recoveryList.candidates.map((c) =>
+    h(
+      'li',
+      {},
+      h('b', {}, c.file),
+      ` · saved ${when(c.modified)} · `,
+      c.usable ? `${c.practice} practice, ${c.live} live position${c.live === 1 ? '' : 's'}, ${c.wallets} wallet${c.wallets === 1 ? '' : 's'}${c.lastTrade ? `, last trade ${when(c.lastTrade)}` : ''}` : `can't be used: ${c.problem}`,
+      c.usable && !recoveryList.readOnly ? h('div', { class: 'btns' }, btn('Restore this one', 'ghost sm', (e) => restoreCandidateUi(e.target, c))) : null,
+    ),
+  );
+  return botMsg([
+    para('♻️ Recovery. ', recoveryList.preserved ? `The damaged state.json was copied to data/${recoveryList.preserved} (checked byte for byte).` : 'state.json is missing.'),
+    recoveryList.readOnly ? para(`Recovery is read only here: ${recoveryList.reason}. Restore a backup by hand (copy it to data/state.json).`) : para('Choose the file to restore. After restoring, all trading stays stopped until you review the positions.'),
+    rows.length ? h('ol', {}, rows) : para('No backups were found.'),
+  ]);
+}
+async function restoreCandidateUi(button, c) {
+  const ok = await modal({
+    title: `Restore ${c.file}?`,
+    body: [para(`Its exact contents become data/state.json. Nothing is deleted. After restoring, Alex Bot starts with all trading stopped (no buys, no automatic exits, no sales) until you review the positions.`)],
+    confirmText: 'Restore',
+    requireCheck: 'I understand positions are not managed until I finish the review',
+  });
+  if (!ok) return;
+  await act(button, () => api('/api/recovery/restore', { file: c.file, sha256: c.sha256, confirm: true }), (r) => `Restored from ${r.restored}. Review the positions next.`);
+  recoveryList = null;
+}
+async function reviewUi(button) {
+  let r;
+  try {
+    r = await api('/api/recovery/review', {});
+  } catch (e) {
+    return toast(e.message, 'err');
+  }
+  const amount = (raw, d) => (raw == null ? '?' : (Number(raw) / 10 ** (d ?? 0)).toLocaleString());
+  const ok = await modal({
+    title: `Review the restored positions (from ${r.restoredFrom})`,
+    body: [
+      para(r.label),
+      h('ol', {}, r.rows.map((x) => h('li', {}, `${x.symbol ? `$${x.symbol}` : x.mint.slice(0, 6)} (${x.mode}): recorded ${amount(x.recorded, x.decimals)}${x.note ? ` · ${x.note}` : ` · actual wallet balance ${amount(x.actual, x.decimals)}`}`))),
+    ],
+    confirmText: 'Finish review: resume trading',
+    requireCheck: 'I checked these positions',
+  });
+  if (!ok) return;
+  await act(button, () => api('/api/recovery/finish-review', { confirm: true }), 'Review finished. Trading resumes.');
 }
 
 async function setupAct(button, path, body) {
@@ -1654,7 +1727,7 @@ function renderSide() {
 
 function transcriptSignature() {
   const openMints = S.setupDone ? [...S.positions.live, ...S.positions.practice].map((p) => p.mint).join(',') : '';
-  return JSON.stringify([S.setupDone, S.setupDone ? null : S.setup, S.starting, S.error, chat.length, busy, S.ai?.on, showAiCard, aiProvider, setupErr, setupBusy, openMints, S.wallets?.map((w) => w.name).join(','), botState(), Math.floor(Date.now() / 60000)]);
+  return JSON.stringify([S.setupDone, S.setupDone ? null : S.setup, S.starting, S.error, S.safeStop ?? null, S.lockRefused ?? null, S.recovery ?? null, recoveryList, chat.length, busy, S.ai?.on, showAiCard, aiProvider, setupErr, setupBusy, openMints, S.wallets?.map((w) => w.name).join(','), botState(), Math.floor(Date.now() / 60000)]);
 }
 
 function renderTranscript(scroll = false, force = false) {
@@ -1764,6 +1837,10 @@ function renderSafety() {
     sf.hold?.candidates?.wallets?.length ? h('div', { class: 'sub' }, `Likely original wallet${sf.hold.candidates.certain ? '' : ' (one of)'}: ${sf.hold.candidates.wallets.join(', ')}`) : null,
     sf.blockedExits?.total ? h('div', { class: 'sub' }, `Live sales not made (safety lock): ${sf.blockedExits.total}. ${sf.muted?.length ? `Alerts muted for ${sf.muted.length} position(s).` : ''}`) : null,
     sf.quarantine ? h('div', { class: 'sub' }, `Damaged live entries set aside: ${sf.quarantine.reduce((a, q) => a + q.entries, 0)}. The exact original is kept in data/${sf.quarantine.at(-1).file}.`) : null,
+    // R2/R3: saving problems, a stop of all trading, a restored state waiting for review.
+    S.storage?.saveFail ? h('div', { class: 'sub' }, `⚠️ Saving to disk is failing (${S.storage.saveFail.error}). No new buys until it works again; sells and exits continue.`) : null,
+    S.storage?.tradingStop && !S.storage?.recoveryReview ? h('div', { class: 'sub' }, `⛔ All trading is stopped: ${S.storage.tradingStop}.`) : null,
+    S.storage?.recoveryReview ? h('div', { class: 'sub' }, `♻️ Restored from ${S.storage.recoveryReview.restoredFrom}. All trading is stopped until you review: positions are not managed meanwhile. `, btn('Review restored positions', 'primary sm', (e) => reviewUi(e.target))) : null,
   );
 }
 

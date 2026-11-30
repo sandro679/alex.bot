@@ -395,6 +395,10 @@ export class CopyTrader extends EventEmitter {
     if (this.state.wallets[owner]?.paused) return this.log.info(`${this.walletName(owner)} is paused (too many losses in a row): not copying their buys`);
     // Another copy of Alex Bot is running (same Telegram bot): don't buy everything twice.
     if (this.blockedReason) return this.log.warn(`Not copying buys: ${this.blockedReason}`);
+    // R2: no new buys while saving fails (sells and exits continue), or after another program changed
+    // state.json (all trading stopped).
+    const saveBlock = this.saveBlockReason();
+    if (saveBlock) return this.log.warn(`Not copying buys: ${saveBlock}`);
     if (book[ev.mint] || this.inFlight.has(key)) return this.log.info('Already holding this token, not buying again');
     if (ev.sizeSol != null && ev.sizeSol < s.minTraderBuySol) {
       return this.log.info(`Trader buy of ${fmtSol(ev.sizeSol)} SOL is below the ${s.minTraderBuySol} SOL minimum`);
@@ -635,8 +639,21 @@ export class CopyTrader extends EventEmitter {
    * `retries`: quick extra tries when a sell fails on a passing error (a busy Jupiter, a dropped
    * connection), used for copied sells and when you sell yourself. Only the last failure is reported.
    */
+  /** R2: why new buys are blocked by the state file, or null. */
+  saveBlockReason() {
+    const st = this.store;
+    if (st?.tradingStop) return st.tradingStop;
+    if (st?.saveFail) return 'saving to disk is failing (sells and exits continue)';
+    return null;
+  }
+
   async sellPosition(mode, mint, fraction, reason, { traderSig = null, auto = false, retries = 0, kind = null, source = null, expect = null } = {}) {
     if (liveLocked(mode)) return this.blockLiveSale(mint, fraction, reason, { traderSig, auto, kind, source }); // R1.3 live lock
+    // R2: another program changed state.json; R3: a restored state waits for review: no sales at all.
+    if (this.store?.tradingStop) {
+      this.log.warn(`Not selling ${mint}: ${this.store.tradingStop}`);
+      return null;
+    }
     const key = `${mode}:${mint}`;
     while (this.inFlight.has(key)) await this.inFlight.get(key).catch(() => {});
     const pos = this.book(mode)[mint];

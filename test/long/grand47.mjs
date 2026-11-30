@@ -539,15 +539,19 @@ const schedule = [
     // anything still finishing inside the stopped copy must be done before we read what it saved
     await waitFor(() => oldBot.trader.inFlight.size === 0, { what: 'stopped copy idle', timeoutMs: 20_000 }).catch(() => log('restart: stopped copy still busy'));
     await sleep(400);
-    oldBot.store.saveNow();
-    // The stopped copy can still handle a Telegram message from a poll it was already waiting on, and
-    // save (defect L20, recorded for R2). The real app exits its process right after stop; here the
-    // stopped copy lives on in this process, so its saves are switched off, as if its process had exited.
-    oldBot.store.saveNow = () => {};
-    oldBot.store.save = () => {};
-    const ot = oldBot.trader;
-    const savedAtStop = { pos: { practice: Object.keys(ot.book('practice')).sort(), live: Object.keys(ot.book('live')).sort() }, stats: JSON.stringify(ot.state.stats), wallets: JSON.stringify(Object.entries(ot.state.wallets).map(([a, w]) => [a, w.name, !!w.paused, w.buySol ?? null])) };
+    // R2 (L20 fixed): stop() made the final save and a stopped copy never writes again. Check that,
+    // instead of saving from the test and switching the stopped copy's saves off as before.
+    try {
+      oldBot.store.saveNow();
+      violate('restart', 'the stopped copy still saved after stop (L20)');
+    } catch (e) {
+      if (!/the bot has stopped/.test(e.message)) violate('restart', `unexpected save error after stop: ${e.message}`);
+    }
+    if (oldBot.store.unsaved) log('restart: the stopped copy changed something after its final save (not saved, as when the app exits)');
     const stateFile = path.join(root, 'data', 'state.json');
+    // What the stopped copy actually saved is what the new copy must load.
+    const disk = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    const savedAtStop = { pos: { practice: Object.keys(disk.positions?.practice ?? {}).sort(), live: Object.keys(disk.positions?.live ?? {}).sort() }, stats: JSON.stringify(disk.stats), wallets: JSON.stringify(Object.entries(disk.wallets ?? {}).map(([a, w]) => [a, w.name, !!w.paused, w.buySol ?? null])) };
     writeLiveFixture(stateFile);
     const preparedBytes = fs.readFileSync(stateFile);
     savedAtStop.pos.live = [...savedAtStop.pos.live, ...liveFixture.map((f) => f.mint)].sort();

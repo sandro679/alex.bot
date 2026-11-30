@@ -13,6 +13,8 @@ import { SetupWizard } from './setup.js';
 import { updateEnvFile } from './envfile.js';
 import { createDashboardServer } from './dashboard.js';
 import { openInBrowser, openAppWindow } from './open.js';
+import { beginRecovery, restoreCandidate, listCandidates } from './recovery.js';
+import { acquireFolderLock } from './instance-lock.js';
 
 export const DEFAULT_PORT = 3777;
 
@@ -63,8 +65,21 @@ export async function createApp({
     } catch (e) {
       ctx.startError = e.message;
       if (e.safeStop) {
-        // R1.3 safe stop: the dashboard stays up and shows why; nothing is traded or written.
+        // R1.3 safe stop: the dashboard stays up and shows why; nothing is traded.
         ctx.safeStop = { ...e.safeStop, text: e.text };
+        log.error(e.message);
+        // R3: an unusable or missing state.json: copy the damaged file (byte-verified), then offer the
+        // backups on the dashboard. Other safe stops (two writers, a failed copy) are not recovered here.
+        if (['unreadable', 'missing', 'malformed-structure'].includes(e.safeStop.reason)) {
+          ctx.recovery = await withFolderLock(() => beginRecovery(config.dataDir)).catch((err) => ({ readOnly: true, reason: err.message, current: null, unknownCurrent: true }));
+          if (ctx.recovery.readOnly) log.error(`Recovery is read-only: ${ctx.recovery.reason}`);
+          else if (ctx.recovery.preserved) log.info(`The damaged state.json was copied to data/${ctx.recovery.preserved} (verified)`);
+        }
+        return;
+      }
+      if (e.lockRefused) {
+        // R2: another copy holds this folder or this wallet: the dashboard shows why; nothing changed.
+        ctx.lockRefused = { ...e.lockRefused, text: e.message };
         log.error(e.message);
         return;
       }
@@ -74,6 +89,29 @@ export async function createApp({
       ctx.starting = false;
     }
   };
+
+  // R2/R3: recovery writes (the preserved copy, a restore) only while holding the folder, like a start.
+  const withFolderLock = async (fn) => {
+    const lock = await acquireFolderLock(config.dataDir, { version: 'recovery', log });
+    try {
+      return fn();
+    } finally {
+      await lock.release();
+    }
+  };
+
+  // R3: restore a chosen candidate, then start again (all trading stays stopped until the review).
+  ctx.restore = async ({ file, sha256 }) => {
+    if (!ctx.safeStop || !ctx.recovery) throw new Error('Nothing to recover.');
+    const marker = await withFolderLock(() => restoreCandidate(config.dataDir, { rel: file, sha256, recovery: ctx.recovery }));
+    log.warn(`Restored state.json from ${marker.restoredFrom}; trading stays stopped until the review is finished`);
+    ctx.safeStop = null;
+    ctx.recovery = null;
+    await launch();
+    return marker;
+  };
+  ctx.recoveryCandidates = () => listCandidates(config.dataDir);
+  ctx.dataDir = () => config.dataDir;
 
   ctx.finishSetup = async () => {
     updateEnvFile(envFile, templateFile, ctx.setup.envValues());

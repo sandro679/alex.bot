@@ -49,6 +49,11 @@ export function writeFileDurable(file, text, { platform = process.platform } = {
   }
 }
 
+/** sha256 and size of some bytes (the writer check). */
+export function fingerprint(bytes) {
+  return { sha256: crypto.createHash('sha256').update(bytes).digest('hex'), size: bytes.length };
+}
+
 const emptyStats = () => ({ realizedSol: 0, wins: 0, losses: 0, buys: 0, sells: 0, skipped: 0 });
 
 export function defaultState() {
@@ -125,7 +130,43 @@ export class Store {
     this.loadWarnings = []; // R1.2: problems found while loading, reported in the startup notice
     this.safeStop = null; // R1.3: set when the saved state can't be trusted; then nothing is ever written
     this.originalBytes = null; // R1.3: state.json exactly as read (for the quarantine and the checked save)
+    // R2: saves. A change counter: "unsaved" clears only after a save that started after the latest
+    // change. A failing background save is retried and reported (not a crash); buys are blocked
+    // meanwhile (trader). Before each save, state.json must still be what this copy last wrote or
+    // read (the writer check); otherwise nothing is overwritten and trading stops. After stop()
+    // nothing is written at all (L20).
+    this.changeSeq = 0;
+    this.savedThrough = 0;
+    this.saving = false;
+    this.followUp = false;
+    this.saveFail = null; // { since, count, error }
+    this.writerConflict = null; // { at, detail }
+    this.recoveryReview = null; // R3: a restored state waits for your review: all trading stopped
+    this.closed = false;
+    this.lastWritten = null; // { sha256, size } of what this copy last wrote or read
+    this.onSaveFailure = null;
+    this.onSaveRecovered = null;
+    this.onWriterConflict = null;
     this.data = this.load();
+    if (this.originalBytes) this.lastWritten = fingerprint(this.originalBytes);
+  }
+
+  /** R2/R3: why all trading (buys and every sale) is stopped, or null. */
+  get tradingStop() {
+    if (this.writerConflict) return `${this.writerConflict.detail}; trading is stopped`;
+    if (this.recoveryReview) return 'a restored state is waiting for your review on the dashboard; trading is stopped';
+    return null;
+  }
+
+  /** True while a change hasn't been written by a save that started after it. */
+  get unsaved() {
+    return this.changeSeq > this.savedThrough;
+  }
+
+  /** R2 (L20): after this, nothing is written (a stopped copy can never overwrite the file). */
+  close() {
+    clearTimeout(this.timer);
+    this.closed = true;
   }
 
   /**
@@ -173,7 +214,7 @@ export class Store {
    * is ever damaged. Called when the bot starts and when a new day begins.
    */
   backup(day, keep = 7) {
-    if (this.safeStop) return;
+    if (this.safeStop || this.recoveryReview) return; // R3: no backups or pruning during recovery or review
     try {
       if (!fs.existsSync(this.file) || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return;
       const dir = path.join(path.dirname(this.file), 'backups');
@@ -189,14 +230,104 @@ export class Store {
 
   save() {
     clearTimeout(this.timer);
-    if (this.safeStop) return;
-    this.timer = setTimeout(() => this.saveNow(), 150);
+    if (this.safeStop || this.closed || this.writerConflict) return;
+    this.changeSeq++;
+    // A failing disk: retry less often (5 s, growing to 60 s) instead of every change.
+    const delay = this.saveFail ? Math.min(60_000, 5_000 * 2 ** Math.min(4, this.saveFail.count - 1)) : 150;
+    this.timer = setTimeout(() => this.backgroundSave(), delay);
+    this.timer.unref?.();
+  }
+
+  /** A background save never throws (L2): a failure is recorded, reported and retried. */
+  backgroundSave() {
+    try {
+      this.saveNow();
+    } catch {
+      // recorded by saveNow (saveFail / writerConflict); retried while it fails
+      if (this.saveFail && !this.closed && !this.writerConflict && !this.safeStop) {
+        this.timer = setTimeout(() => this.backgroundSave(), Math.min(60_000, 5_000 * 2 ** Math.min(4, this.saveFail.count - 1)));
+        this.timer.unref?.();
+      }
+    }
+  }
+
+  /**
+   * R2 writer check: state.json must still be exactly what this copy last wrote (or read at start).
+   * Anything else (changed, created or deleted by another program): stop, overwrite nothing.
+   */
+  checkWriter() {
+    let current = null;
+    try {
+      current = fs.readFileSync(this.file);
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e; // can't read it: that is a save failure, not a conflict
+    }
+    const now = current ? fingerprint(current) : null;
+    const same = now && this.lastWritten ? now.sha256 === this.lastWritten.sha256 && now.size === this.lastWritten.size : now === this.lastWritten;
+    if (same) return;
+    const detail = !now ? 'state.json was deleted by another program' : this.lastWritten ? 'state.json was changed by another program' : 'state.json was created by another program';
+    this.writerConflict = { at: Date.now(), detail };
+    clearTimeout(this.timer);
+    this.log.error(`${detail} while Alex Bot was running. It was not overwritten; trading is stopped.`);
+    try {
+      this.onWriterConflict?.(this.writerConflict);
+    } catch (e) {
+      this.log.error(`writer-conflict handler: ${e.message}`);
+    }
+    throw Object.assign(new Error(`${detail}; it was not overwritten`), { code: 'WRITER_CONFLICT' });
   }
 
   saveNow() {
     clearTimeout(this.timer);
     if (this.safeStop) throw new Error('safe stop: nothing is written');
-    writeFileDurable(this.file, JSON.stringify(this.data, null, 2));
+    if (this.closed) throw new Error('the bot has stopped: nothing is written');
+    if (this.writerConflict) throw Object.assign(new Error(`${this.writerConflict.detail}; it was not overwritten`), { code: 'WRITER_CONFLICT' });
+    if (this.saving) {
+      this.followUp = true; // one follow-up save once this one is done
+      return;
+    }
+    this.saving = true;
+    const startedAt = this.changeSeq;
+    const prevSeq = this.data.saveSeq;
+    try {
+      this.checkWriter();
+      this.data.saveSeq = (Number.isInteger(prevSeq) ? prevSeq : 0) + 1;
+      const text = JSON.stringify(this.data, null, 2);
+      writeFileDurable(this.file, text);
+      this.lastWritten = fingerprint(Buffer.from(text));
+      this.savedThrough = Math.max(this.savedThrough, startedAt);
+      if (this.saveFail) {
+        const was = this.saveFail;
+        this.saveFail = null;
+        this.log.info(`Saving works again (after ${was.count} failed attempt${was.count === 1 ? '' : 's'})`);
+        try {
+          this.onSaveRecovered?.(was);
+        } catch (e) {
+          this.log.error(`save-recovered handler: ${e.message}`);
+        }
+      }
+    } catch (e) {
+      if (this.data.saveSeq !== prevSeq) this.data.saveSeq = prevSeq;
+      if (e.code !== 'WRITER_CONFLICT') {
+        const first = !this.saveFail;
+        this.saveFail = { since: this.saveFail?.since ?? Date.now(), count: (this.saveFail?.count ?? 0) + 1, error: e.message };
+        this.log.error(`Could not save state.json (attempt ${this.saveFail.count}): ${e.message}`);
+        if (first) {
+          try {
+            this.onSaveFailure?.(this.saveFail);
+          } catch (h) {
+            this.log.error(`save-failure handler: ${h.message}`);
+          }
+        }
+      }
+      throw e;
+    } finally {
+      this.saving = false;
+      if (this.followUp && !this.closed && !this.writerConflict) {
+        this.followUp = false;
+        this.save();
+      }
+    }
   }
 
   /**
@@ -212,6 +343,7 @@ export class Store {
     clearTimeout(this.timer);
     if (this.safeStop) throw new Error('safe stop: nothing is written');
     const text = JSON.stringify(this.data, null, 2);
+    const written = fingerprint(Buffer.from(text));
     let tmp = null;
     let fd = null;
     for (let i = 0; i < 5 && fd === null; i++) {
@@ -245,6 +377,7 @@ export class Store {
         try {
           ops.renameSync(tmp, this.file);
           tmp = null;
+          this.lastWritten = written;
           break;
         } catch (e) {
           if (i < RENAME_RETRIES && ['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) sleepSync(RENAME_WAIT_MS);

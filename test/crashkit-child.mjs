@@ -7,7 +7,6 @@
 import fs from 'node:fs';
 import { createApp } from '../src/app.js';
 import { Commands, riskOf } from '../src/commands.js';
-import { Store } from '../src/store.js';
 import { Telegram } from '../src/telegram.js';
 import { CopyTrader } from '../src/trader.js';
 
@@ -24,10 +23,12 @@ const rec = (o) => fs.appendFileSync(cfg.logFile, `${JSON.stringify({ pid: proce
 // Test-only fault: from the moment the named command arrives (before anything is recorded), every
 // state save fails, as on a full or broken disk.
 let savesFail = !!cfg.failSavesAtStart;
-const origSaveNow = Store.prototype.saveNow;
-Store.prototype.saveNow = function (...a) {
-  if (savesFail) throw new Error('test fault: disk write failed');
-  return origSaveNow.apply(this, a);
+// R2: the fault is at the disk itself (the first write of a save's temp file), so a failed save goes
+// through the bot's real save-failure handling, exactly as a full or broken disk would.
+const origOpenSync = fs.openSync;
+fs.openSync = function (file, flags, ...rest) {
+  if (savesFail && String(file).endsWith('.tmp') && String(file).startsWith(cfg.root)) throw Object.assign(new Error('test fault: disk write failed'), { code: 'ENOSPC' });
+  return origOpenSync.call(this, file, flags, ...rest);
 };
 
 const wrap = (name, kind) => {
