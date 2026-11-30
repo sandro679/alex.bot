@@ -12,7 +12,8 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { scanText, scanFolder, scanStaged, scanHistory, scanZip, scanBundle, isSolanaKeypair } from '../secret-scan.mjs';
 import { makeBackup } from '../make-backup.mjs';
-import { selfCheck, chromeNetworkFlags } from '../chrome-trap.mjs';
+import { selfCheck, chromeNetworkFlags, startTrap } from '../chrome-trap.mjs';
+import net from 'node:net';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
@@ -274,4 +275,31 @@ test('chrome trap: the flags send everything to the trap and switch off name loo
   assert.ok(f.some((x) => x.startsWith('--host-resolver-rules=MAP * ~NOTFOUND')));
   assert.ok(f.includes('--disable-background-networking'));
   assert.ok(f.includes('--disable-quic'));
+});
+
+test('chrome trap: a browser that resets a refused tunnel at once is still recorded and refused, without an uncaught error (found 30 Nov)', async () => {
+  const uncaught = [];
+  const onErr = (e) => uncaught.push(e.code ?? e.message);
+  process.on('uncaughtException', onErr);
+  const trap = await startTrap();
+  try {
+    const replies = [];
+    for (let i = 0; i < 50; i++) {
+      await new Promise((res) => {
+        const s = net.connect(trap.port, '127.0.0.1', () => {
+          s.write('CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n');
+          if (i % 2) setImmediate(() => { s.resetAndDestroy(); res(); });
+        });
+        s.on('data', (d) => { replies.push(String(d)); s.destroy(); res(); });
+        s.on('error', res);
+      });
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(trap.caught.length, 50, 'every tunnel recorded');
+    assert.ok(replies.length >= 1 && replies.every((r) => r.startsWith('HTTP/1.1 403')), 'refused');
+    assert.deepEqual(uncaught, []);
+  } finally {
+    process.off('uncaughtException', onErr);
+    await trap.close().catch(() => {});
+  }
 });

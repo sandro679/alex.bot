@@ -577,3 +577,13 @@ any of this runs).
   unchanged); a practice sale finished just before a crash but not yet saved can reappear as open
   (existing save behaviour, R2); the status request is a POST (the dashboard passes a body only to
   POST requests).
+
+### Test kit: the Chrome trap no longer crashes on a reset tunnel (30 Nov)
+
+Test tooling only; the bot is unchanged. Found when a 12-minute long test stopped at 0.0 min with an
+uncaught `ECONNRESET` (stack `TCP.onStreamRead`, in the test process). Cause: the trap's `CONNECT`
+handler refused each tunnel but put no error handler on the raw socket (Node adds none), so a browser
+that resets a refused tunnel at once crashes the process running the trap. Pre-existing since
+`2636cb8`; a timing race, reproduced 200 of 200 times with a client that resets right after the
+`CONNECT`. Fix: the refused socket ignores its own errors; every tunnel is still recorded and refused.
+Regression test in `tools/security/test/security.test.mjs` (fails without the fix).

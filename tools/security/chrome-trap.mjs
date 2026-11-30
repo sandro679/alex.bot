@@ -39,6 +39,9 @@ export async function startTrap() {
   });
   server.on('connect', (req, sock) => {
     caught.push({ at: Date.now(), kind: 'CONNECT', target: req.url });
+    // The browser may reset a refused tunnel at once; the request is already recorded and refused, so a
+    // reset must not become an uncaught error in the process running the trap (found 30 Nov).
+    sock.on('error', () => {});
     sock.end('HTTP/1.1 403 Forbidden\r\n\r\n');
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
