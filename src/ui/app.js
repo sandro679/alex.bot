@@ -3,6 +3,7 @@
 // right = the bot's "desk" (positions, wallets, settings, money).
 
 import { newRequestId, saveEntry, loadEntry, clearEntry, decide, TEXT as SELL_TEXT, MODES as SELL_MODES } from './sell-status.js';
+import { CHAT_MAX, addToChat, loadChat, chatShown } from './chat-log.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -216,7 +217,10 @@ const store = {
 let S = null;
 let quitting = false;
 let busy = false;
-let chat = store.get('alexbot.chat.v2', []);
+// L21: the page keeps only the newest CHAT_MAX entries (see chat-log.js). chatSeq counts every entry
+// ever added: the redraw check uses it, because a full list's length no longer changes.
+let chat = loadChat(store.get('alexbot.chat.v2', []));
+let chatSeq = 0;
 let lastSeen = store.get('alexbot.lastSeen.v2', 0);
 let lastSkipSeen = store.get('alexbot.lastSkip.v1', 0);
 let addMode = false;
@@ -241,12 +245,12 @@ function botState() {
 }
 
 function save() {
-  store.set('alexbot.chat.v2', chat.slice(-150));
+  store.set('alexbot.chat.v2', chat.slice(-CHAT_MAX));
   store.set('alexbot.lastSeen.v2', lastSeen);
   store.set('alexbot.lastSkip.v1', lastSkipSeen);
 }
 function push(item) {
-  chat.push({ t: Date.now(), ...item });
+  chatSeq += addToChat(chat, { t: Date.now(), ...item });
   save();
   renderTranscript(true);
 }
@@ -1158,7 +1162,10 @@ function setTab(next) {
   if (tab === 'chat') {
     renderTranscript(true, true);
     renderComposer();
-  } else renderOverview(true);
+  } else {
+    renderTranscript(); // empties the chat that is no longer on screen (L21)
+    renderOverview(true);
+  }
 }
 
 function renderTabs() {
@@ -1727,13 +1734,20 @@ function renderSide() {
 
 function transcriptSignature() {
   const openMints = S.setupDone ? [...S.positions.live, ...S.positions.practice].map((p) => p.mint).join(',') : '';
-  return JSON.stringify([S.setupDone, S.setupDone ? null : S.setup, S.starting, S.error, S.safeStop ?? null, S.lockRefused ?? null, S.recovery ?? null, recoveryList, chat.length, busy, S.ai?.on, showAiCard, aiProvider, setupErr, setupBusy, openMints, S.wallets?.map((w) => w.name).join(','), botState(), Math.floor(Date.now() / 60000)]);
+  return JSON.stringify([S.setupDone, S.setupDone ? null : S.setup, S.starting, S.error, S.safeStop ?? null, S.lockRefused ?? null, S.recovery ?? null, recoveryList, chatSeq, chat.length, busy, S.ai?.on, showAiCard, aiProvider, setupErr, setupBusy, openMints, S.wallets?.map((w) => w.name).join(','), botState(), Math.floor(Date.now() / 60000)]);
 }
 
 function renderTranscript(scroll = false, force = false) {
   if (!S) return;
   const box = $('#transcript');
   const inner = $('#inner');
+  // L21 (option A): nothing is built while the chat is off screen; the hidden copy is emptied, and
+  // the next time it is shown it is drawn in full (lastSig reset).
+  if (!chatShown({ setupDone: S.setupDone, tab })) {
+    if (inner.firstChild) fill(inner);
+    lastSig = null;
+    return;
+  }
   const sig = transcriptSignature();
   if (!force && sig === lastSig) return;
   const typing = inner.contains(document.activeElement) && document.activeElement.dataset.keep;
@@ -1886,7 +1900,7 @@ async function refresh() {
     const fresh = S.history.filter((x) => x.t > lastSeen).sort((a, b) => a.t - b.t);
     if (fresh.length) {
       for (const tr of fresh) {
-        chat.push({ t: Date.now(), type: 'trade', trade: tr });
+        chatSeq += addToChat(chat, { t: Date.now(), type: 'trade', trade: tr });
         if (tr.mode === S.mode) {
           notifyTrade(tr);
           tradeAlert(tr);
@@ -1902,7 +1916,7 @@ async function refresh() {
     if (!lastSkipSeen) lastSkipSeen = newestSkip || 1;
     const freshSkips = skips.filter((x) => x.t > lastSkipSeen).sort((a, b) => a.t - b.t);
     if (freshSkips.length) {
-      for (const k of freshSkips) chat.push({ t: Date.now(), type: 'event', text: `⏭ Skipped ${walletName(k.source) ?? fmt.short(k.source)}'s buy of ${tokenLabel(k)}: ${k.reason}` });
+      for (const k of freshSkips) chatSeq += addToChat(chat, { t: Date.now(), type: 'event', text: `⏭ Skipped ${walletName(k.source) ?? fmt.short(k.source)}'s buy of ${tokenLabel(k)}: ${k.reason}` });
       lastSkipSeen = newestSkip;
       save();
     }

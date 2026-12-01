@@ -684,3 +684,35 @@ Test kit only (`test/crashkit-child.mjs`, `test/randomcrash-kit.js`); the bot is
   Mutation checks: with prompts counted again, asks from any process accepted, the "already ran"
   check removed, every run exempted, or the child not recording (or not tagging) the prompt, the
   matching tests fail. The counter-check still finds exactly 12/25 (same seeds and rules).
+
+### L21: the dashboard's chat keeps its newest 150 entries in the page (approved 30 Nov)
+
+Page code only: trading, saving, the trade history, the Results screen and Telegram are unchanged.
+- **Cause:** every trade and skip since the page opened stayed in the page's chat list; the 150 limit
+  applied only to the copy in browser storage, so a page left open kept growing until a reload.
+- **Fix (`src/ui/chat-log.js`, `src/ui/app.js`):** every addition to the chat (messages, trades, skips)
+  goes through `addToChat`, which keeps the newest 150 entries, the same limit as browser storage; a
+  stored list is trimmed when loaded. Older lines leave the page, as after a reload today. The page's
+  redraw check now uses a counter of every entry added (`chatSeq`): once the list is full its length
+  no longer changes, and without the counter new trades would stop appearing. The dashboard serves
+  the new module (`/chat-log.js`).
+- **Tests:** `test/chat-log.test.js` C1–C7 (newest 150 kept in order; large batches; the counter
+  changes for every entry, also when full; storage and loading; every addition goes through
+  `addToChat`; the dashboard serves every module the page imports; page-only). Mutation checks: with
+  the limit removed, the load limit removed, the counter removed from the redraw check, one addition
+  not counted, a direct push, or the module not served, the matching tests fail.
+- **Option A (approved 1 Dec): the chat is built only while it is on screen** (the Chat tab, or the
+  setup steps). Away from it the page copy is emptied and nothing is built; the entries themselves
+  are kept, so opening Chat draws the newest 150, including those added while it was closed, and
+  refreshes and new messages update it while it is open. Reason: with the chat built in the
+  background, a busy 6-minute long test filled it to 150 entries (~2,000 page elements) and the
+  existing page-growth rule (2.5× the start) failed by 37 elements; the rule was not loosened.
+  Tests C8–C10 and mutation checks (chat built while off screen, the hidden copy not redrawn in
+  full, leaving Chat not emptying it, setup hidden).
+- **Long test (thresholds unchanged; additions only):** a new step after the final measurement (which
+  stays on the Overview screen): on Overview no chat entries are built; then it opens the Chat tab and
+  checks that it holds at most 150 entries (+ the AI card and the "working" line) and that the newest
+  trade in the bot's history appears within 10 s; then, with Chat still open, a trader buys, the bot
+  copies it, and the copied trade must appear within 10 s (live updates). A first version of these
+  checks ran on the Overview screen, where the chat could be out of date; it was corrected before any
+  commit.

@@ -14,6 +14,7 @@ import { ROOT } from '../../src/config.js';
 import * as b58 from '../../src/base58.js';
 import { makeTx, tb, randomAddress, tmpDir, quietLog, waitFor, buildUnsignedTx } from '../helpers.js';
 import { createFakeWorld, USDC_MINT, SOL_MINT } from '../fakeworld.js';
+import { CHAT_MAX } from '../../src/ui/chat-log.js';
 
 // R1: refuses to run without the no-live tripwire: node test/run.mjs --script test/long/grand47.mjs MINUTES
 if (!globalThis[Symbol.for('alexbot.no-live-tripwire')]) {
@@ -983,6 +984,52 @@ async function uiReference(label) {
   return ref;
 }
 
+/**
+ * L21, after the final measurement (which stays on the Overview screen): on the Chat tab (the page
+ * redraws the chat in the background only while it is shown, or when a message is added),
+ * (1) the chat holds at most CHAT_MAX entries (+ the AI card and the "working" line), and
+ * (2) the newest trade in the bot's history appears in the chat within 10 s (with a full chat too).
+ */
+async function chatChecks() {
+  const out = {};
+  try {
+    // Option A: on the Overview screen (where the final measurement was taken) nothing is built.
+    out.builtWhileClosed = await js(`document.querySelectorAll('#inner > *').length`);
+    if (out.builtWhileClosed !== 0) violate('screen leak', `${out.builtWhileClosed} chat entries were built while the chat was closed`);
+    const opened = await js(`(() => { const b = document.querySelector('#tabs [data-tab="chat"]'); if (!b) return 'no Chat tab'; b.click(); return 'ok'; })()`);
+    if (opened !== 'ok') throw new Error(opened ?? 'the dashboard did not answer');
+    const newest = [...trader().state.history].sort((a, b) => b.t - a.t)[0];
+    out.newest = newest ? `${newest.side} ${newest.symbol ?? newest.mint}` : null;
+    if (newest?.mint) {
+      out.newestShown = false;
+      for (let i = 0; i < 20 && !out.newestShown; i++) {
+        out.newestShown = await js(`!document.querySelector('#chat').hidden && document.querySelectorAll('#inner a[href$="/${newest.mint}"]').length > 0`);
+        if (!out.newestShown) await sleep(500);
+      }
+      if (!out.newestShown) violate('screen', `the newest trade (${out.newest}) did not appear in the chat within 10 s`);
+    }
+    out.transcript = await js(`document.querySelectorAll('#inner > *').length`);
+    if (!Number.isInteger(out.transcript)) violate('screen leak', 'the chat entries on the page could not be counted');
+    else if (out.transcript > CHAT_MAX + 2) violate('screen leak', `the chat on the page holds ${out.transcript} entries (limit ${CHAT_MAX} + 2)`);
+    // Live updates while Chat is open: a new copied trade appears without reopening the tab.
+    await freeBot('practice');
+    const { sig, mint } = cleanBuy(cleanTraders()[0], 'chat live update');
+    await waitFor(() => buyEntry(sig), { what: 'the copied buy for the live-update check', timeoutMs: 15_000 });
+    out.liveUpdate = false;
+    for (let i = 0; i < 20 && !out.liveUpdate; i++) {
+      out.liveUpdate = await js(`!document.querySelector('#chat').hidden && document.querySelectorAll('#inner a[href$="/${mint}"]').length > 0`);
+      if (!out.liveUpdate) await sleep(500);
+    }
+    if (!out.liveUpdate) violate('screen', 'a trade copied while the Chat tab was open did not appear in it within 10 s');
+    out.transcriptAfter = await js(`document.querySelectorAll('#inner > *').length`);
+    if (out.transcriptAfter > CHAT_MAX + 2) violate('screen leak', `the chat on the page holds ${out.transcriptAfter} entries (limit ${CHAT_MAX} + 2)`);
+    release();
+  } catch (e) {
+    violate('screen', `chat check failed: ${e.message}`);
+  }
+  log('L21 CHAT CHECK', JSON.stringify(out));
+}
+
 async function uiSample() {
   const r = await cdp('Performance.getMetrics');
   const m = Object.fromEntries((r.result?.metrics ?? []).map((x) => [x.name, x.value]));
@@ -1080,6 +1127,7 @@ await uiSample().catch(() => {});
 hold = true;
 await uiReference('end');
 await shot('final');
+await chatChecks();
 const t = trader();
 if (t.inFlight.size) violate('stuck', `${t.inFlight.size} trades still in flight at the end`);
 for (const m of ['practice', 'live']) {
