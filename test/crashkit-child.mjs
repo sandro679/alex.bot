@@ -5,6 +5,7 @@
 // runs under it, is inherited through NODE_OPTIONS.
 
 import fs from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createApp } from '../src/app.js';
 import { Commands, riskOf } from '../src/commands.js';
 import { Telegram } from '../src/telegram.js';
@@ -44,16 +45,27 @@ const wrap = (name, kind) => {
 };
 // Every Telegram update the bot runs a command for: 'run' when it starts, 'ran' when it is done
 // (after the command log marked it handled). Used by the random crash test (Stage F).
+// 'ask': inside a run, the bot asked you to confirm again (a money command found waiting after a
+// restart) instead of running the command. Tagged with the update it belongs to, so the random crash
+// test counts actual executions, not confirmation prompts (seed 519, 1 Dec).
+const runningUpdate = new AsyncLocalStorage();
+const origAskFresh = Commands.prototype.askFresh;
+Commands.prototype.askFresh = async function (cmd, args) {
+  rec({ kind: 'ask', u: runningUpdate.getStore() ?? null, cmd, args: (args ?? []).join(' ') });
+  return origAskFresh.call(this, cmd, args);
+};
 const origRunLogged = Telegram.prototype.runLogged;
 Telegram.prototype.runLogged = async function (update, info, fn) {
   rec({ kind: 'run', u: update.update_id, type: info.type, cmd: info.cmd, args: info.cmd === 'text' ? '' : (info.args ?? []).join(' '), risk: riskOf(info.type, info.cmd, info.args ?? []) });
   // 'handlerEnd': this exact update's command returned (before the command log marks it handled).
   // Not written if the command threw, was never run, or the process died first.
-  const r = await origRunLogged.call(this, update, info, async () => {
-    const out = await fn();
-    rec({ kind: 'handlerEnd', u: update.update_id });
-    return out;
-  });
+  const r = await runningUpdate.run(update.update_id, () =>
+    origRunLogged.call(this, update, info, async () => {
+      const out = await fn();
+      rec({ kind: 'handlerEnd', u: update.update_id });
+      return out;
+    }),
+  );
   rec({ kind: 'ran', u: update.update_id });
   return r;
 };

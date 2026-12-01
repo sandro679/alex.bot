@@ -661,3 +661,26 @@ Builds on R1.3's safe stop ("stop and preserve"); practice only; the live lock i
 - **Tests:** `test/recovery.test.js` (RC1–RC9: listing read only, the verified copy, exact-byte
   restore, five refused restores that change nothing, the app flow with a restart during review, a
   missing file, read-only recovery, an unreadable marker).
+
+### Test kit: rule 1 counts executions, not confirmation prompts (seed 519, approved 1 Dec)
+
+Test kit only (`test/crashkit-child.mjs`, `test/randomcrash-kit.js`); the bot is unchanged.
+- **Found:** random crash seed 519 failed rule 1 ("update 1 (typed sell all) ran 2 times") in 1 of
+  600 scenarios. Reproduced 4/100 on the L21 tree, 8/100 on `b11efeb` and 10/100 on `289af0f`:
+  pre-existing, a timing race in the kit. In all 22 failures the first process was killed after the
+  kit's "run" marker but before the command started, and after the restart the bot correctly asked
+  you to confirm again (a money command found waiting is never run by itself). The kit counted that
+  prompt as a second run; the sale never executed in any of them.
+- **Fix:** the child records an "ask" (with its update, through the run's async context) when the
+  bot asks again instead of running; rule 1 (now `rule1Runs`) treats a run with an "ask" for the
+  same update in the same process as a prompt and counts every other run as an execution, exactly
+  as before (including a run killed before its command started). New: asking again about a command
+  that had already finished is a violation.
+- **Tests:** `test/randomcrash-rule1.test.js` Q1–Q9: the seed-519 pattern passes; genuine duplicate
+  executions are still caught (finished then run again; interrupted money command run again; killed,
+  asked, then executed in a third process); an ask from another process or update exempts nothing;
+  view and re-runnable commands unchanged; end to end with the real bot (a "/sell all" waiting after
+  a start is recorded as an ask and nothing is sold; one sent while running is an execution).
+  Mutation checks: with prompts counted again, asks from any process accepted, the "already ran"
+  check removed, every run exempted, or the child not recording (or not tagging) the prompt, the
+  matching tests fail. The counter-check still finds exactly 12/25 (same seeds and rules).

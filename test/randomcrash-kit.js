@@ -226,21 +226,7 @@ export async function runScenario(script, { noCommandLog = false } = {}) {
   const said = (re) => sent.some((m) => re.test(m.text ?? ''));
 
   // 1: no update runs twice (except an interrupted re-runnable or view command, once more); no coin sold twice
-  const runs = new Map();
-  for (const x of recs) {
-    if (x.kind === 'run') runs.set(x.u, [...(runs.get(x.u) ?? []), { ...x, done: false }]);
-    if (x.kind === 'ran') {
-      const list = runs.get(x.u) ?? [];
-      const open = list.find((y) => !y.done && y.pid === x.pid);
-      if (open) open.done = true;
-    }
-  }
-  for (const [u, list] of runs) {
-    if (list.length < 2) continue;
-    const first = list[0];
-    const okAgain = !first.done && first.type === 'typed' && (RERUNNABLE.has(first.cmd) || first.risk === 'view') && list.length === 2;
-    if (!okAgain) v(1, `update ${u} (${first.type} ${first.cmd} ${first.args ?? ''}) ran ${list.length} times${first.done ? ' although the first run finished' : ''}`);
-  }
+  for (const d of rule1Runs(recs)) v(1, d);
   const sells = (state?.history ?? []).filter((h) => h.side === 'sell' && h.mode === 'practice');
   const perMint = new Map();
   for (const h of sells) perMint.set(h.mint, (perMint.get(h.mint) ?? 0) + 1);
@@ -277,6 +263,41 @@ export async function runScenario(script, { noCommandLog = false } = {}) {
   const facts = { coins: k.mints.length, sold: k.mints.filter((m) => !open.has(m)).length, messages: sentUpdates.length, kill: script.kill.kind, botMessages: sent.length };
   await k.close();
   return { seed: script.seed, violations, facts };
+}
+
+/**
+ * Rule 1 (runs): no Telegram update is executed twice, except an interrupted re-runnable or view
+ * command, once more. Counts actual executions: a run in which the bot only asked you to confirm
+ * again (an 'ask' record for the same update in the same process) is a confirmation prompt, not an
+ * execution (seed 519, 1 Dec: the first run was killed before its command started, and after the
+ * restart the bot correctly asked again; that prompt was counted as a second run). Every other run
+ * still counts, including one killed before its command started. Asking again about a command that
+ * had already finished is a violation. Returns the problems found (texts).
+ */
+export function rule1Runs(recs) {
+  const problems = [];
+  const runs = new Map();
+  for (const x of recs) {
+    if (x.kind === 'run') runs.set(x.u, [...(runs.get(x.u) ?? []), { ...x, done: false, ask: false }]);
+    if (x.kind === 'ran' || x.kind === 'ask') {
+      const list = runs.get(x.u) ?? [];
+      const open = list.find((y) => !y.done && y.pid === x.pid);
+      if (open && x.kind === 'ran') open.done = true;
+      if (open && x.kind === 'ask') open.ask = true;
+    }
+  }
+  for (const [u, list] of runs) {
+    const label = `update ${u} (${list[0].type} ${list[0].cmd} ${list[0].args ?? ''})`;
+    for (const a of list.filter((y) => y.ask)) {
+      if (list.some((y) => !y.ask && y.done && y.at <= a.at)) problems.push(`${label}: asked again although it had already run`);
+    }
+    const executions = list.filter((y) => !y.ask);
+    if (executions.length < 2) continue;
+    const first = executions[0];
+    const okAgain = !first.done && first.type === 'typed' && (RERUNNABLE.has(first.cmd) || first.risk === 'view') && executions.length === 2;
+    if (!okAgain) problems.push(`${label} ran ${executions.length} times${first.done ? ' although the first run finished' : ''}`);
+  }
+  return problems;
 }
 
 /** Runs seeds [from, from + count). Calls onResult after each. */
