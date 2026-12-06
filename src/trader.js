@@ -369,10 +369,12 @@ export class CopyTrader extends EventEmitter {
       this.counters.txSeen++;
       this.counters.tradesSeen += events.length;
       this.walletActivity[owner] = this.now();
-      // Step 4c: when the trader's trade happened. The block time (whole seconds, on-chain) when the
-      // transaction has one; otherwise when it reached us (never earlier than the trade itself).
-      const bt = Number(tx?.blockTime);
-      const tradeAt = Number.isFinite(bt) && bt > 0 ? bt * 1000 : receivedAt;
+      // Step 4c: when the trader's trade happened. The trade can't be later than when it reached us, so
+      // that is an upper bound; a valid on-chain block time (whole seconds) earlier than it is used instead.
+      // A missing, invalid or future block time (bogus, or this computer's clock behind) leaves the
+      // arrival time: the age is then measured from arrival, never from a time after it.
+      const bt = typeof tx?.blockTime === 'number' ? tx.blockTime : NaN;
+      const tradeAt = Number.isFinite(bt) && bt > 0 ? Math.min(bt * 1000, receivedAt) : receivedAt;
       for (const ev of events) {
         ev.tradeAt = tradeAt;
         this.log.info(`${this.walletName(owner)} ${ev.side} ${ev.mint} (${signature.slice(0, 10)}…)`);
@@ -415,16 +417,8 @@ export class CopyTrader extends EventEmitter {
     const saveBlock = this.saveBlockReason();
     if (saveBlock) return this.log.warn(`Not copying buys: ${saveBlock}`);
     if (book[ev.mint] || this.inFlight.has(key)) return this.log.info('Already holding this token, not buying again');
-    // Step 4c: too late to copy. Measured now, after the transaction was loaded, so slow loading counts.
-    // A trade time in the future (the computer's clock is behind) is not "old".
-    const ageMs = this.now() - (Number.isFinite(ev.tradeAt) ? ev.tradeAt : this.now());
-    if (ageMs > MAX_COPY_AGE_MS) {
-      this.log.warn(`Not copying ${this.walletName(owner)}'s buy of ${ev.mint}: their trade is ${Math.round(ageMs / 1000)} s old (limit ${MAX_COPY_AGE_MS / 1000} s)`);
-      return this.notifyOnce(
-        `late:${mode}:${Math.floor(this.now() / 3_600_000)}`,
-        `⏭ Skipped a buy by <b>${who}</b>: their trade was ${Math.round(ageMs / 1000)} s old when I could copy it (I only copy buys up to ${MAX_COPY_AGE_MS / 1000} s old, because a late copy buys at a different price). Sells are always copied. I won't repeat this for an hour.\nIf this happens on every buy, check that this computer's clock is right.`,
-      );
-    }
+    // Step 4c: too late to copy (checked again just before buying, in doBuy).
+    if (await this.copyTooLate(mode, owner, ev, receivedAt)) return;
     // Step 4b: a buy paid in dollars needs a fresh SOL price (its size in SOL depends on it).
     if (ev.usdChange < -USD_PAID_MIN && !this.solPriceFresh()) {
       const why = this.solPriceUsd == null || this.solPriceAt == null ? 'I have no SOL price yet' : `my SOL price is ${Math.round((this.now() - this.solPriceAt) / 60_000)} minutes old`;
@@ -476,6 +470,24 @@ export class CopyTrader extends EventEmitter {
     } finally {
       this.inFlight.delete(key);
     }
+  }
+
+  /**
+   * Step 4c: true (after logging, and telling Alex at most once an hour) when the trader's trade is older
+   * than MAX_COPY_AGE_MS right now. The age counts from ev.tradeAt (set by processTx: the block time,
+   * never later than arrival) or, for a direct call without it, from when the buy was received.
+   */
+  async copyTooLate(mode, owner, ev, receivedAt) {
+    const from = Number.isFinite(ev.tradeAt) ? ev.tradeAt : Number.isFinite(receivedAt) ? receivedAt : this.now();
+    const ageMs = this.now() - from;
+    if (ageMs <= MAX_COPY_AGE_MS) return false;
+    const who = esc(this.walletName(owner));
+    this.log.warn(`Not copying ${this.walletName(owner)}'s buy of ${ev.mint}: their trade is ${Math.round(ageMs / 1000)} s old (limit ${MAX_COPY_AGE_MS / 1000} s)`);
+    await this.notifyOnce(
+      `late:${mode}:${Math.floor(this.now() / 3_600_000)}`,
+      `⏭ Skipped a buy by <b>${who}</b>: their trade was ${Math.round(ageMs / 1000)} s old when I could copy it (I only copy buys up to ${MAX_COPY_AGE_MS / 1000} s old, because a late copy buys at a different price). Sells are always copied. I won't repeat this for an hour.\nIf this happens on every buy, check that this computer's clock is right.`,
+    );
+    return true;
   }
 
   async doBuy(mode, owner, ev, signature, receivedAt, s) {
@@ -538,6 +550,9 @@ export class CopyTrader extends EventEmitter {
         }
       }
     }
+
+    // Step 4c, second check: the quote and the safety checks above take time; the age counts up to the buy itself.
+    if (await this.copyTooLate(mode, owner, ev, receivedAt)) return;
 
     let result;
     try {

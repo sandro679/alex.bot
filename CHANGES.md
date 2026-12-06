@@ -747,3 +747,23 @@ the wallet, live code and `LIVE_LOCK` are unchanged.
 - **One existing test input completed, no expected result changed:** `test/realdata.test.js` replays a
   real USDC-paid buy with a set SOL price of $140; it now also sets when that price was refreshed
   (`solPriceAt`), which the scenario always meant (a current price). Its assertions are unchanged.
+
+### Step 4c follow-up: the copy age can't be understated by a bad block time, and is checked again just before buying
+
+Found in a focused re-check of `f79b3ba` (6 Dec). Copy-buy path only (`src/trader.js`).
+- **A future block time no longer makes a late buy look fresh.** Before, a block time ahead of this
+  computer's clock counted as "not old", even when the transaction had reached the bot minutes ago
+  (shown: a year-2100 block time on a buy received 10 minutes earlier was copied). The trade can't be
+  later than its arrival, so the trade time is now the earlier of the block time and the arrival
+  time. A block time that isn't a positive number (missing, null, 0, negative, text, NaN) is ignored
+  and the arrival time is used.
+- **The age is checked a second time, right before the buy.** The first check runs before the price
+  quote and the token safety checks, which can take seconds; a buy that passed at 119 s could be
+  placed later. Both checks share one function (`copyTooLate`). A buy handed over without a trade
+  time counts from when it was received.
+- **Known limit (not changed):** in the faster "transaction" stream mode (Helius Developer plan) the
+  notification carries no block time, and in the default mode a node can return none. The age then
+  counts from arrival, so a delay *before* the notification reached the bot can't be seen.
+- **Tests:** 3 new in `test/execution-safety.test.js` (missing/invalid/future block times with late
+  and fresh arrivals; the stream path with a slow safety check and a slow quote; a buy without a trade
+  time); no existing test or expected result changed. Mutation checks: 17/17 caught.

@@ -112,6 +112,73 @@ test('4c: sells are never skipped for age, and a trade time in the future (clock
   assert.ok(trader.book()[f], 'block time 5 min ahead of this computer: copied');
 });
 
+test('4c regression: a missing, invalid or future block time never makes a late arrival look fresh', async () => {
+  const { trader, owner, coin, now } = await setup();
+  const late = now() - MAX_COPY_AGE_MS - 1; // reached the bot 120.001 s ago
+  const cases = [['missing', undefined], ['null', null], ['0', 0], ['negative', -5], ['text', '1700000000'], ['NaN', NaN], ['5 min ahead', (now() + 300_000) / 1000], ['year 2100', Date.parse('2100-01-01') / 1000]];
+  for (const [name, bt] of cases) {
+    const m = coin();
+    const tx = solBuyTx(owner, m);
+    if (bt !== undefined) tx.blockTime = bt;
+    await trader.processTx(tx, `r-${name}`, [owner], late);
+    assert.equal(trader.book()[m], undefined, `block time ${name}: skipped (age counted from arrival)`);
+  }
+  // The same values with a fresh arrival are copied: an unusable block time alone is not a reason to skip.
+  for (const [name, bt] of cases) {
+    const m = coin();
+    const tx = solBuyTx(owner, m);
+    if (bt !== undefined) tx.blockTime = bt;
+    await trader.processTx(tx, `f-${name}`, [owner], now());
+    assert.ok(trader.book()[m], `block time ${name}, just arrived: copied`);
+  }
+});
+
+test('4c regression: the transaction-stream path (no block time) counts from arrival, and the age is checked again just before buying', async () => {
+  const { trader, owner, coin, jupiter, buys, tick, now } = await setup();
+  const a = coin();
+  await trader.onTransaction(solBuyTx(owner, a), 't1', now() - MAX_COPY_AGE_MS - 1);
+  assert.equal(trader.book()[a], undefined, 'arrived 120.001 s ago: skipped');
+
+  // Arrived 100 s ago (passes the first check), then the safety check takes 21 s: too late to buy.
+  const b = coin();
+  const mintInfo = trader.rpc.getMintInfo;
+  trader.rpc.getMintInfo = async (...x) => {
+    tick(21_000);
+    return mintInfo(...x);
+  };
+  await trader.onTransaction(solBuyTx(owner, b), 't2', now() - 100_000);
+  trader.rpc.getMintInfo = mintInfo;
+  assert.equal(trader.book()[b], undefined, 'slow safety check pushed it past 120 s: not bought');
+
+  // Arrived 100 s ago, then the price quote takes 21 s: too late to buy.
+  const c = coin();
+  const order = jupiter.order.bind(jupiter);
+  jupiter.order = async (q) => {
+    if (q.outputMint === c) tick(21_000);
+    return order(q);
+  };
+  await trader.onTransaction(solBuyTx(owner, c), 't3', now() - 100_000);
+  jupiter.order = order;
+  assert.equal(trader.book()[c], undefined, 'slow quote pushed it past 120 s: not bought');
+  assert.equal(buys(), 2, 'b and c each asked for a quote only; neither was filled (both books are empty above)');
+
+  // Arrived 100 s ago and decided at once: copied.
+  const d = coin();
+  await trader.onTransaction(solBuyTx(owner, d), 't4', now() - 100_000);
+  assert.ok(trader.book()[d], 'within 120 s at the buy itself: copied');
+});
+
+test('4c regression: a buy handed over without a trade time counts its age from when it was received', async () => {
+  const { trader, owner, coin, now } = await setup();
+  const ev = (mint) => ({ side: 'buy', mint, amount: 1_000_000n, sizeSol: 1, usdChange: 0, solChange: -1 });
+  const a = coin();
+  await trader.copyBuy(owner, ev(a), 'd1', now() - MAX_COPY_AGE_MS - 1);
+  assert.equal(trader.book()[a], undefined, 'received 120.001 s ago: skipped');
+  const b = coin();
+  await trader.copyBuy(owner, ev(b), 'd2', now());
+  assert.ok(trader.book()[b], 'received now: copied');
+});
+
 test('4c: the skip notice is sent at most once an hour; every skip is still logged', async () => {
   const { trader, owner, coin, alerts, tick, now } = await setup();
   const old = () => solBuyTx(owner, coin(), { blockTime: (now() - 10 * 60_000) / 1000 });
