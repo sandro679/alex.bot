@@ -28,13 +28,21 @@ test('Claude: calls tools, feeds results back, and replies', async () => {
   const { trader } = makeTrader();
   const A = randomAddress();
   try {
-    const agent = new AiAgent({ provider: 'claude', apiKey: 'sk-ant-test-key-123456789', baseUrl: ai.url, toolbox: createToolbox({ trader }), log: quietLog });
+    const toolbox = createToolbox({ trader });
+    const agent = new AiAgent({ provider: 'claude', apiKey: 'sk-ant-test-key-123456789', baseUrl: ai.url, toolbox, log: quietLog });
     ai.script.push(claudeToolUse('add_wallet', { address: A, name: 'king' }), claudeToolUse('change_setting', { setting: 'buy', value: 0.25 }, 'tu2'), claudeText('Done! Copying king with 0.25 SOL per buy.'));
     const r = await agent.chat('telegram', `copy ${A} as king and use 0.25 sol`);
     assert.equal(r.text, 'Done! Copying king with 0.25 SOL per buy.');
     assert.deepEqual(r.steps, [{ tool: 'add_wallet', ok: true }, { tool: 'change_setting', ok: true }]);
+    // Step 1 (approved requirement change: the AI no longer acts without your tap). Its two changes are
+    // only Approve buttons: nothing has changed until each is tapped, and each works once.
+    assert.equal(trader.state.wallets[A], undefined, 'not copied before the tap');
+    assert.equal(trader.settings().buySol, 0.1, 'buy size unchanged before the tap');
+    assert.deepEqual(r.actions.map((a) => [a.kind, a.label]), [['approve', `Start copying king (${A})`], ['approve', 'Change "SOL per copied buy" to 0.25']]);
+    for (const a of r.actions) assert.equal((await toolbox.approve(a.id)).ok, true);
     assert.equal(trader.state.wallets[A].name, 'king');
     assert.equal(trader.settings().buySol, 0.25);
+    for (const a of r.actions) assert.match((await toolbox.approve(a.id)).error, /already used/);
 
     // The request was a proper Anthropic Messages call with tools and the tool results.
     const first = ai.requests[0];
@@ -360,9 +368,24 @@ test('set_wallet_size: the AI can give one trader its own buy size', async () =>
   const A = randomAddress();
   await trader.addWallet(A, 'king');
   const box = createToolbox({ trader });
-  assert.deepEqual(await box.run('set_wallet_size', { wallet: 'KING', sol: 0.2 }), { ok: true, wallet: 'king', buy_sol: 0.2, own_size: true });
+  // Step 1: the AI's change is an Approve button; your tap makes it, with the same result as before.
+  const actions = [];
+  const asked = await box.run('set_wallet_size', { wallet: 'KING', sol: 0.2 }, actions);
+  assert.equal(asked.nothing_changed_yet, true);
+  assert.equal((await box.run('list_wallets', {}))[0].buy_sol, 0.1, 'unchanged before the tap');
+  assert.deepEqual(actions.map((a) => a.label), [`Buy 0.2 SOL per copied buy from king (${A})`]);
+  assert.deepEqual(await box.approve(actions[0].id), { ok: true, summary: `Buy 0.2 SOL per copied buy from king (${A})`, result: { ok: true, wallet: 'king', buy_sol: 0.2, own_size: true } });
   assert.equal((await box.run('list_wallets', {}))[0].buy_sol, 0.2);
-  assert.match((await box.run('set_wallet_size', { wallet: 'king', sol: 500 })).error, /between/);
-  assert.match((await box.run('set_wallet_size', { wallet: 'ghost', sol: 1 })).error, /No copied wallet/);
-  assert.deepEqual(await box.run('set_wallet_size', { wallet: 'king', sol: 0 }), { ok: true, wallet: 'king', buy_sol: 0.1, own_size: false });
+  // 500 SOL: refused at once by the hard limit (it used to be refused by the 0.001–100 range check,
+  // which still applies below the hard limit: see 0.0001).
+  const big = await box.run('set_wallet_size', { wallet: 'king', sol: 500 });
+  assert.match(big.error, /hard limit of 0\.5 SOL/);
+  assert.equal(big.refused_by_safety_rule, true);
+  const tiny = [];
+  await box.run('set_wallet_size', { wallet: 'king', sol: 0.0001 }, tiny);
+  assert.match((await box.approve(tiny[0].id)).error, /at least 0\.001/);
+  assert.match((await box.run('set_wallet_size', { wallet: 'ghost', sol: 0.1 })).error, /No copied wallet/);
+  const back = [];
+  await box.run('set_wallet_size', { wallet: 'king', sol: 0 }, back);
+  assert.deepEqual((await box.approve(back[0].id)).result, { ok: true, wallet: 'king', buy_sol: 0.1, own_size: false });
 });

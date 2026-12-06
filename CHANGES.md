@@ -767,3 +767,66 @@ Found in a focused re-check of `f79b3ba` (6 Dec). Copy-buy path only (`src/trade
 - **Tests:** 3 new in `test/execution-safety.test.js` (missing/invalid/future block times with late
   and fresh arrivals; the stream path with a slow safety check and a slow quote; a buy without a trade
   time); no existing test or expected result changed. Mutation checks: 17/17 caught.
+
+### Step 1: AI permission control — every AI change waits for your tap; hard limits the AI can't override (practice only)
+
+Fixes the audit finding "the AI acts without a tap" (High). `LIVE_LOCK` is unchanged and permanent;
+nothing here can switch to live mode, sign or touch keys.
+- **One backend gate (`src/policy.js`, `decide`).** Every tool call the AI makes passes it before
+  anything runs. Reading, and preparing a sale (which already needed your tap), are allowed. Pausing
+  happens at once (it only lowers risk). **Every other change** (settings, adding, removing or
+  renaming wallets, per-wallet buy sizes, resuming) only creates an **Approve** button. Unknown tools,
+  bad input and values above a hard limit are refused. The AI has no other way in: it only calls
+  `toolbox.run`, and the toolbox exposes only `run`, `approve`, `decline` and the tool list.
+- **Approvals:** in Telegram (✅ Approve / ✖ No) and in the app's chat. Each is bound to the exact,
+  cleaned change shown on the button (a frozen copy, not the AI's object), works once, expires after
+  10 minutes, and is kept only in memory, so a restart cancels every pending approval. At the tap the
+  rules are checked again (a wallet removed meanwhile, a limit) before anything changes. A change that
+  couldn't work anyway (invalid address, unknown wallet, the bot's own wallet, 25 wallets) is refused
+  at once instead of becoming a button. At most 20 are pending.
+- **Hard limits** (SOL): per buy, per coin and per day, from `.env` only (`HARD_MAX_BUY`,
+  `HARD_MAX_COIN`, `HARD_MAX_DAILY`); empty means 0.5 / 0.5 / 10. Read once at start, checked (a
+  value that isn't a positive number stops the start), frozen. The trader applies them to every
+  copied buy whatever the settings, per-wallet size or smart size say: a bigger buy size buys the
+  hard limit (said once an hour); the daily hard limit wins over a higher daily setting, and its
+  message says it can only be changed in `.env`. The AI can't even propose a buy size, coin maximum
+  or daily limit above them, and `get_overview` shows them. A trader created without limits gets the
+  defaults, so no path runs without them.
+- **The AI's instructions** now say it changes nothing by itself and must say what is waiting.
+- **Independent review (fresh reviewer, 6 Dec): "Not yet", fixed before commit.**
+  - H1 (introduced by this change): an `await` for the hard-limit notice sat between the limit checks
+    and the moment a buy was registered, so buys arriving together could pass the daily hard limit
+    (reproduced: 2.0 SOL against 1). H2 (older): two wallets buying the same coin at once could both
+    buy it. M1 (older): buys still running were counted at the current buy's size. **Fix:** one
+    synchronous claim block: the holding, position, loss and daily checks and the registration of the
+    buy run with no `await` in between, and running buys reserve their own SOL (`reservedBuys`).
+  - M2: Telegram cut the Approve button text at 60 characters, so a value could look different (30
+    shown as 3). Buttons now carry only a number (`✅ Approve #1`, `✖ No #1`); the full change is in
+    the message text.
+  - M3: wallet approvals were bound to a name; a rename before the tap could hit another wallet. Now
+    bound to the address, and the button text shows name and address.
+  - Low, fixed: "No" says truthfully what happened (already made, already declined, expired, unknown);
+    proposals of a buy size are checked against the lower of the per-buy and per-coin limits;
+    add-wallet approvals show the full address; approval-only replies no longer show a second "No".
+  - Low, not changed (fail safe): one tap clears all buttons on that Telegram message; the 10-minute
+    expiry follows the computer's clock (an expired approval stays expired if the clock is set back,
+    but a clock set back before expiry lengthens it); 20 new proposals push out the oldest pending one.
+- **Tests:** new `test/policy.test.js` (7 tests: every tool's verdict and the exact change shown;
+  refusals for unknown tools including JavaScript-internal names and bad input; hard-limit refusals and
+  "exactly at the limit"; approvals bound, once, 10-minute edge, declined, restart, at most 20;
+  the toolbox end to end including the re-check at the tap; hard limits on real copied buys per buy,
+  per coin, per wallet and per day; limits from `.env`, validated, frozen and wired into the bot; the
+  live lock and that the AI can't approve; buys arriving together against each hard limit; a wallet
+  renamed before the tap; truthful "No" replies; mutation checks 32/32). The app test now also approves and declines through the
+  app (`/api/ai/approve`) and in Telegram (`ap!`), including a second tap and an unknown approval.
+- **Existing tests changed because the requirement changed (approved: the AI no longer acts without a
+  tap), each made at least as strict:** `test/ai.test.js` "Claude: calls tools…" now checks nothing
+  changed after the AI's turn, the two exact Approve buttons, the change after each tap, and that a
+  second tap does nothing. "set_wallet_size" checks the same flow; its 500 SOL case is now refused by
+  the hard limit (stronger than the old 0.001–100 range check, which is still tested with 0.0001).
+  `test/app.test.js` "chat like Grok" checks the wallet isn't copied before the tap and is after it.
+- **Verification note (long test, not changed):** in one 20-minute run the "panic sell" phase ended with
+  3 practice positions open. Its pause log shows the test's own simulated user sent `/resume` during that
+  phase (19.1 min), so copying correctly resumed while the test was selling everything. The same
+  resume appears in earlier runs before Step 1, and the rerun passed. A race in the test, not in the
+  bot; changing the test needs Alex's approval.

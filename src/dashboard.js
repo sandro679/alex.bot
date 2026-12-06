@@ -549,6 +549,16 @@ async function route(ctx, method, pathname, body) {
       }
       return reply;
     }
+    case '/api/ai/approve': {
+      // Step 1: your tap on an AI-proposed change (or "No"). Runs exactly the change shown, once.
+      needBot();
+      if (!bot.toolbox) fail('Chat is not ready yet.');
+      const id = String(body.id ?? '');
+      if (body.approve !== true) return { ok: true, message: bot.toolbox.decline(id).message };
+      const r = await bot.toolbox.approve(id);
+      if (r.error) fail(r.error);
+      return { ok: true, message: `Done: ${r.summary}.` };
+    }
     case '/api/ai/reset':
       needBot();
       bot.ai?.reset('app');

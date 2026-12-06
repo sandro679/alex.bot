@@ -7,6 +7,7 @@ import { signTransaction } from './wallet.js';
 import { orderError } from './jupiter.js';
 import { esc, short, fmtSol, fmtSigned, fmtToken, pct, chartLink, txLink, tokenName, modeLabel } from './format.js';
 import { tripView } from './vs.js';
+import { hardLimitsFrom } from './policy.js';
 import { LIVE_LOCK, liveLocked, liveSwitchRefusal, recordBlockedExit, blockedExitAlert, alertButton } from './wallet-identity.js';
 
 const LAMPORTS_PER_SOL = 1e9;
@@ -83,8 +84,11 @@ function addTraderSell(t, ev, now) {
 }
 
 export class CopyTrader extends EventEmitter {
-  constructor({ store, rpc, jupiter, keypair = null, notify = async () => {}, log = console, defaults, timezone = 'Asia/Tbilisi', now = () => Date.now(), summaryHour = 21 }) {
+  constructor({ store, rpc, jupiter, keypair = null, notify = async () => {}, log = console, defaults, timezone = 'Asia/Tbilisi', now = () => Date.now(), summaryHour = 21, hardLimits = {} }) {
     super();
+    // Step 1: hard limits per buy, per coin and per day. From .env only (defaults otherwise), checked and
+    // frozen here; nothing at runtime can change them, and every buy below stays under them.
+    this.hardLimits = hardLimitsFrom(hardLimits);
     this.store = store;
     this.rpc = rpc;
     this.jupiter = jupiter;
@@ -111,6 +115,7 @@ export class CopyTrader extends EventEmitter {
     this.counters = { txSeen: 0, tradesSeen: 0 };
     this.walletActivity = {};
     this.inFlight = new Map(); // "mode:mint" -> running trade
+    this.reservedBuys = new Map(); // "mode:mint" -> SOL reserved by a buy still running (daily limit)
     this.solPriceUsd = null;
     this.solPriceAt = null; // when solPriceUsd was last refreshed (step 4b)
     this.solBalance = null; // lamports in the bot wallet
@@ -431,9 +436,21 @@ export class CopyTrader extends EventEmitter {
     if (ev.sizeSol != null && ev.sizeSol < s.minTraderBuySol) {
       return this.log.info(`Trader buy of ${fmtSol(ev.sizeSol)} SOL is below the ${s.minTraderBuySol} SOL minimum`);
     }
-    // Buys still running count too, so two buys at the same moment can't both slip past the limits.
-    const pendingBuys = [...this.inFlight.keys()].filter((k) => k.startsWith(`${mode}:`) && !book[k.slice(mode.length + 1)]).length;
-    if (Object.keys(book).length + pendingBuys >= s.maxOpenPositions) {
+    // Step 1: the hard limits win over every setting (per buy and per coin: the bot buys a coin once).
+    const hl = this.hardLimits;
+    const buyCap = Math.min(hl.maxBuySol, hl.maxCoinSol);
+    const capped = s.buySol > buyCap;
+    if (capped) s.buySol = buyCap;
+    const dailyHard = s.dailyLimitSol > hl.maxDailySol;
+    if (dailyHard) s.dailyLimitSol = hl.maxDailySol;
+
+    // ---- The claim. From here to inFlight.set there is no await, so two buys at the same moment can't
+    // both pass the checks (same coin twice, or together over the daily or position limits). Buys still
+    // running count with their own reserved SOL, not this buy's size.
+    if (book[ev.mint] || this.inFlight.has(key)) return this.log.info('Already holding this token, not buying again');
+    const pending = [...this.reservedBuys].filter(([k]) => k.startsWith(`${mode}:`) && !book[k.slice(mode.length + 1)]);
+    const reservedSol = pending.reduce((sum, [, sol]) => sum + sol, 0);
+    if (Object.keys(book).length + pending.length >= s.maxOpenPositions) {
       // Said at most once every 3 hours: a busy trader would otherwise trigger this on every buy.
       return this.notifyOnce(
         `maxpos:${mode}:${Math.floor(this.now() / (3 * 3_600_000))}`,
@@ -447,10 +464,10 @@ export class CopyTrader extends EventEmitter {
         `🛑 <b>Daily loss limit reached</b> · ${modeLabel(mode)}\nToday's closed trades lost ${fmtSol(-daily.pnl[mode])} SOL (your limit is ${fmtSol(s.dailyLossLimitSol)}), so I won't copy new buys until tomorrow. Sells are still copied.\nChange it with <code>/set maxloss 1</code>`,
       );
     }
-    if (daily.spent[mode] + (pendingBuys + 1) * s.buySol > s.dailyLimitSol + 1e-9) {
+    if (daily.spent[mode] + reservedSol + s.buySol > s.dailyLimitSol + 1e-9) {
       return this.notifyOnce(
         `daily:${mode}`,
-        `🛑 Daily limit reached: the bot has spent ${fmtSol(daily.spent[mode])} of ${fmtSol(s.dailyLimitSol)} SOL today, so it won't copy more buys until tomorrow. Sells are still copied.\nChange it with <code>/set daily 2</code>`,
+        `🛑 Daily limit reached: the bot has spent ${fmtSol(daily.spent[mode])} of ${fmtSol(s.dailyLimitSol)} SOL today, so it won't copy more buys until tomorrow. Sells are still copied.\n${dailyHard ? 'This is the hard limit per day (HARD_MAX_DAILY in the .env file); it can only be changed there.' : 'Change it with <code>/set daily 2</code>'}`,
       );
     }
     if (mode === 'live') {
@@ -462,13 +479,22 @@ export class CopyTrader extends EventEmitter {
         );
       }
     }
-
+    if (capped) {
+      this.log.warn(`Buy size above the hard limit; buying ${buyCap} SOL`);
+      // Not awaited: the claim below must follow the checks above without a pause.
+      this.notifyOnce(
+        `hardbuy:${mode}:${Math.floor(this.now() / 3_600_000)}`,
+        `🧱 Your buy size is above the hard limit of ${fmtSol(buyCap)} SOL per buy, so I buy ${fmtSol(buyCap)} SOL. The hard limits are set only in the .env file (HARD_MAX_BUY, HARD_MAX_COIN). I won't repeat this for an hour.`,
+      ).catch(() => {});
+    }
+    this.reservedBuys.set(key, s.buySol);
     const run = this.doBuy(mode, owner, ev, signature, receivedAt, s);
     this.inFlight.set(key, run);
     try {
       await run;
     } finally {
       this.inFlight.delete(key);
+      this.reservedBuys.delete(key);
     }
   }
 

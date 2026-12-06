@@ -162,6 +162,7 @@ async function startLocked(config, { log, locks }) {
     defaults: config.defaults,
     timezone: config.timezone,
     summaryHour: config.summaryHour,
+    hardLimits: config.hardLimits, // Step 1: from .env only
   });
   const stream = new WalletStream({ url: config.wsUrl, mode: config.useTransactionSubscribe ? 'transaction' : 'logs', log });
 

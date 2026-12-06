@@ -1,6 +1,7 @@
 // What the chat brain is allowed to do. Each tool maps to a safe bot action.
-// It can read everything, change settings, pause, add/remove wallets, and PREPARE a sell
-// (you still tap a button to confirm). It cannot go live or touch keys.
+// It can read everything and pause at once. Every other change it asks for (settings, wallets, buy
+// sizes, resuming) only becomes an Approve button you tap (Step 1, src/policy.js); it PREPARES a sell
+// the same way. It can't go live, change the hard limits or touch keys.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import { detectSwaps, describeTx, notTradeKind, FEE_KIND, SOL_MINT, USDC_MINT } 
 import { MODES } from './trader.js';
 import { teamStatus } from './team.js';
 import { tripView, vsSummary } from './vs.js';
+import { decide, Approvals } from './policy.js';
 
 const round = (n, d = 4) => (n == null || !Number.isFinite(n) ? null : Math.round(n * 10 ** d) / 10 ** d);
 const obj = (properties = {}, required = []) => ({ type: 'object', properties, required });
@@ -286,6 +288,7 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
         wallets_copied: Object.keys(t.state.wallets).length,
         open_positions: { practice: t.positionsList('practice').length, live: t.positionsList('live').length },
         sol_price_usd: round(t.solPriceUsd, 2),
+        hard_limits_sol: { per_buy: t.hardLimits.maxBuySol, per_coin: t.hardLimits.maxCoinSol, per_day: t.hardLimits.maxDailySol, note: 'Set only in .env (HARD_MAX_BUY, HARD_MAX_COIN, HARD_MAX_DAILY). Nobody can change them from chat or the app.' },
         settings: Object.fromEntries(Object.entries(SETTINGS).map(([n, d]) => [n, { value: s[d.key], meaning: d.label }])),
       };
     },
@@ -570,12 +573,72 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
     },
   };
 
+  // Step 1: every AI tool call passes the policy first. Changes wait for your tap.
+  const approvals = new Approvals({ now: () => t.now() });
+  // Wallet changes are bound to the address (M3): the button shows the name and the address, and the tap
+  // acts on that address only, even if names change in between.
+  const nameOf = (w) => {
+    const a = t.findWallet(w);
+    return a ? `${t.walletName(a)} (${a})` : w;
+  };
+  const WALLET_TOOLS = ['remove_wallet', 'set_wallet_size', 'rename_wallet'];
+  const check = (name, input) => decide(name, input, { hardLimits: t.hardLimits, walletName: nameOf });
+  const unknownWallet = () => ({ error: 'No copied wallet with that name or address', copied: Object.values(t.state.wallets).map((w) => w.name) });
+  const precheck = (name, input) => {
+    if (name === 'add_wallet') {
+      if (keypair && input.address === keypair.address) return { error: "That is the bot's own wallet" };
+      if (!t.state.wallets[input.address] && Object.keys(t.state.wallets).length >= 25) return { error: 'Already copying 25 wallets' };
+    }
+    if (WALLET_TOOLS.includes(name) && !t.state.wallets[input.wallet]) return unknownWallet();
+    return null;
+  };
+
   return {
     definitions: TOOL_DEFINITIONS,
     async run(name, input, actions = []) {
+      if (WALLET_TOOLS.includes(name) && input && typeof input === 'object') {
+        const a = t.findWallet(String(input.wallet ?? '').trim());
+        if (!a) return unknownWallet();
+        input = { ...input, wallet: a };
+      }
+      const d = check(name, input);
+      if (d.verdict === 'refuse') return { error: d.reason, ...(d.safety ? { refused_by_safety_rule: true } : {}) };
+      if (d.verdict === 'approve') {
+        // A change that couldn't work anyway (unknown wallet, the bot's own wallet, too many wallets) is
+        // refused at once instead of becoming a button.
+        const bad = precheck(name, d.input);
+        if (bad) return bad;
+        const a = approvals.create({ tool: name, input: d.input, summary: d.summary });
+        actions.push({ kind: 'approve', id: a.id, label: d.summary, expiresAt: a.expiresAt });
+        return { ok: true, nothing_changed_yet: true, waiting_for_user_to_tap_approve: true, change: d.summary, approval_expires_in_minutes: Math.round(approvals.ttlMs / 60_000) };
+      }
       const fn = handlers[name];
       if (!fn) return { error: `Unknown tool ${name}` };
       return fn(input ?? {}, actions);
+    },
+    /** Your tap on Approve: runs exactly the change that was shown, once, if it is still allowed. */
+    async approve(id) {
+      const r = approvals.take(id);
+      if (r.error) return { error: r.error };
+      const { tool, input, summary } = r.item;
+      const again = check(tool, input); // the rules are checked again at the moment of your tap
+      if (again.verdict === 'refuse') return { error: `Not done: ${again.reason}`, summary };
+      const bad = precheck(tool, input);
+      if (bad) return { error: `Not done: ${bad.error}`, summary };
+      const out = await handlers[tool]({ ...input }, []);
+      return out?.error ? { error: out.error, summary } : { ok: true, summary, result: out };
+    },
+    /** Your "No". Says truthfully what happened if the change was already done or gone. */
+    decline(id) {
+      const was = approvals.decline(id);
+      const message = {
+        pending: 'OK, nothing was changed.',
+        declined: 'You already said no. Nothing was changed.',
+        used: 'This change was already approved and made.',
+        expired: 'This approval had already expired. Nothing was changed.',
+        unknown: 'This approval is unknown or was cancelled by a restart. Nothing was changed.',
+      }[was];
+      return { ok: true, message };
     },
   };
 }

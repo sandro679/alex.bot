@@ -89,6 +89,12 @@ export function loadConfig({ env = process.env, envFile = path.join(ROOT, '.env'
       model: str('AI_MODEL'),
       baseUrl: str('AI_BASE_URL'),
     },
+    // Step 1: hard limits (SOL). Only from .env; empty means the practice defaults in src/policy.js.
+    hardLimits: {
+      maxBuySol: num('HARD_MAX_BUY', undefined),
+      maxCoinSol: num('HARD_MAX_COIN', undefined),
+      maxDailySol: num('HARD_MAX_DAILY', undefined),
+    },
     defaults: {
       buySol: num('BUY_SOL', 0.1),
       dailyLimitSol: num('DAILY_LIMIT_SOL', 1),

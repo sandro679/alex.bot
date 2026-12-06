@@ -276,6 +276,27 @@ test('chat like Grok: add an AI key in the app, chat in the app and in Telegram,
     const r = await api.post('/api/ai/chat', { text: 'status?' });
     assert.equal(r.text, 'Practice mode, no wallets yet.');
 
+    // Step 1 in the app: a change the AI asks for is an Approve button; "No" changes nothing, "Approve"
+    // makes exactly that change once, and an unknown (or restarted) approval changes nothing.
+    const askChange = async () => {
+      ai.script.push(() => ({ content: [{ type: 'tool_use', id: 'c1', name: 'change_setting', input: { setting: 'chase', value: 30 } }], stop_reason: 'tool_use' }), () => ({ content: [{ type: 'text', text: 'Tap Approve.' }], stop_reason: 'end_turn' }));
+      const c = await api.post('/api/ai/chat', { text: 'set chase to 30' });
+      assert.deepEqual(c.actions.map((a) => [a.kind, a.label]), [['approve', 'Change "No chasing: max % above their price" to 30']]);
+      return c.actions[0].id;
+    };
+    const chaseBefore = app.ctx.bot.trader.settings().maxChasePct;
+    const noId = await askChange();
+    assert.equal(app.ctx.bot.trader.settings().maxChasePct, chaseBefore, 'unchanged before any tap');
+    assert.equal((await api.post('/api/ai/approve', { id: noId, approve: false })).message, 'OK, nothing was changed.');
+    await assert.rejects(api.post('/api/ai/approve', { id: noId, approve: true }), /said no/);
+    assert.equal(app.ctx.bot.trader.settings().maxChasePct, chaseBefore);
+    const yesId = await askChange();
+    assert.equal((await api.post('/api/ai/approve', { id: yesId, approve: true })).message, 'Done: Change "No chasing: max % above their price" to 30.');
+    assert.equal(app.ctx.bot.trader.settings().maxChasePct, 30);
+    await assert.rejects(api.post('/api/ai/approve', { id: yesId, approve: true }), /already used/);
+    assert.equal((await api.post('/api/ai/approve', { id: yesId, approve: false })).message, 'This change was already approved and made.', '"No" after the change says so truthfully');
+    await assert.rejects(api.post('/api/ai/approve', { id: 'made-up-id', approve: true }), /unknown or was cancelled by a restart/);
+
     // "Are my bots running?" — the AI can look at the real team (wired through startBot).
     let teamResult = null;
     ai.script.push(
@@ -297,7 +318,19 @@ test('chat like Grok: add an AI key in the app, chat in the app and in Telegram,
     world.say(`please copy ${W} and call it whale`);
     const reply = await waitFor(() => world.lastSent(/Now copying whale/), { what: 'telegram AI reply' });
     assert.match(reply.text, /&lt;3/, 'AI text is escaped for Telegram');
+    // Step 1 (approved requirement change: the AI no longer acts without your tap). The AI's add is an
+    // Approve button bound to exactly this change; the wallet is copied only after the tap.
+    assert.equal(app.ctx.bot.trader.state.wallets[W], undefined, 'not copied before the tap');
+    assert.match(reply.text, new RegExp(`#1 waiting for your approval \\(expires in 10 minutes\\): Start copying whale \\(${W}\\)`));
+    // The button carries only a number, so it can never show a cut-off value (the full change is in the text).
+    assert.deepEqual(world.buttons(reply).map((b) => b.text), ['✅ Approve #1', '✖ No #1']);
+    const approve = world.buttons(reply).find((b) => b.text === '✅ Approve #1');
+    assert.match(approve.callback_data, /^ap!:[\w-]{12}$/);
+    world.tap(approve.callback_data, reply.id);
+    await waitFor(() => world.lastSent(/Done: Start copying whale/), { what: 'approval done' });
     assert.ok(app.ctx.bot.trader.state.wallets[W]);
+    world.tap(approve.callback_data, reply.id); // the same button again: nothing more happens
+    await waitFor(() => world.lastSent(/already used/), { what: 'second tap refused' });
 
     const bot = app.ctx.bot;
     const MINT = randomAddress();

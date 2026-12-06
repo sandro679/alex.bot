@@ -363,6 +363,22 @@ export class Commands {
           );
           break;
         }
+        case 'ap!': {
+          // Step 1: your tap on an AI-proposed change. Runs exactly what the button showed, once.
+          await buttons(null);
+          const tb = this.getBot?.()?.toolbox;
+          if (!tb) {
+            await this.reply("I can't run this approval right now. Nothing was changed.");
+            break;
+          }
+          const res = await tb.approve(rest[0]);
+          await this.reply(res.error ? `✖ ${esc(res.error)}` : `✅ Done: ${esc(res.summary)}.`);
+          break;
+        }
+        case 'ap-':
+          await buttons(null);
+          await this.reply(this.getBot?.()?.toolbox?.decline(rest[0])?.message ?? "I couldn't find this approval. Nothing was changed.");
+          break;
         case 'x':
           await buttons(null);
           break;
@@ -1179,13 +1195,22 @@ export class Commands {
     const notes = [];
     const rows = [];
     for (const a of r.actions) {
+      if (a.kind === 'approve') {
+        // Step 1: a change the AI asked for. Nothing has changed yet; your tap runs exactly this, once. The
+        // button carries a number only, so it can never show a cut-off value; the full change is written out.
+        const n = r.actions.filter((x) => x.kind === 'approve').indexOf(a) + 1;
+        rows.push([btn(`✅ Approve #${n}`, `ap!:${a.id}`), btn(`✖ No #${n}`, `ap-:${a.id}`)]);
+        notes.push(`<i>#${n} waiting for your approval (expires in 10 minutes): ${esc(a.label)}. Nothing has changed yet.</i>`);
+        continue;
+      }
       const coins = a.kind === 'sell_all' ? this.trader.positionsList(a.mode).map(coinOf) : [coinOf(this.trader.book(a.mode)[a.mint] ?? { mint: a.mint })];
       if (!coins.length) continue;
       const id = this.createConfirm({ mode: a.mode, coins, all: a.kind === 'sell_all', where: 'n' });
       rows.push([btn(`✅ ${a.label}`.slice(0, 60), `sc!:${id}`)]);
       notes.push(`<i>"${esc(a.label)}" sells exactly: ${coinNames(coins)}.</i>`);
     }
-    if (rows.length) rows.push([btn('✖ No', 'x')]);
+    // Sell buttons share one "No"; each approval already has its own.
+    if (r.actions.some((a) => a.kind !== 'approve') && rows.length) rows.push([btn('✖ No', 'x')]);
     await this.reply([esc(r.text), ...notes].join('\n'), rows.length ? inline(rows) : undefined);
   }
 }

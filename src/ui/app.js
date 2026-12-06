@@ -288,6 +288,18 @@ const STEP_LABEL = {
 };
 
 function actionButton(a) {
+  if (a.kind === 'approve') {
+    // Step 1: a change the AI asked for. Nothing has changed until you tap Approve (once, within 10 minutes).
+    const answer = (approve) => async (e) => {
+      const box = e.target.closest('.btns');
+      const r = await act(e.target, () => api('/api/ai/approve', { id: a.id, approve }));
+      if (r) {
+        box?.querySelectorAll('button').forEach((b) => (b.disabled = true));
+        push({ type: 'event', text: r.message });
+      }
+    };
+    return h('span', { class: 'approve-pair' }, btn(`✅ Approve: ${a.label}`, 'primary sm', answer(true)), btn('✖ No', 'ghost sm', answer(false)));
+  }
   if (a.kind === 'add') {
     return btn(`✅ ${a.label}`, 'primary sm', async (e) => {
       const r = await act(e.target, () => api('/api/wallets/add', { address: a.address, name: a.name ?? '' }));
