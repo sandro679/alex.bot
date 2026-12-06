@@ -716,3 +716,34 @@ Page code only: trading, saving, the trade history, the Results screen and Teleg
   copies it, and the copied trade must appear within 10 s (live updates). A first version of these
   checks ran on the Overview screen, where the chat could be out of date; it was corrected before any
   commit.
+
+### Step 4b and 4c: copied buys need a fresh SOL price when paid in dollars, and are skipped when too late (approved 30 Nov)
+
+Copy-buy decision only (`src/trader.js`, `copyBuyAs` and the price refresh). Sells, exits, signing,
+the wallet, live code and `LIVE_LOCK` are unchanged.
+- **4b (refuse dollar-paid buys without a fresh SOL price):** a trader's buy paid in USDC/USDT is
+  converted to SOL with the bot's SOL price to check the minimum trader buy and the trader's price.
+  Before, with no price the size was unknown and the minimum check was skipped (the buy was copied);
+  with an old price it was computed from that old price. Now such a buy is skipped unless the price
+  was refreshed within 20 minutes (`SOL_PRICE_MAX_AGE_MS`; the refresh runs every 10 minutes, so one
+  missed refresh is tolerated). A failed or nonsensical refresh (zero, not a number) keeps the last
+  good price and its age, so it never counts as fresh. Buys paid in SOL never need the price; dollar
+  changes under $0.50 count as rounding, as in the parser. The skip is logged every time and
+  announced at most once an hour.
+- **4c (skip copied buys older than 120 s):** the trade's age is measured when the bot would buy
+  (after the transaction was loaded), from its on-chain block time, or from when it reached the bot
+  if it has none. Older than `MAX_COPY_AGE_MS` (120 s) is skipped; 120 s exactly is copied. A block
+  time ahead of this computer's clock is not counted as old. **Sells are never skipped for age:** an
+  old sell is still copied, because skipping an exit would leave the bot holding a coin the trader
+  already left (the safer reading of "copied trades"). The skip is logged every time and announced at
+  most once an hour, with a hint to check the computer's clock if it happens on every buy.
+- **Tests:** `test/execution-safety.test.js` (8 tests: the 120 s limit by block time and its edge;
+  arrival time and slow loading; old sells still copied and a future block time; the hourly notice;
+  no price, a fresh price, the 20-minute edge, a failed refresh, SOL-paid buys and dollar dust; the
+  live lock). Mutation checks: 13/13 caught (each check removed, either limit off by one, arrival time
+  instead of block time, the age frozen at arrival, a future time counted as old, a daily instead of
+  hourly notice, the price age ignored, a bad refresh counted as fresh, the refresh time not recorded,
+  dust counted as dollars, the price required for SOL-paid buys).
+- **One existing test input completed, no expected result changed:** `test/realdata.test.js` replays a
+  real USDC-paid buy with a set SOL price of $140; it now also sets when that price was refreshed
+  (`solPriceAt`), which the scenario always meant (a current price). Its assertions are unchanged.

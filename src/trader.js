@@ -23,6 +23,15 @@ const RISKY_EXTENSIONS = {
 const MAX_TRANSFER_FEE_BPS = 500; // a coin that takes more than 5% on every move is a trap
 const MAX_ROUND_TRIP_LOSS = 0.2; // selling right back after buying may cost at most 20%
 export const TRAIL_ARM = 1.2; // the trailing stop starts working once a position is up 20%
+// Step 4b (approved 30 Nov): a buy the trader paid for in dollars (USDC/USDT) is only copied with a fresh
+// SOL price, because its size in SOL (the minimum-size check and the trader's price) is worked out with it.
+// The price refreshes every 10 minutes; older than 20 minutes (one missed refresh) counts as stale.
+export const SOL_PRICE_MAX_AGE_MS = 20 * 60_000;
+const USD_PAID_MIN = 0.5; // dollars; smaller changes are rounding/fees, as in parse.js
+// Step 4c (approved 30 Nov): a copied buy is skipped when the trader's trade is older than 120 s by the
+// time the bot would buy (a late copy buys at a different price). Sells are never skipped for age:
+// skipping an exit would leave the bot holding a coin the trader already left.
+export const MAX_COPY_AGE_MS = 120_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const minBig = (a, b) => (a < b ? a : b);
 
@@ -103,6 +112,7 @@ export class CopyTrader extends EventEmitter {
     this.walletActivity = {};
     this.inFlight = new Map(); // "mode:mint" -> running trade
     this.solPriceUsd = null;
+    this.solPriceAt = null; // when solPriceUsd was last refreshed (step 4b)
     this.solBalance = null; // lamports in the bot wallet
     this.timers = [];
     this.checkingExits = false;
@@ -359,7 +369,12 @@ export class CopyTrader extends EventEmitter {
       this.counters.txSeen++;
       this.counters.tradesSeen += events.length;
       this.walletActivity[owner] = this.now();
+      // Step 4c: when the trader's trade happened. The block time (whole seconds, on-chain) when the
+      // transaction has one; otherwise when it reached us (never earlier than the trade itself).
+      const bt = Number(tx?.blockTime);
+      const tradeAt = Number.isFinite(bt) && bt > 0 ? bt * 1000 : receivedAt;
       for (const ev of events) {
+        ev.tradeAt = tradeAt;
         this.log.info(`${this.walletName(owner)} ${ev.side} ${ev.mint} (${signature.slice(0, 10)}…)`);
         try {
           if (ev.side === 'buy') await this.copyBuy(owner, ev, signature, receivedAt);
@@ -400,6 +415,25 @@ export class CopyTrader extends EventEmitter {
     const saveBlock = this.saveBlockReason();
     if (saveBlock) return this.log.warn(`Not copying buys: ${saveBlock}`);
     if (book[ev.mint] || this.inFlight.has(key)) return this.log.info('Already holding this token, not buying again');
+    // Step 4c: too late to copy. Measured now, after the transaction was loaded, so slow loading counts.
+    // A trade time in the future (the computer's clock is behind) is not "old".
+    const ageMs = this.now() - (Number.isFinite(ev.tradeAt) ? ev.tradeAt : this.now());
+    if (ageMs > MAX_COPY_AGE_MS) {
+      this.log.warn(`Not copying ${this.walletName(owner)}'s buy of ${ev.mint}: their trade is ${Math.round(ageMs / 1000)} s old (limit ${MAX_COPY_AGE_MS / 1000} s)`);
+      return this.notifyOnce(
+        `late:${mode}:${Math.floor(this.now() / 3_600_000)}`,
+        `⏭ Skipped a buy by <b>${who}</b>: their trade was ${Math.round(ageMs / 1000)} s old when I could copy it (I only copy buys up to ${MAX_COPY_AGE_MS / 1000} s old, because a late copy buys at a different price). Sells are always copied. I won't repeat this for an hour.\nIf this happens on every buy, check that this computer's clock is right.`,
+      );
+    }
+    // Step 4b: a buy paid in dollars needs a fresh SOL price (its size in SOL depends on it).
+    if (ev.usdChange < -USD_PAID_MIN && !this.solPriceFresh()) {
+      const why = this.solPriceUsd == null || this.solPriceAt == null ? 'I have no SOL price yet' : `my SOL price is ${Math.round((this.now() - this.solPriceAt) / 60_000)} minutes old`;
+      this.log.warn(`Not copying ${this.walletName(owner)}'s dollar-paid buy of ${ev.mint}: ${why}`);
+      return this.notifyOnce(
+        `usdprice:${mode}:${Math.floor(this.now() / 3_600_000)}`,
+        `⏭ Skipped a buy by <b>${who}</b>: they paid in dollars and ${why}, so I can't tell how big their buy was in SOL. Buys paid in SOL are still copied, and sells are always copied. I won't repeat this for an hour.`,
+      );
+    }
     if (ev.sizeSol != null && ev.sizeSol < s.minTraderBuySol) {
       return this.log.info(`Trader buy of ${fmtSol(ev.sizeSol)} SOL is below the ${s.minTraderBuySol} SOL minimum`);
     }
@@ -997,7 +1031,16 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
 
   async refreshSolPrice() {
     const out = await this.jupiter.quoteOut(SOL_MINT, USDC_MINT, 1_000_000_000n);
-    this.solPriceUsd = Number(out) / 1e6;
+    const price = Number(out) / 1e6;
+    // A missing or nonsensical answer leaves the old price (and its age) as it was: it never counts as fresh.
+    if (!Number.isFinite(price) || price <= 0) throw new Error(`unusable SOL price answer (${String(out).slice(0, 40)})`);
+    this.solPriceUsd = price;
+    this.solPriceAt = this.now();
+  }
+
+  /** Step 4b: the SOL price is known and was refreshed within SOL_PRICE_MAX_AGE_MS. */
+  solPriceFresh() {
+    return Number.isFinite(this.solPriceUsd) && this.solPriceUsd > 0 && this.solPriceAt != null && this.now() - this.solPriceAt <= SOL_PRICE_MAX_AGE_MS;
   }
 
   async refreshBalance() {

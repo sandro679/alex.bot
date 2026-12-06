@@ -92,6 +92,7 @@ test("real Fomo transactions: niuniu's day replayed through the copy engine (pra
   const defaults = { buySol: 0.1, dailyLimitSol: 1, maxOpenPositions: 5, minTraderBuySol: 0.05, solReserve: 0.03, stopLossPct: 0, takeProfitPct: 0, slippageBps: 0, maxChasePct: 15, trailingStopPct: 0, safetyChecks: 1 };
   const trader = new CopyTrader({ store, rpc, jupiter, notify: async (t) => alerts.push(t), log: quietLog, defaults });
   trader.solPriceUsd = 140;
+  trader.solPriceAt = Date.now(); // a current price (step 4b refuses dollar-paid buys without one)
   await trader.addWallet(w.wallet, 'niuniu');
 
   const coin = '2j5SaS7xy776qCBpyPQbZjyQSAtKiFgrwjfErthnW2ZM';
