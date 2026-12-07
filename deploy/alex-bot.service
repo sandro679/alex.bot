@@ -1,0 +1,14 @@
+[Unit]
+Description=Alex copy-trading bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/alex-bot
+ExecStart=/usr/bin/node src/app.js --no-browser
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

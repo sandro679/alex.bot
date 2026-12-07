@@ -1,0 +1,1142 @@
+// The copy-trading engine: decides what to copy, places the trades (or simulates them in
+// practice mode), tracks positions and results, and applies your safety limits.
+
+import { EventEmitter } from 'node:events';
+import { detectSwaps, SOL_MINT, USDC_MINT } from './parse.js';
+import { signTransaction } from './wallet.js';
+import { orderError } from './jupiter.js';
+import { esc, short, fmtSol, fmtSigned, fmtToken, pct, chartLink, txLink, tokenName, modeLabel } from './format.js';
+import { tripView } from './vs.js';
+
+const LAMPORTS_PER_SOL = 1e9;
+export const MODES = ['live', 'practice'];
+
+// Scam filter. Token-2022 features that let a coin's creator take, freeze or block your tokens:
+const RISKY_EXTENSIONS = {
+  permanentDelegate: 'its creator can take the tokens out of any wallet',
+  transferHook: 'it runs custom code on every transfer, which can block selling',
+  nonTransferable: "it can't be sold or moved",
+  pausableConfig: 'its creator can pause all transfers',
+  defaultAccountState: 'new holders start out frozen',
+};
+const MAX_TRANSFER_FEE_BPS = 500; // a coin that takes more than 5% on every move is a trap
+const MAX_ROUND_TRIP_LOSS = 0.2; // selling right back after buying may cost at most 20%
+export const TRAIL_ARM = 1.2; // the trailing stop starts working once a position is up 20%
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const minBig = (a, b) => (a < b ? a : b);
+
+/** Adds one of the trader's sells to what they got back for a coin. */
+function addTraderSell(t, ev, now) {
+  t.soldAmount = (BigInt(t.soldAmount ?? '0') + ev.amount).toString();
+  if (ev.sizeSol != null) t.soldSol = (t.soldSol ?? 0) + ev.sizeSol;
+  else t.unpriced = true;
+  if ((ev.fraction ?? 1) >= 0.97) t.out = true;
+  t.lastSellAt = now;
+}
+
+export class CopyTrader extends EventEmitter {
+  constructor({ store, rpc, jupiter, keypair = null, notify = async () => {}, log = console, defaults, timezone = 'Asia/Tbilisi', now = () => Date.now(), summaryHour = 21 }) {
+    super();
+    this.store = store;
+    this.rpc = rpc;
+    this.jupiter = jupiter;
+    this.keypair = keypair;
+    this.notify = async (text, extra) => {
+      try {
+        await notify(text, extra);
+      } catch (e) {
+        log.error(`notify: ${e.message}`);
+      }
+    };
+    this.log = log;
+    this.defaults = defaults;
+    this.now = now;
+    try {
+      new Intl.DateTimeFormat('en-CA', { timeZone: timezone });
+      this.timezone = timezone;
+    } catch {
+      log.warn(`Unknown TIMEZONE "${timezone}", using UTC`);
+      this.timezone = 'UTC';
+    }
+    this.seen = new Map(); // "signature:owner" we already handled
+    // For the dashboard: what the Watcher has read this session, and when each wallet last did something.
+    this.counters = { txSeen: 0, tradesSeen: 0 };
+    this.walletActivity = {};
+    this.inFlight = new Map(); // "mode:mint" -> running trade
+    this.solPriceUsd = null;
+    this.solBalance = null; // lamports in the bot wallet
+    this.timers = [];
+    this.checkingExits = false;
+    this.reconciling = false;
+    this.mintCache = new Map(); // mint -> { at, risk } from the scam filter
+    this.summaryHour = summaryHour; // evening summary in Telegram (-1 = off)
+  }
+
+  get state() {
+    return this.store.data;
+  }
+
+  get mode() {
+    return this.state.mode;
+  }
+
+  settings() {
+    return { ...this.defaults, ...this.state.overrides };
+  }
+
+  book(mode = this.mode) {
+    return this.state.positions[mode];
+  }
+
+  positionsList(mode = this.mode) {
+    return Object.values(this.book(mode)).sort((a, b) => a.openedAt - b.openedAt);
+  }
+
+  // ---------------------------------------------------------------- lifecycle
+
+  start() {
+    const safe = (fn, name) => () => fn.call(this).catch((e) => this.log.error(`${name}: ${e.message}`));
+    this.store.backup?.(this.today());
+    this.prepareTraderTracking();
+    safe(this.refreshSolPrice, 'sol price')();
+    safe(this.refreshBalance, 'balance')();
+    safe(this.refreshWatchAccounts, 'watch accounts')();
+    this.timers.push(setInterval(safe(this.refreshSolPrice, 'sol price'), 10 * 60_000));
+    this.timers.push(setInterval(safe(this.refreshBalance, 'balance'), 30_000));
+    this.timers.push(setInterval(safe(this.checkExits, 'stop-loss/take-profit'), 20_000));
+    this.timers.push(setInterval(safe(this.samplePrices, 'price samples'), 60_000));
+    this.timers.push(setInterval(safe(this.reconcile, 'reconcile'), 3 * 60_000));
+    this.timers.push(setInterval(safe(this.refreshWatchAccounts, 'watch accounts'), 30 * 60_000));
+    this.timers.push(setInterval(safe(this.maybeSendSummary, 'daily summary'), 60_000));
+    this.timers.push(setTimeout(safe(this.reconcile, 'reconcile'), 20_000));
+  }
+
+  stop() {
+    for (const t of this.timers) clearInterval(t);
+    this.timers = [];
+  }
+
+  // ---------------------------------------------------------------- wallets to copy
+
+  /** Every address the stream should watch → the wallet it belongs to. */
+  watchMap() {
+    const map = new Map();
+    for (const [addr, w] of Object.entries(this.state.wallets)) {
+      map.set(addr, addr);
+      // Fomo trades are signed by Fomo's relayer, so the trader's wallet may not appear in the
+      // transaction at all. Their USDC token account always does, so we watch that too.
+      for (const ta of w.tokenAccounts ?? []) map.set(ta, addr);
+    }
+    return map;
+  }
+
+  emitWatch() {
+    this.emit('watch', this.watchMap());
+  }
+
+  async loadTokenAccounts(address) {
+    try {
+      return await this.rpc.getTokenAccountAddresses(address, USDC_MINT);
+    } catch (e) {
+      this.log.warn(`Could not load USDC accounts of ${short(address)}: ${e.message}`);
+      return null;
+    }
+  }
+
+  async refreshWatchAccounts() {
+    let changed = false;
+    for (const [addr, w] of Object.entries(this.state.wallets)) {
+      const accounts = await this.loadTokenAccounts(addr);
+      if (accounts && JSON.stringify(accounts) !== JSON.stringify(w.tokenAccounts ?? [])) {
+        w.tokenAccounts = accounts;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.store.save();
+      this.emitWatch();
+    }
+  }
+
+  async addWallet(address, name) {
+    const existing = this.state.wallets[address];
+    this.state.wallets[address] = {
+      name,
+      addedAt: existing?.addedAt ?? this.now(),
+      tokenAccounts: existing?.tokenAccounts ?? [],
+      ...(existing?.buySol ? { buySol: existing.buySol } : {}),
+    };
+    const accounts = await this.loadTokenAccounts(address);
+    if (accounts) this.state.wallets[address].tokenAccounts = accounts;
+    this.store.save();
+    this.emitWatch();
+    return this.state.wallets[address];
+  }
+
+  /** Sets (sol > 0) or clears (null/0) a wallet's own buy size. */
+  setWalletBuySol(address, sol) {
+    const w = this.state.wallets[address];
+    if (!w) throw new Error('Not copying that wallet');
+    const v = sol == null || sol === '' ? 0 : Number(sol);
+    if (!Number.isFinite(v) || v < 0 || v > 100) throw new Error('Buy size must be between 0.001 and 100 SOL (0 = use the normal size)');
+    if (v > 0 && v < 0.001) throw new Error('Buy size must be at least 0.001 SOL');
+    if (v > 0) w.buySol = v;
+    else delete w.buySol;
+    this.store.save();
+    return w.buySol ?? null;
+  }
+
+  removeWallet(address) {
+    delete this.state.wallets[address];
+    this.store.save();
+    this.emitWatch();
+  }
+
+  findWallet(query) {
+    const q = String(query ?? '').trim();
+    if (!q) return null;
+    if (this.state.wallets[q]) return q;
+    const lower = q.toLowerCase();
+    return Object.keys(this.state.wallets).find((a) => this.state.wallets[a].name?.toLowerCase() === lower) ?? null;
+  }
+
+  /** How copying one wallet has gone so far, in one mode. */
+  walletScore(mode, address) {
+    const all = this.state.walletStats[mode];
+    if (!all[address]) all[address] = { buys: 0, sells: 0, realizedSol: 0, wins: 0, losses: 0, skipped: 0 };
+    return all[address];
+  }
+
+  /**
+   * How much a copy of this wallet's next buy costs: its own size or the normal one, then
+   * (if on) smart size from its scorecard, then the max-per-coin cap.
+   */
+  buySizeFor(mode, owner) {
+    const s = this.settings();
+    const custom = Number(this.state.wallets[owner]?.buySol);
+    let sol = custom > 0 ? custom : s.buySol;
+    const why = [custom > 0 ? 'its own size' : 'normal size'];
+    if (Number(s.smartSize ?? 0) > 0) {
+      const f = this.smartFactor(mode, owner);
+      if (f !== 1) {
+        sol *= f;
+        why.push(f > 1 ? `×${f} (good scorecard)` : `×${f} (weak scorecard)`);
+      }
+    }
+    if (Number(s.maxCoinSol ?? 0) > 0 && sol > s.maxCoinSol) {
+      sol = s.maxCoinSol;
+      why.push(`capped at ${s.maxCoinSol} SOL per coin`);
+    }
+    return { sol: Math.round(sol * 1e6) / 1e6, why: why.join(', ') };
+  }
+
+  /** Smart size: 1.5× for wallets that win 60%+ and are up, 0.5× for under 40% or down (after 5+ closed trades). */
+  smartFactor(mode, owner) {
+    const sc = this.state.walletStats?.[mode]?.[owner];
+    const closed = sc ? sc.wins + sc.losses : 0;
+    if (closed < 5) return 1;
+    const rate = sc.wins / closed;
+    if (rate >= 0.6 && sc.realizedSol > 0) return 1.5;
+    if (rate < 0.4 || sc.realizedSol < 0) return 0.5;
+    return 1;
+  }
+
+  /** Copy this wallet's buys again after it was paused for losing. */
+  resumeWallet(address) {
+    const w = this.state.wallets[address];
+    if (!w) throw new Error('Wallet not found');
+    delete w.paused;
+    delete w.pausedAt;
+    for (const m of MODES) if (this.state.walletStats?.[m]?.[address]) this.state.walletStats[m][address].streak = 0;
+    this.store.save();
+  }
+
+  /** Gives a copied wallet a new name (its results, size and pause stay). Returns the new name. */
+  renameWallet(address, name) {
+    const w = this.state.wallets[address];
+    if (!w) throw new Error('Wallet not found');
+    const clean = String(name ?? '').replace(/\s+/g, ' ').trim().slice(0, 30);
+    if (!clean) throw new Error('Type a name.');
+    const clash = this.findWallet(clean);
+    if (clash && clash !== address) throw new Error(`The name "${clean}" is already used by another wallet.`);
+    w.name = clean;
+    this.store.save();
+    return clean;
+  }
+
+  walletName(address) {
+    return this.state.wallets[address]?.name ?? short(address);
+  }
+
+  // ---------------------------------------------------------------- incoming trades
+
+  markSeen(signature, owner) {
+    const key = `${signature}:${owner}`;
+    if (this.seen.has(key)) return true;
+    this.seen.set(key, this.now());
+    if (this.seen.size > 5000) {
+      let i = 0;
+      for (const k of this.seen.keys()) {
+        this.seen.delete(k);
+        if (++i >= 1000) break;
+      }
+    }
+    return false;
+  }
+
+  /** From 'logs' mode: we only know the signature, so fetch the transaction first. */
+  async onSignature(signature, owner, receivedAt = this.now()) {
+    if (!owner || !this.state.wallets[owner]) return;
+    if (this.markSeen(signature, owner)) return;
+    const askedAt = Date.now();
+    const tx = await this.rpc.waitForTransaction(signature);
+    if (!tx) {
+      this.log.warn(`Gave up loading transaction ${signature}`);
+      // A real reading error (not just a transaction that never got confirmed) is reported once
+      // a day, so a problem can never silently stop all copying.
+      if (this.rpc.lastReadErrorAt >= askedAt) {
+        const why = ` (${esc(String(this.rpc.lastReadError).slice(0, 160))})`;
+        await this.notifyOnce('readfail', `⚠️ <b>${esc(this.walletName(owner))}</b> did something on the blockchain, but I couldn't read it${why}. If you see this often, copies may be missed.`).catch(() => {});
+      }
+      return;
+    }
+    await this.processTx(tx, signature, [owner], receivedAt);
+  }
+
+  /** From 'transaction' mode: the full transaction arrived with the notification. */
+  async onTransaction(tx, signature, receivedAt = this.now()) {
+    const owners = Object.keys(this.state.wallets).filter((o) => !this.markSeen(signature, o));
+    await this.processTx(tx, signature, owners, receivedAt);
+  }
+
+  async processTx(tx, signature, owners, receivedAt) {
+    for (const owner of owners) {
+      let events = [];
+      try {
+        events = detectSwaps(tx, owner, { solPriceUsd: this.solPriceUsd });
+      } catch (e) {
+        this.log.error(`Could not read ${signature}: ${e.message}`);
+      }
+      this.counters.txSeen++;
+      this.counters.tradesSeen += events.length;
+      this.walletActivity[owner] = this.now();
+      for (const ev of events) {
+        this.log.info(`${this.walletName(owner)} ${ev.side} ${ev.mint} (${signature.slice(0, 10)}…)`);
+        try {
+          if (ev.side === 'buy') await this.copyBuy(owner, ev, signature, receivedAt);
+          else await this.copySell(owner, ev, signature);
+        } catch (e) {
+          this.log.error(`copy ${ev.side} failed: ${e.stack || e.message}`);
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- buying
+
+  async copyBuy(owner, ev, signature, receivedAt) {
+    // A wallet can have its own buy size (e.g. more on your best trader); otherwise the global one.
+    const base = this.settings();
+    const mode = this.mode;
+    const s = { ...base, buySol: this.buySizeFor(mode, owner).sol };
+    const book = this.book(mode);
+    const who = esc(this.walletName(owner));
+    const key = `${mode}:${ev.mint}`;
+
+    this.noteTraderBuy(owner, ev);
+    if (this.state.paused) return this.log.info('Paused: not copying buys');
+    if (this.state.wallets[owner]?.paused) return this.log.info(`${this.walletName(owner)} is paused (too many losses in a row): not copying their buys`);
+    // Another copy of Alex Bot is running (same Telegram bot): don't buy everything twice.
+    if (this.blockedReason) return this.log.warn(`Not copying buys: ${this.blockedReason}`);
+    if (book[ev.mint] || this.inFlight.has(key)) return this.log.info('Already holding this token, not buying again');
+    if (ev.sizeSol != null && ev.sizeSol < s.minTraderBuySol) {
+      return this.log.info(`Trader buy of ${fmtSol(ev.sizeSol)} SOL is below the ${s.minTraderBuySol} SOL minimum`);
+    }
+    // Buys still running count too, so two buys at the same moment can't both slip past the limits.
+    const pendingBuys = [...this.inFlight.keys()].filter((k) => k.startsWith(`${mode}:`) && !book[k.slice(mode.length + 1)]).length;
+    if (Object.keys(book).length + pendingBuys >= s.maxOpenPositions) {
+      // Said at most once every 3 hours: a busy trader would otherwise trigger this on every buy.
+      return this.notifyOnce(
+        `maxpos:${mode}:${Math.floor(this.now() / (3 * 3_600_000))}`,
+        `⏭ Skipped a buy by <b>${who}</b>: the bot already has ${s.maxOpenPositions} open positions (your max). New buys are skipped until one is sold. I won't repeat this for 3 hours.\nChange it with <code>/set maxpos 10</code>`,
+      );
+    }
+    const daily = this.daily();
+    if (s.dailyLossLimitSol > 0 && -daily.pnl[mode] >= s.dailyLossLimitSol - 1e-9) {
+      return this.notifyOnce(
+        `lossstop:${mode}`,
+        `🛑 <b>Daily loss limit reached</b> · ${modeLabel(mode)}\nToday's closed trades lost ${fmtSol(-daily.pnl[mode])} SOL (your limit is ${fmtSol(s.dailyLossLimitSol)}), so I won't copy new buys until tomorrow. Sells are still copied.\nChange it with <code>/set maxloss 1</code>`,
+      );
+    }
+    if (daily.spent[mode] + (pendingBuys + 1) * s.buySol > s.dailyLimitSol + 1e-9) {
+      return this.notifyOnce(
+        `daily:${mode}`,
+        `🛑 Daily limit reached: the bot has spent ${fmtSol(daily.spent[mode])} of ${fmtSol(s.dailyLimitSol)} SOL today, so it won't copy more buys until tomorrow. Sells are still copied.\nChange it with <code>/set daily 2</code>`,
+      );
+    }
+    if (mode === 'live') {
+      if (!this.keypair) return this.notifyOnce('nokey', '⚠️ No bot wallet loaded, cannot trade live.');
+      if (this.solBalance != null && Number(this.solBalance) / LAMPORTS_PER_SOL - s.buySol < s.solReserve) {
+        return this.notifyOnce(
+          'lowbalance',
+          `⚠️ Not enough SOL to copy buys. The bot wallet has ${fmtSol(Number(this.solBalance) / LAMPORTS_PER_SOL)} SOL and keeps ${s.solReserve} SOL for fees.\nSend SOL to <code>${this.keypair.address}</code>`,
+        );
+      }
+    }
+
+    const run = this.doBuy(mode, owner, ev, signature, receivedAt, s);
+    this.inFlight.set(key, run);
+    try {
+      await run;
+    } finally {
+      this.inFlight.delete(key);
+    }
+  }
+
+  async doBuy(mode, owner, ev, signature, receivedAt, s) {
+    const who = esc(this.walletName(owner));
+    const lamports = BigInt(Math.round(s.buySol * LAMPORTS_PER_SOL));
+    const infoPromise = this.rpc.getTokenInfo(ev.mint).catch(() => null);
+    const safety = Number(s.safetyChecks ?? 1) !== 0;
+
+    // Everything that can run at the same time does: the price/order, the token's permissions,
+    // and (when we can estimate how many tokens we'd get) a "can we sell it back?" quote.
+    const traderPrice = ev.sizeSol > 0 && ev.amount > 0n ? ev.sizeSol / Number(ev.amount) : null; // SOL per raw unit
+    const estTokens = traderPrice ? BigInt(Math.floor(s.buySol / traderPrice)) : 0n;
+    const riskP = safety ? this.tokenRisk(ev.mint) : Promise.resolve(null);
+    let sellBackP = safety && estTokens > 0n ? this.sellBackQuote(ev.mint, estTokens) : null;
+
+    let order;
+    const getOrder = () =>
+      this.jupiter.order({
+        inputMint: SOL_MINT,
+        outputMint: ev.mint,
+        amount: lamports,
+        ...(mode === 'live' ? { taker: this.keypair.address, slippageBps: s.slippageBps || undefined } : {}),
+      });
+    try {
+      try {
+        order = await getOrder();
+      } catch (e) {
+        // Jupiter busy (429/5xx) or a network blip: one quick retry, still well within the trader's window.
+        if (!e.retryable) throw e;
+        await sleep(250);
+        order = await getOrder();
+      }
+      if (order.outAmount == null || String(order.outAmount) === '0') throw new Error(order.errorMessage || 'Jupiter has no price for this token');
+      if (mode === 'live' && !order.transaction) throw orderError(order);
+    } catch (e) {
+      await this.notify(`❌ Couldn't copy <b>${who}</b>'s buy of <code>${ev.mint}</code>\nReason: ${esc(e.message)}`);
+      return;
+    }
+    const outAmount = BigInt(order.outAmount);
+    const ourPrice = s.buySol / Number(outAmount);
+
+    // 1. Don't chase: if the price ran away since the trader bought, the profit is gone.
+    const gap = traderPrice ? ourPrice / traderPrice - 1 : null;
+    if (s.maxChasePct > 0 && gap != null && gap > s.maxChasePct / 100) {
+      return this.skipBuy(mode, owner, ev, signature, `the price is already ${pct(gap)} higher than what they paid (your limit is +${s.maxChasePct}%)`, { gap });
+    }
+    // 2. Scam filter: who controls the token, and can we get out again?
+    if (safety) {
+      const risk = await riskP;
+      if (risk) return this.skipBuy(mode, owner, ev, signature, `scam filter: ${risk}`);
+      if (!sellBackP) sellBackP = this.sellBackQuote(ev.mint, outAmount);
+      const back = await sellBackP;
+      if (back.ok === false) return this.skipBuy(mode, owner, ev, signature, `scam filter: there's no way to sell it back (${back.why})`);
+      if (back.ok) {
+        const worth = Number(back.tokens) * ourPrice * LAMPORTS_PER_SOL; // what those tokens cost us, in lamports
+        const loss = worth > 0 ? 1 - Number(back.out) / worth : 0;
+        if (loss > MAX_ROUND_TRIP_LOSS) {
+          return this.skipBuy(mode, owner, ev, signature, `scam filter: selling right back would lose ${Math.round(loss * 100)}% (hidden tax or almost no buyers)`);
+        }
+      }
+    }
+
+    let result;
+    try {
+      result =
+        mode === 'live'
+          ? await this.liveSwap(SOL_MINT, ev.mint, lamports, { attempts: 2, since: receivedAt, maxAgeMs: 6000, firstOrder: order })
+          : { signature: null, inAmount: BigInt(order.inAmount ?? lamports), outAmount };
+    } catch (e) {
+      result = mode === 'live' && e.unknownOutcome ? await this.recoverUnknownBuy(ev.mint, lamports) : null;
+      if (!result) {
+        await this.notify(`❌ Couldn't copy <b>${who}</b>'s buy of <code>${ev.mint}</code>\nReason: ${esc(e.message)}`);
+        return;
+      }
+      this.log.warn(`Buy of ${ev.mint} had an unclear result but the tokens arrived; tracking it`);
+    }
+
+    const info = await Promise.race([infoPromise, sleep(1500).then(() => null)]);
+    const costSol = Number(result.inAmount) / LAMPORTS_PER_SOL;
+    const lagSec = Math.max(0, (this.now() - receivedAt) / 1000);
+    const pos = {
+      mint: ev.mint,
+      symbol: info?.symbol ?? null,
+      name: info?.name ?? null,
+      decimals: ev.decimals,
+      amount: result.outAmount.toString(),
+      costSol,
+      peakSol: costSol,
+      realizedSol: 0,
+      source: owner,
+      openedAt: this.now(),
+      buyTx: result.signature,
+      traderTx: signature,
+      entryGapPct: gap != null ? Math.round(gap * 1000) / 10 : null,
+      boughtSol: costSol, // never changes: what the whole position cost, for "bot vs trader"
+      // What the trader paid and later gets back for this coin (their own result, next to ours).
+      trader: { buyPrice: traderPrice, buyAmount: ev.amount.toString(), soldAmount: '0', soldSol: 0, out: false },
+    };
+    this.book(mode)[ev.mint] = pos;
+    this.daily().spent[mode] += costSol;
+    this.state.stats[mode].buys++;
+    this.walletScore(mode, owner).buys++;
+    this.pushHistory({ mode, side: 'buy', mint: ev.mint, symbol: pos.symbol, sol: costSol, source: owner, sig: result.signature, traderSig: signature, lagSec: Math.round(lagSec * 10) / 10, gapPct: pos.entryGapPct });
+    this.store.save();
+    if (mode === 'live') this.refreshBalance().catch(() => {});
+    if (!info) {
+      infoPromise.then((i) => {
+        const p = this.book(mode)[ev.mint];
+        if (i && p && !p.symbol) {
+          p.symbol = i.symbol;
+          p.name = i.name;
+          this.store.save();
+        }
+      });
+    }
+
+    const links = [`<a href="${chartLink(ev.mint)}">Chart</a>`, `<a href="${txLink(signature)}">Their trade</a>`];
+    if (result.signature) links.push(`<a href="${txLink(result.signature)}">Bot trade</a>`);
+    const priceNote = gap == null ? '' : gap <= 0 ? ` · price ${pct(gap)} vs theirs (cheaper)` : ` · price ${pct(gap)} vs theirs`;
+    await this.notify(
+      [
+        `🟢 <b>Copied BUY</b> · ${modeLabel(mode)}`,
+        `<b>${who}</b> bought ${tokenName(pos)}`,
+        `Bot ${mode === 'live' ? 'spent' : 'would spend'} ${fmtSol(costSol)} SOL → ${fmtToken(pos.amount, pos.decimals)} tokens`,
+        `Done ${lagSec.toFixed(1)}s after their trade showed up${priceNote}`,
+        links.join(' · '),
+      ].join('\n'),
+      { replyMarkup: { inline_keyboard: [[{ text: '🔴 Sell now', callback_data: `s?:${mode === 'live' ? 'l' : 'p'}:a:${ev.mint}` }]] } },
+    );
+  }
+
+  /** Records a buy we chose not to copy, and tells the owner why (once per token per day). */
+  async skipBuy(mode, owner, ev, signature, reason, extra = {}) {
+    this.log.info(`Skipped ${this.walletName(owner)}'s buy of ${ev.mint}: ${reason}`);
+    const info = await Promise.race([this.rpc.getTokenInfo(ev.mint).catch(() => null), sleep(1200).then(() => null)]);
+    this.state.stats[mode].skipped = (this.state.stats[mode].skipped ?? 0) + 1;
+    this.walletScore(mode, owner).skipped++;
+    this.state.skips.push({ t: this.now(), mode, mint: ev.mint, symbol: info?.symbol ?? null, source: owner, reason, traderSig: signature, ...extra });
+    if (this.state.skips.length > 100) this.state.skips.splice(0, this.state.skips.length - 100);
+    this.store.save();
+    this.emit('skip', { mode, mint: ev.mint, source: owner, reason });
+    const token = info?.symbol ? `$${esc(info.symbol)}` : `<code>${short(ev.mint)}</code>`;
+    await this.notifyOnce(
+      `skip:${mode}:${ev.mint}`,
+      `⏭ <b>Skipped</b> ${esc(this.walletName(owner))}'s buy of ${token} · ${modeLabel(mode)}\nWhy: ${esc(reason)}\n<a href="${chartLink(ev.mint)}">Chart</a> · <a href="${txLink(signature)}">Their trade</a>`,
+    );
+  }
+
+  /** Scam filter, part 1: can the coin's creator freeze it, print more, or block selling? Returns a reason or null. */
+  async tokenRisk(mint) {
+    const hit = this.mintCache.get(mint);
+    if (hit && this.now() - hit.at < 10 * 60_000) return hit.risk;
+    let info;
+    try {
+      info = await this.rpc.getMintInfo(mint);
+    } catch (e) {
+      this.log.warn(`Scam filter couldn't read ${short(mint)} (${e.message}); not blocking the copy`);
+      return null;
+    }
+    let risk = null;
+    if (info?.freezeAuthority) risk = "its creator can freeze your tokens so you can't sell them";
+    else if (info?.mintAuthority) risk = 'its creator can still print more of it';
+    else if (info) {
+      const bad = info.extensions.find((e) => RISKY_EXTENSIONS[e]);
+      if (bad) risk = RISKY_EXTENSIONS[bad];
+      else if (info.transferFeeBps > MAX_TRANSFER_FEE_BPS) risk = `it takes a ${info.transferFeeBps / 100}% fee every time it moves`;
+    }
+    this.mintCache.set(mint, { at: this.now(), risk });
+    if (this.mintCache.size > 500) this.mintCache.delete(this.mintCache.keys().next().value);
+    return risk;
+  }
+
+  /** Scam filter, part 2: a quote for selling `tokens` straight back. ok: true / false (no way out) / null (couldn't check). */
+  async sellBackQuote(mint, tokens) {
+    try {
+      const out = await this.jupiter.quoteOut(mint, SOL_MINT, tokens);
+      return { ok: true, tokens, out };
+    } catch (e) {
+      if (e.retryable) {
+        this.log.warn(`Scam filter couldn't get a sell quote (${e.message}); not blocking the copy`);
+        return { ok: null, why: e.message };
+      }
+      return { ok: false, why: e.message.replace(/^Jupiter:\s*/, '') };
+    }
+  }
+
+  // ---------------------------------------------------------------- selling
+
+  async copySell(owner, ev, signature) {
+    for (const mode of MODES) {
+      const key = `${mode}:${ev.mint}`;
+      while (this.inFlight.has(key)) await this.inFlight.get(key).catch(() => {});
+      const pos = this.book(mode)[ev.mint];
+      if (!pos || pos.source !== owner) {
+        await this.noteLateTraderSell(mode, owner, ev);
+        continue;
+      }
+      if (pos.trader) addTraderSell(pos.trader, ev, this.now());
+      const fraction = ev.fraction >= 0.97 ? 1 : ev.fraction;
+      if (!(fraction >= 0.01)) {
+        this.store.save();
+        continue;
+      }
+      const what = fraction === 1 ? 'everything' : `${Math.round(fraction * 100)}%`;
+      await this.sellPosition(mode, ev.mint, fraction, `${this.walletName(owner)} sold ${what}`, { traderSig: signature, retries: 2 });
+    }
+  }
+
+  /**
+   * Sells `fraction` (0–1) of a position. Safe to call from several places at once.
+   * `retries`: quick extra tries when a sell fails on a passing error (a busy Jupiter, a dropped
+   * connection), used for copied sells and when you sell yourself. Only the last failure is reported.
+   */
+  async sellPosition(mode, mint, fraction, reason, { traderSig = null, auto = false, retries = 0 } = {}) {
+    const key = `${mode}:${mint}`;
+    while (this.inFlight.has(key)) await this.inFlight.get(key).catch(() => {});
+    const pos = this.book(mode)[mint];
+    if (!pos) return null;
+    const attempt = async () => {
+      for (let i = 0; ; i++) {
+        const failsBefore = pos.sellFails ?? 0;
+        const r = await this.doSell(mode, pos, Math.min(1, fraction), reason, traderSig, auto, i < retries);
+        const failed = !r && (pos.sellFails ?? 0) > failsBefore && this.book(mode)[mint] === pos;
+        if (!failed || i >= retries) return r;
+        await sleep(this.sellRetryMs ?? 700 * (i + 1));
+      }
+    };
+    const run = attempt();
+    this.inFlight.set(key, run);
+    try {
+      return await run;
+    } finally {
+      this.inFlight.delete(key);
+    }
+  }
+
+  /** After a failed automatic sell, wait a while before trying again (2 min, 4 min, … up to 30 min). */
+  sellBackoff(pos) {
+    if (!pos.sellFailedAt) return false;
+    return this.now() - pos.sellFailedAt < Math.min(30, 2 * (pos.sellFails ?? 1)) * 60_000;
+  }
+
+  async doSell(mode, pos, fraction, reason, traderSig, auto = false, quietFail = false) {
+    const posAmount = BigInt(pos.amount);
+    const share = (base) => (base * BigInt(Math.round(fraction * 1_000_000))) / 1_000_000n;
+    let amount;
+    if (mode === 'live') {
+      if (!this.keypair) throw new Error('no bot wallet loaded');
+      let onChain = null;
+      try {
+        onChain = (await this.rpc.getTokenBalance(this.keypair.address, pos.mint)).amount;
+      } catch (e) {
+        this.log.warn(`Could not read bot balance of ${pos.mint}: ${e.message}`);
+      }
+      if (onChain === 0n) {
+        delete this.book(mode)[pos.mint];
+        this.store.save();
+        await this.notify(`ℹ️ The bot wallet no longer holds ${tokenName(pos)} (sold or moved outside the bot?), so I removed it from the positions.`);
+        return null;
+      }
+      const base = onChain ?? posAmount;
+      amount = fraction >= 1 ? base : minBig(base, share(posAmount));
+    } else {
+      amount = fraction >= 1 ? posAmount : share(posAmount);
+    }
+    if (amount <= 0n) return null;
+
+    let result;
+    try {
+      result = mode === 'live' ? await this.liveSwap(pos.mint, SOL_MINT, amount, { attempts: 3 }) : await this.paperSwap(pos.mint, SOL_MINT, amount);
+    } catch (e) {
+      // Automatic exits (stop-loss, trailing stop, missed-sell check) retry on their own, so
+      // they report a failure at most every 30 minutes instead of on every try.
+      const now = this.now();
+      pos.sellFails = (pos.sellFails ?? 0) + 1;
+      pos.sellFailedAt = now;
+      const quiet = quietFail || (auto && pos.sellFailNotifiedAt && now - pos.sellFailNotifiedAt < 30 * 60_000);
+      this.store.save();
+      if (!quiet) {
+        pos.sellFailNotifiedAt = now;
+        await this.notify(
+          `❌ Sell of ${tokenName(pos)} failed (${esc(reason)})\nReason: ${esc(e.message)}\n${auto ? "I'll keep trying by myself every few minutes (quietly). You can also sell it yourself with /sell." : 'Try again with /sell'}`,
+        );
+      }
+      return null;
+    }
+    delete pos.sellFails;
+    delete pos.sellFailedAt;
+    delete pos.sellFailNotifiedAt;
+
+    const closing = fraction >= 1 || amount >= posAmount;
+    const soldShare = closing ? 1 : Number(amount) / Number(posAmount);
+    const costPart = pos.costSol * soldShare;
+    const solOut = Number(result.outAmount) / LAMPORTS_PER_SOL;
+    const pnl = solOut - costPart;
+    const stats = this.state.stats[mode];
+    const score = this.walletScore(mode, pos.source);
+    this.daily().pnl[mode] += pnl;
+    stats.sells++;
+    stats.realizedSol += pnl;
+    score.sells++;
+    score.realizedSol += pnl;
+    pos.realizedSol = (pos.realizedSol ?? 0) + pnl;
+    if (closing) {
+      if (pos.realizedSol >= 0) {
+        stats.wins++;
+        score.wins++;
+        score.streak = 0;
+      } else {
+        stats.losses++;
+        score.losses++;
+        score.streak = (score.streak ?? 0) + 1;
+      }
+      this.recordTrip(mode, pos, reason, traderSig ? 'copied' : auto ? 'auto' : 'you');
+      delete this.book(mode)[pos.mint];
+    } else {
+      pos.amount = (posAmount - amount).toString();
+      pos.costSol -= costPart;
+      // The best/last values were for the whole position: scale them to what is left, so the
+      // trailing stop doesn't see a "drop" that is only the part we sold.
+      if (pos.peakSol > 0) pos.peakSol *= 1 - soldShare;
+      if (pos.lastValueSol != null) pos.lastValueSol *= 1 - soldShare;
+    }
+    this.pushHistory({ mode, side: 'sell', mint: pos.mint, symbol: pos.symbol, sol: solOut, pnlSol: pnl, source: pos.source, reason, sig: result.signature, traderSig });
+    this.store.save();
+    if (mode === 'live') this.refreshBalance().catch(() => {});
+
+    const links = [`<a href="${chartLink(pos.mint)}">Chart</a>`];
+    if (traderSig) links.push(`<a href="${txLink(traderSig)}">Their trade</a>`);
+    if (result.signature) links.push(`<a href="${txLink(result.signature)}">Bot trade</a>`);
+    await this.notify(
+      [
+        `${pnl >= 0 ? '🔵' : '🔴'} <b>${traderSig ? 'Copied SELL' : 'SOLD'}</b> · ${modeLabel(mode)}`,
+        `${tokenName(pos)}: ${esc(reason)}`,
+        `Bot ${mode === 'live' ? 'got' : 'would get'} ${fmtSol(solOut)} SOL for ${closing ? 'the whole position' : `${Math.round(soldShare * 100)}% of it`}`,
+        `Profit: <b>${fmtSigned(pnl)} SOL</b> (${pct(costPart > 0 ? pnl / costPart : 0)})`,
+        closing ? `Position closed. Total on this token: ${fmtSigned(pos.realizedSol)} SOL` : `Still holding the rest.`,
+        links.join(' · '),
+      ].join('\n'),
+    );
+    if (closing) await this.maybePauseWallet(mode, pos.source);
+    return { solOut, pnl, closed: closing };
+  }
+
+  /** Auto-pause: stop copying a wallet's buys after N losing trades in a row (sells are still copied). */
+  async maybePauseWallet(mode, owner) {
+    const n = Number(this.settings().autoPauseLosses ?? 0);
+    const w = this.state.wallets[owner];
+    const streak = this.state.walletStats?.[mode]?.[owner]?.streak ?? 0;
+    if (!(n > 0) || !w || w.paused || streak < n) return;
+    w.paused = true;
+    w.pausedAt = this.now();
+    this.store.save();
+    await this.notify(`⏸ <b>Stopped copying ${esc(w.name)}'s buys</b> · ${modeLabel(mode)}
+The last ${streak} trades copied from them all lost money (your limit is ${n} in a row). Their sells are still copied.
+To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`);
+  }
+
+  // ---------------------------------------------------------------- swaps
+
+  async liveSwap(inputMint, outputMint, amount, { attempts = 1, since = null, maxAgeMs = Infinity, firstOrder = null } = {}) {
+    if (!this.keypair) throw new Error('no bot wallet loaded');
+    const s = this.settings();
+    let lastErr = null;
+    for (let i = 0; i < attempts; i++) {
+      if (i > 0 && since != null && this.now() - since > maxAgeMs) {
+        lastErr = new Error(`${lastErr?.message ?? 'failed'}; too late to retry`);
+        break;
+      }
+      try {
+        // The buy path already fetched an order (to check the price first); use it for the first try.
+        const order = i === 0 && firstOrder ? firstOrder : await this.jupiter.order({ inputMint, outputMint, amount, taker: this.keypair.address, slippageBps: s.slippageBps || undefined });
+        if (!order.transaction) throw orderError(order);
+        const { signed, txid } = signTransaction(order.transaction, this.keypair);
+        const res = await this.jupiter.execute({ signedTransaction: signed, requestId: order.requestId });
+        if (res.status !== 'Success') {
+          const err = new Error(`the swap didn't go through (Jupiter code ${res.code}${res.error ? `: ${res.error}` : ''})`);
+          err.retryable = true;
+          throw err;
+        }
+        return {
+          signature: res.signature ?? txid,
+          inAmount: BigInt(res.totalInputAmount ?? res.inputAmountResult ?? amount),
+          outAmount: BigInt(res.totalOutputAmount ?? res.outputAmountResult ?? order.outAmount ?? 0),
+        };
+      } catch (e) {
+        lastErr = e;
+        this.log.warn(`Swap attempt ${i + 1}/${attempts} failed: ${e.message}`);
+        if (e.retryable === false) break;
+      }
+    }
+    throw lastErr;
+  }
+
+  /** After a lost connection mid-trade: did the tokens arrive anyway? Then track them as bought. */
+  async recoverUnknownBuy(mint, lamports, { waitMs = this.recoverWaitMs ?? 4000, tries = 3 } = {}) {
+    for (let i = 0; i < tries; i++) {
+      await sleep(waitMs);
+      try {
+        const { amount } = await this.rpc.getTokenBalance(this.keypair.address, mint);
+        if (amount > 0n) return { signature: null, inAmount: lamports, outAmount: amount };
+      } catch {}
+    }
+    return null;
+  }
+
+  /** Practice mode: ask Jupiter for the real price right now, but don't trade. */
+  async paperSwap(inputMint, outputMint, amount) {
+    const order = await this.jupiter.order({ inputMint, outputMint, amount });
+    if (order.outAmount == null || String(order.outAmount) === '0') {
+      throw new Error(order.errorMessage || 'Jupiter has no price for this token');
+    }
+    return { signature: null, inAmount: BigInt(order.inAmount ?? amount), outAmount: BigInt(order.outAmount) };
+  }
+
+  /** What a position would sell for now. `maxAgeMs` lets screens reuse a price that's a few seconds old. */
+  async positionValue(pos, { maxAgeMs = 0 } = {}) {
+    if (maxAgeMs > 0 && pos.lastValueSol != null && this.now() - (pos.lastValueAt ?? 0) < maxAgeMs) return pos.lastValueSol;
+    const out = await this.jupiter.quoteOut(pos.mint, SOL_MINT, pos.amount);
+    pos.lastValueSol = Number(out) / LAMPORTS_PER_SOL;
+    pos.lastValueAt = this.now();
+    // A small price history for the mini charts: value ÷ cost (unchanged by partial sells), one point a minute, last hour.
+    if (pos.costSol > 0 && this.now() - (pos.sparkAt ?? 0) >= 50_000) {
+      pos.spark = [...(pos.spark ?? []), Math.round((pos.lastValueSol / pos.costSol) * 10000) / 10000].slice(-60);
+      pos.sparkAt = this.now();
+    }
+    // Remember the best value seen (for the trailing stop and the Positions screen).
+    if (!(pos.peakSol >= pos.lastValueSol)) {
+      pos.peakSol = pos.lastValueSol;
+      this.store.save();
+    }
+    return pos.lastValueSol;
+  }
+
+  // ---------------------------------------------------------------- background checks
+
+  /** Once a minute: a fresh value for each open coin (prices under 45 s old are reused), for the mini charts. */
+  async samplePrices() {
+    let n = 0;
+    for (const mode of MODES) {
+      for (const pos of this.positionsList(mode)) {
+        await this.positionValue(pos, { maxAgeMs: 45_000 }).catch(() => null);
+        n++;
+      }
+    }
+    if (n) this.store.save();
+  }
+
+  async checkExits() {
+    const s = this.settings();
+    if ((!s.stopLossPct && !s.takeProfitPct && !s.trailingStopPct && !s.ladderPct) || this.checkingExits) return;
+    this.checkingExits = true;
+    this.lastExitCheckAt = this.now();
+    try {
+      for (const mode of MODES) {
+        for (const pos of this.positionsList(mode)) {
+          if (this.inFlight.has(`${mode}:${pos.mint}`) || this.sellBackoff(pos)) continue;
+          const value = await this.positionValue(pos).catch(() => null);
+          if (value == null || !(pos.costSol > 0)) continue;
+          const change = value / pos.costSol - 1;
+          const fromPeak = pos.peakSol > 0 ? value / pos.peakSol - 1 : 0;
+          if (s.stopLossPct && change <= -s.stopLossPct / 100) {
+            await this.sellPosition(mode, pos.mint, 1, `stop-loss hit (${pct(change)})`, { auto: true });
+          } else if (s.takeProfitPct && change >= s.takeProfitPct / 100) {
+            await this.sellPosition(mode, pos.mint, 1, `take-profit hit (${pct(change)})`, { auto: true });
+          } else if (s.ladderPct && !pos.ladderDone && change >= s.ladderPct / 100) {
+            // Take-profit ladder: lock in half the win once, let the rest ride.
+            const r = await this.sellPosition(mode, pos.mint, 0.5, `take-profit ladder: sold half at ${pct(change)}`, { auto: true });
+            const left = this.book(mode)[pos.mint];
+            if (r && left) {
+              left.ladderDone = true;
+              this.store.save();
+            }
+          } else if (s.trailingStopPct && pos.peakSol >= pos.costSol * TRAIL_ARM && fromPeak <= -s.trailingStopPct / 100) {
+            await this.sellPosition(mode, pos.mint, 1, `trailing stop: fell ${pct(fromPeak)} from its peak (${pct(pos.peakSol / pos.costSol - 1)}); now ${pct(change)}`, { auto: true });
+          }
+        }
+      }
+    } finally {
+      this.checkingExits = false;
+    }
+  }
+
+  /** Catches sells we missed (bot was offline, connection hiccup): if the trader no longer holds the token, we sell too. */
+  async reconcile() {
+    if (this.reconciling) return;
+    this.reconciling = true;
+    this.lastReconcileAt = this.now();
+    try {
+      for (const mode of MODES) {
+        for (const pos of this.positionsList(mode)) {
+          if (this.now() - pos.openedAt < 90_000 || !this.state.wallets[pos.source]) continue;
+          if (this.inFlight.has(`${mode}:${pos.mint}`) || this.sellBackoff(pos)) continue;
+          let bal;
+          try {
+            bal = await this.rpc.getTokenBalance(pos.source, pos.mint);
+          } catch {
+            continue;
+          }
+          if (bal.amount === 0n) {
+            await this.sellPosition(mode, pos.mint, 1, `${this.walletName(pos.source)} no longer holds it (sold while the bot wasn't looking)`, { auto: true });
+          }
+        }
+      }
+    } finally {
+      this.reconciling = false;
+    }
+  }
+
+  async refreshSolPrice() {
+    const out = await this.jupiter.quoteOut(SOL_MINT, USDC_MINT, 1_000_000_000n);
+    this.solPriceUsd = Number(out) / 1e6;
+  }
+
+  async refreshBalance() {
+    if (!this.keypair) return;
+    this.solBalance = await this.rpc.getBalanceLamports(this.keypair.address);
+  }
+
+  // ---------------------------------------------------------------- bookkeeping
+
+  today() {
+    return this.dayOf(this.now());
+  }
+
+  /** The calendar day (YYYY-MM-DD) of a moment, in the configured time zone. */
+  dayOf(ms) {
+    // One formatter, made once: the app asks for today's numbers every few seconds.
+    if (this.dayFmtZone !== this.timezone) {
+      this.dayFmt = new Intl.DateTimeFormat('en-CA', { timeZone: this.timezone, year: 'numeric', month: '2-digit', day: '2-digit' });
+      this.dayFmtZone = this.timezone;
+    }
+    return this.dayFmt.format(new Date(ms));
+  }
+
+  /** The hour (0–23) right now, in the configured time zone. */
+  localHour() {
+    return Number(new Intl.DateTimeFormat('en-GB', { timeZone: this.timezone, hour: '2-digit', hourCycle: 'h23' }).format(new Date(this.now())));
+  }
+
+  /** Everything that happened today, in numbers (for the evening summary, /today and the AI). */
+  todayReport(mode = this.mode) {
+    const today = this.today();
+    const trades = this.state.history.filter((h) => h.mode === mode && this.dayOf(h.t) === today);
+    const skips = (this.state.skips ?? []).filter((k) => k.mode === mode && this.dayOf(k.t) === today);
+    const sells = trades.filter((h) => h.side === 'sell');
+    const byWallet = {};
+    for (const h of sells) {
+      const w = (byWallet[h.source] ??= { name: this.walletName(h.source), pnlSol: 0, sells: 0 });
+      w.pnlSol += h.pnlSol ?? 0;
+      w.sells++;
+    }
+    const ranked = Object.values(byWallet).sort((a, b) => b.pnlSol - a.pnlSol);
+    const skipReasons = {};
+    for (const k of skips) {
+      const why = /scam filter/.test(k.reason) ? 'scam filter' : /higher than what they paid/.test(k.reason) ? 'price ran away' : 'other';
+      skipReasons[why] = (skipReasons[why] ?? 0) + 1;
+    }
+    return {
+      mode,
+      date: today,
+      buys: trades.filter((h) => h.side === 'buy').length,
+      sells: sells.length,
+      closedPnlSol: sells.reduce((s, h) => s + (h.pnlSol ?? 0), 0),
+      winners: sells.filter((h) => (h.pnlSol ?? 0) > 0).length,
+      skipped: skips.length,
+      skipReasons,
+      spentSol: this.daily().spent[mode],
+      open: this.positionsList(mode).length,
+      lossLimitHit: (this.settings().dailyLossLimitSol ?? 0) > 0 && -this.daily().pnl[mode] >= this.settings().dailyLossLimitSol - 1e-9,
+      losingWallets: this.losingWallets(mode).map((w) => w.name),
+      best: ranked[0] ?? null,
+      worst: ranked.length > 1 ? ranked.at(-1) : null,
+    };
+  }
+
+  todayText(mode = this.mode) {
+    const r = this.todayReport(mode);
+    const lines = [`<b>🌙 Today</b> · ${modeLabel(mode)}`];
+    if (!r.buys && !r.sells && !r.skipped) {
+      lines.push(Object.keys(this.state.wallets).length ? 'A quiet day: none of your traders made a trade I could copy.' : "You're not copying anyone yet. Paste a wallet address to start.");
+    } else {
+      lines.push(`Copied ${r.buys} buy${r.buys === 1 ? '' : 's'} and ${r.sells} sell${r.sells === 1 ? '' : 's'}${r.skipped ? ` · skipped ${r.skipped} on purpose` : ''}`);
+      if (r.sells) lines.push(`Closed profit today: <b>${fmtSigned(r.closedPnlSol)} SOL</b>${this.solPriceUsd ? ` (≈ $${(r.closedPnlSol * this.solPriceUsd).toFixed(2)})` : ''} · ${r.winners}/${r.sells} sells in profit`);
+      if (r.best) lines.push(`Best trader today: <b>${esc(r.best.name)}</b> (${fmtSigned(r.best.pnlSol)} SOL)`);
+      if (r.worst && r.worst.pnlSol < 0) lines.push(`Worst: <b>${esc(r.worst.name)}</b> (${fmtSigned(r.worst.pnlSol)} SOL)`);
+      const why = Object.entries(r.skipReasons).map(([k, n]) => `${n}× ${k}`).join(', ');
+      if (why) lines.push(`Skipped because: ${why}`);
+    }
+    lines.push(`Open positions: ${r.open} · spent today: ${fmtSol(r.spentSol)} SOL`);
+    for (const w of this.losingWallets(mode)) {
+      lines.push(`⚠️ Think about removing <b>${esc(w.name)}</b>: copying them lost ${w.losses} of ${w.closed} trades (${fmtSigned(w.realizedSol)} SOL so far).`);
+    }
+    return lines.join('\n');
+  }
+
+  /** Copied wallets that keep losing: at least 5 closed trades, under 35% winners, and a loss overall. */
+  losingWallets(mode = this.mode) {
+    const out = [];
+    for (const [addr, w] of Object.entries(this.state.wallets)) {
+      const sc = this.state.walletStats[mode]?.[addr];
+      const closed = sc ? sc.wins + sc.losses : 0;
+      if (closed >= 5 && sc.realizedSol < 0 && sc.wins / closed < 0.35) out.push({ address: addr, name: w.name, closed, losses: sc.losses, realizedSol: sc.realizedSol });
+    }
+    return out;
+  }
+
+  /** Sends the evening summary once a day, at the configured hour (local time). */
+  async maybeSendSummary() {
+    if (this.summaryHour == null || this.summaryHour < 0) return;
+    if (this.localHour() !== this.summaryHour) return;
+    await this.notifyOnce('summary', this.todayText());
+  }
+
+  daily() {
+    const d = this.state.daily;
+    const today = this.today();
+    if (d.date !== today) {
+      if (d.date) this.store.backup?.(today);
+      d.date = today;
+      d.spent = { practice: 0, live: 0 };
+      d.pnl = { practice: 0, live: 0 };
+      d.notified = {};
+    }
+    d.pnl ??= { practice: 0, live: 0 }; // older saved state
+    return d;
+  }
+
+  async notifyOnce(key, text) {
+    const d = this.daily();
+    if (d.notified[key]) return;
+    d.notified[key] = true;
+    this.store.save();
+    await this.notify(text);
+  }
+
+  // ---------------------------------------------------------------- bot vs trader
+
+  /** Positions opened before v4.7 get what can be worked out: what they cost, and the trader's price from the entry gap. */
+  prepareTraderTracking() {
+    for (const mode of MODES) {
+      for (const pos of Object.values(this.book(mode))) {
+        if (pos.boughtSol == null) {
+          const buy = [...this.state.history].reverse().find((h) => h.side === 'buy' && h.mode === mode && h.mint === pos.mint);
+          pos.boughtSol = buy?.sol ?? pos.costSol;
+        }
+        if (!pos.trader && pos.entryGapPct != null && Number(pos.amount) > 0 && pos.costSol > 0) {
+          // Their own earlier partial sells were not recorded, so this one is only roughly right.
+          pos.trader = { buyPrice: pos.costSol / Number(pos.amount) / (1 + pos.entryGapPct / 100), buyAmount: '0', soldAmount: '0', soldSol: 0, out: false, late: true };
+        }
+      }
+    }
+  }
+
+  /** The trader bought: if we already hold the coin from them, their average price changes; a finished coin of theirs starts over. */
+  noteTraderBuy(owner, ev) {
+    for (const mode of MODES) {
+      const pos = this.book(mode)[ev.mint];
+      if (pos?.source === owner && pos.trader) {
+        const t = pos.trader;
+        const had = Number(t.buyAmount);
+        if (t.buyPrice != null && had > 0) {
+          t.buyPrice = ev.sizeSol != null && ev.amount > 0n ? (t.buyPrice * had + ev.sizeSol) / (had + Number(ev.amount)) : null;
+          t.buyAmount = (BigInt(t.buyAmount) + ev.amount).toString();
+        }
+        t.out = false;
+      }
+      for (const trip of this.state.trips?.[mode] ?? []) if (trip.track && trip.mint === ev.mint && trip.source === owner) trip.track = false;
+    }
+  }
+
+  /** A coin the bot has finished: keeps our result next to the trader's own (filled in later if they still hold it). */
+  recordTrip(mode, pos, reason, kind) {
+    const trips = (this.state.trips ??= { practice: [], live: [] });
+    const list = (trips[mode] ??= []);
+    const trader = pos.trader ? { ...pos.trader } : null;
+    list.push({
+      mint: pos.mint,
+      symbol: pos.symbol ?? null,
+      source: pos.source,
+      openedAt: pos.openedAt,
+      closedAt: this.now(),
+      boughtSol: pos.boughtSol ?? pos.costSol,
+      pnlSol: pos.realizedSol ?? 0,
+      reason,
+      kind,
+      entryGapPct: pos.entryGapPct ?? null,
+      trader,
+      // Keep listening for the trader's sells of this coin when we left before they did (not
+      // after a missed sell: they are already out, at a price we never saw).
+      track: !!trader && !trader.out && trader.buyPrice != null && !/no longer holds/.test(reason),
+    });
+    if (list.length > 100) list.splice(0, list.length - 100);
+  }
+
+  /** The trader sold a coin we already left: finish the comparison, and tell the owner whether leaving early helped. */
+  async noteLateTraderSell(mode, owner, ev) {
+    const list = this.state.trips?.[mode] ?? [];
+    let trip = null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const x = list[i];
+      if (x.mint === ev.mint && x.source === owner) {
+        if (x.track && this.now() - x.closedAt < 7 * 86_400_000) trip = x;
+        break;
+      }
+    }
+    if (!trip) return;
+    addTraderSell(trip.trader, ev, this.now());
+    if (trip.trader.out) trip.track = false;
+    this.store.save();
+    if (!trip.trader.out || trip.kind === 'copied') return;
+    const v = tripView(trip, this.walletName(owner));
+    if (v.traderPct == null) return;
+    const ours = trip.kind === 'you' ? 'You sold it yourself earlier' : `The bot sold earlier (${v.tag === 'STOP' ? 'stop-loss' : v.tag === 'TRAIL' ? 'trailing stop' : v.tag === 'TP' ? 'take-profit' : 'automatic exit'})`;
+    await this.notify(
+      [
+        `🆚 <b>${tokenName(trip)}</b> · ${modeLabel(mode)}`,
+        `<b>${esc(this.walletName(owner))}</b> has now sold it too: <b>${pct(v.traderPct)}</b> for them.`,
+        `${ours} at <b>${pct(v.botPct)}</b>, so ${v.verdict}.`,
+      ].join('\n'),
+    );
+  }
+
+  pushHistory(entry) {
+    this.state.history.push({ t: this.now(), ...entry });
+    if (this.state.history.length > 300) this.state.history.splice(0, this.state.history.length - 300);
+  }
+
+  /** Can the bot switch to live mode? Reads the real wallet balance. */
+  async liveCheck() {
+    if (!this.keypair) return { ok: false, reason: 'No bot wallet loaded.' };
+    const s = this.settings();
+    const lamports = await this.rpc.getBalanceLamports(this.keypair.address);
+    this.solBalance = lamports;
+    const balanceSol = Number(lamports) / LAMPORTS_PER_SOL;
+    const neededSol = s.buySol + s.solReserve;
+    return { ok: balanceSol >= neededSol, balanceSol, neededSol, address: this.keypair.address };
+  }
+
+  setMode(mode) {
+    this.state.mode = mode;
+    this.store.save();
+  }
+
+  setPaused(paused) {
+    this.state.paused = paused;
+    this.store.save();
+  }
+}

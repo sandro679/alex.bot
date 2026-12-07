@@ -1,0 +1,5 @@
+# Secrets: never upload or share these
+.env
+bot-wallet.json
+data/
+node_modules/

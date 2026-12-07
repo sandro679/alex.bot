@@ -1,0 +1,461 @@
+// The local dashboard: a web page on http://localhost:3777 that only this computer can open.
+// Other websites can't use it either: every API call needs a custom header (which browsers
+// won't let other sites send) and the right Host (which blocks DNS-rebinding tricks).
+
+import { teamStatus } from './team.js';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { SETTINGS, parseSetting, VERSION } from './config.js';
+import { isAddress } from './base58.js';
+import { secretToBase58 } from './wallet.js';
+import { MODES } from './trader.js';
+import { AI_PROVIDERS } from './ai.js';
+import { updateEnvFile } from './envfile.js';
+import { tripView, vsSummary } from './vs.js';
+
+const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui');
+const STATIC = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/style.css': ['style.css', 'text/css; charset=utf-8'],
+  '/icon.svg': ['icon.svg', 'image/svg+xml'],
+  '/icon-192.png': ['icon-192.png', 'image/png'],
+  '/icon-512.png': ['icon-512.png', 'image/png'],
+  '/manifest.json': ['manifest.json', 'application/manifest+json'],
+};
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+};
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+const fail = (message, status = 400) => {
+  throw new HttpError(status, message);
+};
+
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 100_000) {
+        reject(new HttpError(413, 'Too much data'));
+        req.destroy();
+      } else chunks.push(c);
+    });
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(text ? JSON.parse(text) : {});
+      } catch {
+        reject(new HttpError(400, 'Bad JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function positionView(t, mode, p) {
+  return {
+    mode,
+    mint: p.mint,
+    symbol: p.symbol,
+    name: p.name,
+    source: p.source,
+    sourceName: t.walletName(p.source),
+    costSol: p.costSol,
+    valueSol: p.lastValueSol ?? null,
+    valueAt: p.lastValueAt ?? null,
+    peakSol: p.peakSol ?? null,
+    entryGapPct: p.entryGapPct ?? null,
+    spark: p.spark ?? [],
+    ladderDone: !!p.ladderDone,
+    openedAt: p.openedAt,
+  };
+}
+
+/** Numbers for the Overview screen: the profit line, per-coin profit, best trade, drawdown, Watcher counters. */
+export function dashView(bot) {
+  const t = bot.trader;
+  const mode = t.mode;
+  const stats = t.state.stats?.[mode] ?? { realizedSol: 0 };
+  const hist = t.state.history.filter((x) => x.mode === mode);
+  const byToken = {};
+  const token = (mint, symbol) => (byToken[mint] ??= { mint, symbol: symbol ?? null, closedSol: 0, openSol: 0, open: false });
+  let cum = 0;
+  let best = null;
+  const raw = [];
+  for (const x of hist) {
+    if (x.side !== 'sell' || !Number.isFinite(x.pnlSol)) continue;
+    cum += x.pnlSol;
+    raw.push({ t: x.t, v: cum });
+    token(x.mint, x.symbol).closedSol += x.pnlSol;
+    if (!best || x.pnlSol > best.pnlSol) best = { symbol: x.symbol ?? null, mint: x.mint, pnlSol: x.pnlSol };
+  }
+  // History keeps the last 300 entries; shift the line so it ends at the real total.
+  const offset = (stats.realizedSol ?? 0) - cum;
+  const first = hist[0]?.t ?? bot.startedAt ?? t.now();
+  const curve = [{ t: first, v: offset }, ...raw.map((p) => ({ t: p.t, v: p.v + offset }))].slice(-200);
+  let peak = -Infinity;
+  let maxDrawdownSol = 0;
+  for (const p of curve) {
+    peak = Math.max(peak, p.v);
+    maxDrawdownSol = Math.min(maxDrawdownSol, p.v - peak);
+  }
+  let openCostSol = 0;
+  let openValueSol = 0;
+  let unpriced = 0;
+  for (const p of t.positionsList(mode)) {
+    openCostSol += p.costSol;
+    const tk = token(p.mint, p.symbol);
+    tk.open = true;
+    if (p.lastValueSol == null) unpriced++;
+    else {
+      openValueSol += p.lastValueSol;
+      tk.openSol += p.lastValueSol - p.costSol;
+    }
+  }
+  const tokens = Object.values(byToken)
+    .map((x) => ({ ...x, pnlSol: x.closedSol + x.openSol }))
+    .sort((a, b) => Math.abs(b.pnlSol) - Math.abs(a.pnlSol))
+    .slice(0, 14);
+  // Copy cost: how much worse our buys were than the trader's (price and delay).
+  const copied = hist.filter((x) => x.side === 'buy' && Number.isFinite(x.gapPct));
+  const avg = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+  const perWallet = {};
+  for (const x of copied) (perWallet[x.source] ??= []).push(x);
+  const copyCost = {
+    trades: copied.length,
+    avgGapPct: avg(copied.map((x) => x.gapPct)),
+    avgLagSec: avg(copied.map((x) => x.lagSec).filter(Number.isFinite)),
+    perTradeSol: avg(copied.map((x) => ((x.sol ?? 0) * x.gapPct) / 100)),
+    wallets: Object.entries(perWallet)
+      .map(([address, xs]) => ({ address, name: t.walletName(address), trades: xs.length, avgGapPct: avg(xs.map((x) => x.gapPct)), avgLagSec: avg(xs.map((x) => x.lagSec).filter(Number.isFinite)) }))
+      .sort((a, b) => b.avgGapPct - a.avgGapPct),
+  };
+  return {
+    startedAt: bot.startedAt ?? null,
+    copyCost,
+    curve,
+    realizedSol: stats.realizedSol ?? 0,
+    maxDrawdownSol,
+    best,
+    openCostSol,
+    openValueSol,
+    unpriced,
+    tokens,
+    seen: { ...(t.counters ?? { txSeen: 0, tradesSeen: 0 }) },
+    activity: { ...(t.walletActivity ?? {}) },
+  };
+}
+
+/** Runs the wallet check and shapes it for the report card. */
+async function reportFor(bot, address) {
+  const r = await bot.toolbox.run('check_wallet', { address });
+  if (r.error) throw new Error(r.error);
+  return {
+    address,
+    card: r.report_card,
+    lookedBackHours: r.looked_back_hours,
+    tradesFound: r.trades_found,
+    buys: r.buys,
+    sells: r.sells,
+    lastTrade: r.last_trade,
+    averageBuySol: r.average_buy_sol,
+    couldNotRead: r.could_not_read,
+    alreadyCopied: r.already_copied,
+    trips: (r.round_trips ?? []).slice(0, 6),
+  };
+}
+
+function lastTrade(t, address) {
+  for (let i = t.state.history.length - 1; i >= 0; i--) {
+    const h = t.state.history[i];
+    if (h.source === address) return { side: h.side, symbol: h.symbol, mint: h.mint, t: h.t, pnlSol: h.pnlSol ?? null };
+  }
+  return null;
+}
+
+export function botView(bot, ctx) {
+  const t = bot.trader;
+  const s = t.settings();
+  const d = t.daily();
+  const losing = new Set(t.losingWallets().map((w) => w.address));
+  return {
+    mode: t.mode,
+    paused: t.state.paused,
+    feed: bot.stream.isOpen(),
+    now: t.now(),
+    telegram: { username: bot.tg.me?.username ?? null },
+    wallet: { address: bot.keypair.address, balanceSol: t.solBalance != null ? Number(t.solBalance) / 1e9 : null },
+    solPriceUsd: t.solPriceUsd,
+    spentToday: d.spent[t.mode],
+    settings: Object.entries(SETTINGS).map(([name, def]) => ({ name, label: def.label, short: def.short, hint: def.hint, group: def.group, toggle: !!def.toggle, value: s[def.key], min: def.min, max: def.max, int: !!def.int })),
+    wallets: Object.entries(t.state.wallets).map(([address, w]) => ({
+      address,
+      name: w.name,
+      addedAt: w.addedAt,
+      fomo: (w.tokenAccounts ?? []).length > 0,
+      last: lastTrade(t, address),
+      score: t.state.walletStats?.[t.mode]?.[address] ?? null,
+      losing: losing.has(address),
+      buySol: w.buySol ?? null,
+      paused: !!w.paused,
+      size: t.buySizeFor(t.mode, address),
+      open: MODES.reduce((n, m) => n + t.positionsList(m).filter((p) => p.source === address).length, 0),
+    })),
+    positions: Object.fromEntries(MODES.map((m) => [m, t.positionsList(m).map((p) => positionView(t, m, p))])),
+    stats: t.state.stats,
+    history: t.state.history.slice(-40).reverse(),
+    skips: (t.state.skips ?? []).slice(-20).reverse(),
+    // Bot vs trader, per mode: the last finished coins (newest first) and the totals.
+    vs: Object.fromEntries(
+      MODES.map((m) => {
+        const trips = t.state.trips?.[m] ?? [];
+        return [m, { trips: trips.slice(-20).reverse().map((x) => tripView(x, t.walletName(x.source))), sum: vsSummary(trips) }];
+      }),
+    ),
+    today: t.todayReport(),
+    team: teamStatus(bot),
+    dash: dashView(bot),
+    pc: { windows: !!ctx.isWindows },
+    ai: {
+      on: !!bot.ai,
+      provider: bot.ai?.provider ?? null,
+      label: bot.ai?.label ?? null,
+      model: bot.ai?.model ?? null,
+      providers: Object.fromEntries(Object.entries(AI_PROVIDERS).map(([k, p]) => [k, { label: p.label, keyUrl: p.keyUrl, keyHint: p.keyHint }])),
+    },
+  };
+}
+
+async function route(ctx, method, pathname, body) {
+  const bot = ctx.bot;
+  const t = bot?.trader;
+  const needBot = () => bot || fail('The bot is not running yet. Finish the setup first.', 409);
+
+  if (method === 'GET' && pathname === '/api/ping') return { ok: true, app: 'alex-bot', root: ctx.rootDir, running: !!bot };
+  if (method === 'GET' && pathname === '/api/state') {
+    if (!bot) return { setupDone: false, version: VERSION, starting: !!ctx.starting, setup: ctx.setup.view(), error: ctx.startError ?? null };
+    return { setupDone: true, version: VERSION, ...botView(bot, ctx) };
+  }
+  if (method !== 'POST') fail('Not found', 404);
+
+  switch (pathname) {
+    // ---------------- first-run setup
+    case '/api/setup/telegram':
+      return ctx.setup.checkTelegram(body.token);
+    case '/api/setup/owner':
+      return ctx.setup.confirmOwner(body.id);
+    case '/api/setup/helius':
+      return ctx.setup.checkHelius(body.key);
+    case '/api/setup/jupiter':
+      if (body.skip) return ctx.setup.skipJupiter(), { skipped: true };
+      return ctx.setup.checkJupiter(body.key);
+    case '/api/setup/finish':
+      if (!ctx.setup.ready()) fail('Finish all the steps first.');
+      await ctx.finishSetup();
+      return { ok: true };
+
+    // ---------------- dashboard actions
+    case '/api/wallets/add': {
+      needBot();
+      const address = String(body.address ?? '').trim();
+      if (!isAddress(address)) fail("That doesn't look like a Solana wallet address.");
+      if (address === bot.keypair.address) fail("That is the bot's own wallet.");
+      let name = String(body.name ?? '').trim().slice(0, 30);
+      if (!name) name = bot.commands.nextName();
+      const clash = t.findWallet(name);
+      if (clash && clash !== address) fail(`The name "${name}" is already used.`);
+      if (!t.state.wallets[address] && Object.keys(t.state.wallets).length >= 25) fail('You are already copying 25 wallets.');
+      await t.addWallet(address, name);
+      return { ok: true };
+    }
+    case '/api/wallets/size':
+      needBot();
+      if (!t.state.wallets[body.address]) fail('Wallet not found.');
+      try {
+        return { buySol: t.setWalletBuySol(body.address, body.sol) };
+      } catch (e) {
+        fail(e.message);
+      }
+      break;
+    case '/api/wallets/rename':
+      needBot();
+      if (!t.state.wallets[body.address]) fail('Wallet not found.');
+      try {
+        return { name: t.renameWallet(body.address, body.name) };
+      } catch (e) {
+        fail(e.message);
+      }
+      break;
+    case '/api/wallets/resume':
+      needBot();
+      if (!t.state.wallets[body.address]) fail('Wallet not found.');
+      t.resumeWallet(body.address);
+      return { ok: true };
+    case '/api/wallets/report': {
+      // The check reads up to 50 transactions and can take a minute on a free Helius plan. Long requests
+      // can be cut by antivirus web filters, so it runs in the background and the screen asks for the
+      // result every few seconds ({ status: 'running' | 'done' | 'error' }).
+      needBot();
+      const address = String(body.address ?? '').trim();
+      if (!isAddress(address)) fail("That doesn't look like a Solana wallet address.");
+      const jobs = (ctx.reportJobs ??= new Map());
+      for (const [a, j] of jobs) if (Date.now() - j.startedAt > 15 * 60_000) jobs.delete(a);
+      let job = jobs.get(address);
+      if (!job || (body.fresh && job.status !== 'running')) {
+        job = { status: 'running', startedAt: Date.now() };
+        jobs.set(address, job);
+        reportFor(bot, address).then(
+          (data) => Object.assign(job, { status: 'done', data }),
+          (e) => Object.assign(job, { status: 'error', error: e.message }),
+        );
+      }
+      if (body.wait) await Promise.race([new Promise((r) => { const iv = setInterval(() => job.status !== 'running' && (clearInterval(iv), r()), 50); }), new Promise((r) => setTimeout(r, Number(body.wait)))]);
+      if (job.status === 'error') return { status: 'error', error: job.error };
+      if (job.status === 'done') return { status: 'done', ...job.data };
+      return { status: 'running', seconds: Math.round((Date.now() - job.startedAt) / 1000) };
+    }
+    case '/api/wallets/remove':
+      needBot();
+      if (!t.state.wallets[body.address]) fail('Wallet not found.');
+      t.removeWallet(body.address);
+      return { ok: true };
+    case '/api/sell': {
+      needBot();
+      const mode = MODES.includes(body.mode) ? body.mode : fail('Bad mode');
+      const list = body.mint === 'all' ? t.positionsList(mode) : [t.book(mode)[body.mint] ?? fail('That position is already closed.')];
+      const results = [];
+      for (const p of list) results.push(await t.sellPosition(mode, p.mint, 1, 'you sold it from the dashboard', { retries: 2 }));
+      return { sold: results.filter(Boolean).length, tried: list.length };
+    }
+    case '/api/pause':
+      needBot();
+      t.setPaused(!!body.paused);
+      return { ok: true };
+    case '/api/settings': {
+      needBot();
+      const errors = [];
+      const updates = {};
+      for (const [name, raw] of Object.entries(body.values ?? {})) {
+        const r = parseSetting(name, raw);
+        if (r.error) errors.push(r.error);
+        else updates[r.key] = r.value;
+      }
+      if (errors.length) fail(errors.join('. '));
+      Object.assign(t.state.overrides, updates);
+      t.store.save();
+      return { ok: true };
+    }
+    case '/api/mode': {
+      needBot();
+      if (body.mode === 'practice') {
+        t.setMode('practice');
+        return { ok: true };
+      }
+      if (body.mode !== 'live') fail('Bad mode');
+      if (body.confirm !== true) fail('Please confirm first.');
+      const check = await t.liveCheck();
+      if (!check.ok) fail(`The bot wallet has ${check.balanceSol.toFixed(4)} SOL. Send at least ${check.neededSol.toFixed(4)} SOL to it first.`);
+      t.setMode('live');
+      await bot.tg.send('💰 <b>Live mode is ON</b> (switched from the dashboard). New copied buys use real SOL.');
+      return { ok: true };
+    }
+    case '/api/positions/values': {
+      needBot();
+      // Prices less than 15 s old (e.g. from the stop-loss check) are reused instead of asking Jupiter again.
+      await Promise.all(MODES.flatMap((m) => t.positionsList(m).map((p) => t.positionValue(p, { maxAgeMs: 15_000 }).catch(() => null))));
+      t.store.save();
+      return { ok: true };
+    }
+    case '/api/balance':
+      needBot();
+      return t.liveCheck();
+    case '/api/wallet/key':
+      needBot();
+      if (body.confirm !== true) fail('Please confirm first.');
+      return { address: bot.keypair.address, privateKey: secretToBase58(bot.keypair) };
+
+    // ---------------- chat brain (Claude / Grok)
+    case '/api/ai/setup': {
+      needBot();
+      const provider = String(body.provider ?? '');
+      const key = String(body.key ?? '').trim();
+      if (!AI_PROVIDERS[provider]) fail('Pick Claude or Grok.');
+      if (key.length < 20) fail(`Paste the whole API key (it ${AI_PROVIDERS[provider].keyHint}).`);
+      const previous = bot.ai;
+      const agent = bot.setAi({ provider, apiKey: key, baseUrl: ctx.aiBaseUrl || undefined });
+      try {
+        await agent.test();
+      } catch (e) {
+        bot.ai = previous;
+        fail(e.message);
+      }
+      updateEnvFile(ctx.envFile, ctx.templateFile, { AI_PROVIDER: provider, AI_API_KEY: key, AI_MODEL: '' });
+      return { ok: true, label: agent.label };
+    }
+    case '/api/ai/off':
+      needBot();
+      bot.setAi({});
+      updateEnvFile(ctx.envFile, ctx.templateFile, { AI_API_KEY: '' });
+      return { ok: true };
+    case '/api/ai/chat': {
+      needBot();
+      if (!bot.ai) fail('Chat is off. Add an AI key first.');
+      const text = String(body.text ?? '').trim();
+      if (!text) fail('Type a message first.');
+      return bot.ai.chat('app', text);
+    }
+    case '/api/ai/reset':
+      needBot();
+      bot.ai?.reset('app');
+      return { ok: true };
+
+    // ---------------- the app itself
+    case '/api/quit':
+      setTimeout(() => ctx.quit?.(), 200);
+      return { ok: true };
+
+    default:
+      fail('Not found', 404);
+  }
+}
+
+export function createDashboardServer(ctx) {
+  const server = http.createServer(async (req, res) => {
+    const send = (status, body, type = 'application/json; charset=utf-8') => {
+      res.writeHead(status, { 'Content-Type': type, ...SECURITY_HEADERS });
+      res.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+    };
+    try {
+      const port = server.address()?.port;
+      const host = String(req.headers.host ?? '').toLowerCase();
+      if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return send(403, { error: 'Forbidden' });
+      const url = new URL(req.url, `http://${host}`);
+      if (url.pathname.startsWith('/api/')) {
+        if (req.headers['x-alex-bot'] !== '1') return send(403, { error: 'Forbidden' });
+        const body = req.method === 'POST' ? await readJson(req) : {};
+        const result = await route(ctx, req.method, url.pathname, body);
+        return send(200, result ?? { ok: true });
+      }
+      const file = STATIC[url.pathname];
+      if (!file || req.method !== 'GET') return send(404, 'Not found', 'text/plain');
+      return send(200, fs.readFileSync(path.join(UI_DIR, file[0])), file[1]);
+    } catch (e) {
+      if (!(e instanceof HttpError)) ctx.log.error(`dashboard: ${e.stack || e.message}`);
+      return send(e.status ?? 400, { error: e.message });
+    }
+  });
+  return server;
+}

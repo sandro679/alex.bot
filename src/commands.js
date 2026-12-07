@@ -1,0 +1,663 @@
+// Everything you can do from Telegram: typed commands and tap buttons.
+
+import { SETTINGS, parseSetting, VERSION } from './config.js';
+import { isAddress } from './base58.js';
+import { esc, short, fmtSol, fmtSigned, pct, ago, chartLink, accountLink, tokenName, modeLabel } from './format.js';
+import { MODES } from './trader.js';
+import { teamText } from './team.js';
+import { tripView, vsSummary, vsSentence } from './vs.js';
+
+const MAX_WALLETS = 25;
+const btn = (text, data) => ({ text, callback_data: data });
+const inline = (rows) => ({ inline_keyboard: rows.filter((r) => r.length) });
+const modeKey = (mode) => (mode === 'live' ? 'l' : 'p');
+const MODE_OF = { p: 'practice', l: 'live' };
+
+/** The always-visible buttons at the bottom of the chat. */
+export const MAIN_KEYBOARD = {
+  keyboard: [
+    [{ text: '📊 Positions' }, { text: '💰 Results' }],
+    [{ text: '👛 Wallets' }, { text: '⚙️ Settings' }],
+    [{ text: '🤖 Team' }, { text: 'ℹ️ Status' }, { text: '❓ Help' }],
+  ],
+  resize_keyboard: true,
+  is_persistent: true,
+};
+
+const KEYBOARD_COMMANDS = [
+  ['positions', 'positions'],
+  ['results', 'pnl'],
+  ['wallets', 'wallets'],
+  ['settings', 'settings'],
+  ['status', 'status'],
+  ['team', 'team'],
+  ['help', 'help'],
+];
+
+/** One-tap choices on the settings screen. */
+const PRESETS = [
+  ['buy', 'Buy', [0.05, 0.1, 0.25, 0.5], (v) => `${v}`],
+  ['daily', 'Day', [0.5, 1, 2, 5], (v) => `${v}`],
+  ['maxpos', 'Max', [3, 5, 10], (v) => `${v}`],
+  ['sl', 'SL', [0, 30, 50], (v) => (v ? `${v}%` : 'off')],
+  ['tp', 'TP', [0, 100, 300], (v) => (v ? `${v}%` : 'off')],
+  ['chase', 'Chase', [0, 15, 30], (v) => (v ? `+${v}%` : 'off')],
+  ['trail', 'Trail', [0, 25, 40], (v) => (v ? `${v}%` : 'off')],
+  ['safety', 'Scam filter', [1, 0], (v) => (v ? 'on' : 'off')],
+  ['maxloss', 'Loss limit', [0, 0.3, 0.5], (v) => (v ? `${v} SOL` : 'off')],
+  ['ladder', 'Sell half at', [0, 100, 200], (v) => (v ? `+${v}%` : 'off')],
+  ['autopause', 'Pause after', [0, 3, 5], (v) => (v ? `${v} losses` : 'off')],
+  ['maxcoin', 'Max per coin', [0, 0.25, 0.5], (v) => (v ? `${v} SOL` : 'off')],
+  ['smartsize', 'Smart size', [1, 0], (v) => (v ? 'on' : 'off')],
+];
+
+const GRADE_ICON = { A: '🟢', B: '🟢', C: '🟡', D: '🟠', F: '🔴', '?': '⚪' };
+
+/** The report card as a Telegram message. */
+export function reportCardText(address, r) {
+  const c = r.report_card ?? { grade: '?', verdict: r.error ?? 'Could not check this wallet.', reasons: [] };
+  const icon = { good: '✅', bad: '⚠️', info: '•' };
+  const facts = [];
+  if (c.finished) facts.push(`${c.finished} finished trade${c.finished === 1 ? '' : 's'}${c.win_rate != null ? ` (won ${c.win_rate}%)` : ''}`);
+  if (c.avg_result_pct != null) facts.push(`avg ${c.avg_result_pct >= 0 ? '+' : ''}${c.avg_result_pct}% per coin`);
+  if (c.median_result_pct != null && (c.one_coin || Math.sign(c.median_result_pct) !== Math.sign(c.avg_result_pct ?? 0))) facts.push(`typical coin ${c.median_result_pct >= 0 ? '+' : ''}${c.median_result_pct}%`);
+  if (r.looked_back_hours != null) facts.push(`last ${r.looked_back_hours} h`);
+  return [
+    `🔍 <b>Report card</b> · <a href="${accountLink(address)}">${short(address)}</a>`,
+    `${GRADE_ICON[c.grade] ?? '⚪'} Grade <b>${c.grade}</b>: ${esc(c.verdict)}`,
+    ...c.reasons.map((x) => `${icon[x.kind] ?? '•'} ${esc(x.text)}`),
+    facts.length ? `\n${facts.join(' · ')}` : '',
+    `<i>Rough: based only on their recent Solana trades. Past results don't promise future ones.</i>`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export class Commands {
+  constructor({ trader, tg, keypair, rpc, stream, log = console, getAi = () => null, getBot = () => null }) {
+    this.getAi = getAi;
+    this.getBot = getBot;
+    this.trader = trader;
+    this.tg = tg;
+    this.keypair = keypair;
+    this.rpc = rpc;
+    this.stream = stream;
+    this.log = log;
+  }
+
+  teamView() {
+    const bot = this.getBot();
+    return { text: bot ? teamText(bot, Date.now(), esc) : 'Starting up…', markup: inline([[btn('🔄 Refresh', 'v:team')]]) };
+  }
+
+  reply(text, replyMarkup) {
+    return this.tg.send(text, { replyMarkup });
+  }
+
+  async show(viewPromise) {
+    const v = await viewPromise;
+    return this.reply(v.text, v.markup);
+  }
+
+  // ------------------------------------------------------------ typed commands
+
+  async handle(cmd, args) {
+    const handlers = {
+      start: () => (this.getAi()?.reset('telegram'), this.show(this.helpView())),
+      help: () => this.show(this.helpView()),
+      status: () => this.show(this.statusView()),
+      positions: () => this.show(this.positionsView()),
+      wallets: () => this.show(this.walletsView()),
+      settings: () => this.show(this.settingsView()),
+      pnl: () => this.show(this.pnlView()),
+      today: () => this.show({ text: this.trader.todayText(), markup: inline([[btn('💰 Results', 'v:pnl'), btn('📊 Positions', 'v:pos')]]) }),
+      team: () => this.show(this.teamView()),
+      add: this.add,
+      remove: this.remove,
+      size: this.size,
+      sell: this.sell,
+      pause: this.pause,
+      resume: this.resume,
+      rename: this.rename,
+      check: this.check,
+      set: this.set,
+      wallet: this.wallet,
+      live: this.live,
+      practice: this.practice,
+      text: this.text,
+    };
+    const fn = handlers[cmd];
+    if (!fn) return this.reply("I don't know that command. Tap ❓ Help to see what I can do.");
+    try {
+      await fn.call(this, args);
+    } catch (e) {
+      this.log.error(`/${cmd}: ${e.stack || e.message}`);
+      await this.reply(`❌ ${esc(cmd)} failed: ${esc(e.message)}`);
+    }
+  }
+
+  // ------------------------------------------------------------ button taps
+
+  async handleCallback(data, cq) {
+    const chatId = cq.message?.chat?.id;
+    const messageId = cq.message?.message_id;
+    const edit = async (viewPromise) => {
+      const v = await viewPromise;
+      await this.tg.edit(chatId, messageId, v.text, v.markup);
+    };
+    const buttons = (markup) => this.tg.editButtons(chatId, messageId, markup);
+    const t = this.trader;
+    const [kind, ...rest] = data.split(':');
+    try {
+      switch (kind) {
+        case 'v': {
+          const views = { pos: this.positionsView, wal: this.walletsView, set: this.settingsView, st: this.statusView, pnl: this.pnlView, team: this.teamView };
+          if (views[rest[0]]) await edit(views[rest[0]].call(this));
+          break;
+        }
+        case 's?': {
+          // Sell button: ask first.
+          const [m, where, mint] = rest;
+          const pos = t.book(MODE_OF[m])[mint];
+          if (!pos) {
+            await buttons(null);
+            await this.reply('That position is already closed.');
+            break;
+          }
+          await buttons(inline([[btn(`✅ Yes, sell ${pos.symbol ? `$${pos.symbol}` : 'it'}`, `s!:${m}:${where}:${mint}`), btn('✖ No', `s-:${m}:${where}:${mint}`)]]));
+          break;
+        }
+        case 's-': {
+          const [m, where, mint] = rest;
+          if (where === 'l') await edit(this.positionsView());
+          else await buttons(t.book(MODE_OF[m])[mint] ? inline([[btn('🔴 Sell now', `s?:${m}:a:${mint}`)]]) : null);
+          break;
+        }
+        case 's!': {
+          const [m, where, mint] = rest;
+          await buttons(null);
+          await t.sellPosition(MODE_OF[m], mint, 1, 'you sold it from Telegram', { retries: 2 });
+          if (where === 'l') await edit(this.positionsView());
+          break;
+        }
+        case 'sa?': {
+          const n = t.positionsList(MODE_OF[rest[0]]).length;
+          await buttons(inline([[btn(`✅ Yes, sell all ${n}`, `sa!:${rest[0]}`), btn('✖ No', 'v:pos')]]));
+          break;
+        }
+        case 'sa!': {
+          const mode = MODE_OF[rest[0]];
+          await buttons(null);
+          for (const p of t.positionsList(mode)) await t.sellPosition(mode, p.mint, 1, 'you sold everything from Telegram', { retries: 2 });
+          await edit(this.positionsView());
+          break;
+        }
+        case 'add':
+          await buttons(null);
+          await this.add([rest[0]]);
+          break;
+        case 'chk':
+          await buttons(null);
+          await this.check([rest[0]]);
+          break;
+        case 'wr!':
+          t.resumeWallet(rest[0]);
+          await edit(this.walletsView());
+          break;
+        case 'rm?': {
+          const name = t.walletName(rest[0]);
+          await buttons(inline([[btn(`✅ Yes, stop copying ${name}`.slice(0, 60), `rm!:${rest[0]}`), btn('✖ No', 'v:wal')]]));
+          break;
+        }
+        case 'rm!':
+          if (t.state.wallets[rest[0]]) await this.remove([rest[0]]);
+          await edit(this.walletsView());
+          break;
+        case 'set': {
+          const r = parseSetting(rest[0], rest[1]);
+          if (!r.error) {
+            t.state.overrides[r.key] = r.value;
+            t.store.save();
+          }
+          await edit(this.settingsView());
+          break;
+        }
+        case 'pause':
+          t.setPaused(rest[0] === '1');
+          await edit(this.statusView());
+          break;
+        case 'mode':
+          if (rest[0] === 'p' && t.mode !== 'practice') await this.practice();
+          await edit(this.statusView());
+          break;
+        case 'live?':
+          await edit(this.liveView());
+          break;
+        case 'live!': {
+          const check = await t.liveCheck();
+          if (check.ok && t.mode !== 'live') {
+            t.setMode('live');
+            await this.reply('💰 <b>Live mode is ON.</b> New copied buys use real SOL. Tap ℹ️ Status → 🧪 Practice to switch back, or ⏸ Pause to stop new buys.');
+          }
+          await edit(check.ok ? this.statusView() : this.liveView());
+          break;
+        }
+        case 'x':
+          await buttons(null);
+          break;
+        default:
+          this.log.warn(`Unknown button: ${data}`);
+      }
+    } catch (e) {
+      this.log.error(`button ${data}: ${e.stack || e.message}`);
+      await this.reply(`❌ That didn't work: ${esc(e.message)}`);
+    }
+  }
+
+  // ------------------------------------------------------------ screens
+
+  helpView() {
+    const t = this.trader;
+    return {
+      text: [
+        `🤖 <b>Alex copy-trading bot</b>`,
+        `Mode: ${modeLabel(t.mode)}${t.state.paused ? ' · ⏸ paused' : ''}`,
+        ``,
+        `Use the buttons below 👇`,
+        `📊 <b>Positions</b>: what the bot holds, with Sell buttons`,
+        `💰 <b>Results</b>: profit so far`,
+        `👛 <b>Wallets</b>: who you copy`,
+        `⚙️ <b>Settings</b>: trade size, limits, stop-loss`,
+        `ℹ️ <b>Status</b>: pause, practice / live`,
+        ``,
+        this.getAi() ? `💬 <b>Or just talk to me</b>, like: "how am I doing?", "copy this wallet", "is this wallet any good?"` : `<b>To copy a wallet:</b> just paste its address here.`,
+        ``,
+        `🌙 Every evening I send a short summary of the day. Get it any time with /today.`,
+        ``,
+        `<i>Typed commands still work too: /add ADDRESS name, /remove name, /sell 1, /sell all, /set buy 0.1, /size NAME 0.2, /rename OLD NEW, /check ADDRESS, /resume NAME, /today, /wallet, /live, /practice</i>`,
+      ].join('\n'),
+      markup: MAIN_KEYBOARD,
+    };
+  }
+
+  statusView() {
+    const t = this.trader;
+    const s = t.settings();
+    const d = t.daily();
+    const lines = [
+      `<b>Status</b> · Alex Bot ${VERSION}`,
+      `Mode: ${modeLabel(t.mode)}`,
+      `Copying buys: ${t.state.paused ? '⏸ paused (sells still copied)' : '▶️ yes'}`,
+      `Live feed: ${this.stream.isOpen() ? '🟢 connected' : '🔴 reconnecting…'}`,
+      `Wallets copied: ${Object.keys(t.state.wallets).length}`,
+      `Open positions: ${Object.keys(t.book()).length} of max ${s.maxOpenPositions}`,
+      `Spent today: ${fmtSol(d.spent[t.mode])} of ${fmtSol(s.dailyLimitSol)} SOL`,
+      `Per buy: ${fmtSol(s.buySol)} SOL`,
+    ];
+    if (this.keypair && t.solBalance != null) lines.push(`Bot wallet: ${fmtSol(Number(t.solBalance) / 1e9)} SOL`);
+    if (t.solPriceUsd) lines.push(`SOL price: $${t.solPriceUsd.toFixed(2)}`);
+    return {
+      text: lines.join('\n'),
+      markup: inline([
+        [t.state.paused ? btn('▶️ Resume buys', 'pause:0') : btn('⏸ Pause buys', 'pause:1'), t.mode === 'live' ? btn('🧪 Back to practice', 'mode:p') : btn('💰 Go live…', 'live?')],
+        [btn('🔄 Refresh', 'v:st')],
+      ]),
+    };
+  }
+
+  async positionsView() {
+    const t = this.trader;
+    const blocks = [];
+    const rows = [];
+    for (const mode of [t.mode, ...MODES.filter((m) => m !== t.mode)]) {
+      const list = t.positionsList(mode);
+      if (!list.length) {
+        if (mode === t.mode) blocks.push(`<b>Open positions</b> · ${modeLabel(mode)}\nNone right now. The bot buys when a wallet you copy buys.`);
+        continue;
+      }
+      const values = await Promise.all(list.map((p) => t.positionValue(p, { maxAgeMs: 10_000 }).catch(() => null)));
+      let cost = 0;
+      let value = 0;
+      const lines = list.map((p, i) => {
+        const v = values[i];
+        cost += p.costSol;
+        value += v ?? p.costSol;
+        const change = v != null && p.costSol > 0 ? v / p.costSol - 1 : null;
+        return `${i + 1}. ${tokenName(p)}: ${fmtSol(p.costSol)} → ${v != null ? fmtSol(v) : '?'} SOL (<b>${pct(change)}</b>)\n    from ${esc(t.walletName(p.source))} · ${ago(t.now() - p.openedAt)} · <a href="${chartLink(p.mint)}">chart</a>`;
+      });
+      blocks.push([`<b>Open positions</b> · ${modeLabel(mode)}`, ...lines, `Total: ${fmtSol(cost)} → ${fmtSol(value)} SOL (${fmtSigned(value - cost)})`].join('\n'));
+      const m = modeKey(mode);
+      const sellButtons = list.map((p, i) => btn(`🔴 Sell ${i + 1}${p.symbol ? ` $${p.symbol}` : ''}`.slice(0, 30), `s?:${m}:l:${p.mint}`));
+      for (let i = 0; i < sellButtons.length; i += 2) rows.push(sellButtons.slice(i, i + 2));
+      if (list.length > 1) rows.push([btn(`🔴 Sell all ${mode}`, `sa?:${m}`)]);
+    }
+    rows.push([btn('🔄 Refresh', 'v:pos')]);
+    return { text: blocks.join('\n\n'), markup: inline(rows) };
+  }
+
+  walletsView() {
+    const t = this.trader;
+    const entries = Object.entries(t.state.wallets);
+    if (!entries.length) {
+      return { text: `👛 You are not copying anyone yet.\n\n<b>To copy a wallet, paste its address here.</b>`, markup: null };
+    }
+    const lines = entries.map(([addr, w], i) => {
+      const open = MODES.reduce((n, m) => n + t.positionsList(m).filter((p) => p.source === addr).length, 0);
+      const sc = t.state.walletStats?.[t.mode]?.[addr];
+      const closed = sc ? sc.wins + sc.losses : 0;
+      const score = sc && (sc.buys || sc.skipped) ? `\n    ${closed ? `${fmtSigned(sc.realizedSol)} SOL · won ${sc.wins}/${closed}` : `${sc.buys} copied, none closed yet`}${sc.skipped ? ` · ${sc.skipped} skipped` : ''}` : '';
+      const size = w.buySol ? ` · ${w.buySol} SOL per buy` : '';
+      const paused = w.paused ? ' · ⏸ <b>paused</b> (kept losing)' : '';
+      return `${i + 1}. <b>${esc(w.name)}</b>: <a href="${accountLink(addr)}">${short(addr)}</a>${size}${open ? ` · ${open} open` : ''}${paused}${score}`;
+    });
+    const rows = entries.map(([addr, w]) => [...(w.paused ? [btn(`▶ Copy ${w.name} again`.slice(0, 40), `wr!:${addr}`)] : []), btn(`🗑 Stop copying ${w.name}`.slice(0, 40), `rm?:${addr}`)]);
+    return { text: [`<b>👛 Wallets you copy</b>`, ...lines, ``, `To add one, paste its address here. To give one its own buy size: <code>/size NAME 0.2</code>`].join('\n'), markup: inline(rows) };
+  }
+
+  settingsView() {
+    const s = this.trader.settings();
+    const lines = Object.entries(SETTINGS).map(([name, def]) => `• ${esc(def.label)}: <b>${s[def.key]}</b>`);
+    const rows = PRESETS.map(([name, label, values, fmt]) => {
+      const current = s[SETTINGS[name].key];
+      return values.map((v) => btn(`${v === current ? '✓ ' : ''}${label} ${fmt(v)}`, `set:${name}:${v}`));
+    });
+    return {
+      text: [`<b>⚙️ Settings</b>`, ...lines, ``, `Tap to change. <i>Buy</i> = SOL per copied buy, <i>Day</i> = max SOL per day, <i>Max</i> = max open positions, <i>SL</i> = stop-loss, <i>TP</i> = take-profit, <i>Chase</i> = skip if the price is already up more than this since the trader bought, <i>Trail</i> = trailing stop (after +20%, sell on this drop from the peak), <i>Scam filter</i> = skip coins that can be frozen, printed or not sold back, <i>Sell half at</i> = take-profit ladder, <i>Pause after</i> = stop copying a wallet after this many losses in a row, <i>Max per coin</i> = biggest buy allowed, <i>Smart size</i> = more on good wallets, less on weak ones.`, `Other values: <code>/set buy 0.3</code>`].join('\n'),
+      markup: inline(rows),
+    };
+  }
+
+  pnlView() {
+    const t = this.trader;
+    const blocks = [];
+    for (const mode of [t.mode, ...MODES.filter((m) => m !== t.mode)]) {
+      const s = t.state.stats[mode];
+      if (mode !== t.mode && !s.buys) continue;
+      const closed = s.wins + s.losses;
+      blocks.push(
+        [
+          `<b>💰 Results</b> · ${modeLabel(mode)}`,
+          `Closed profit: <b>${fmtSigned(s.realizedSol)} SOL</b>${t.solPriceUsd ? ` (≈ $${(s.realizedSol * t.solPriceUsd).toFixed(2)})` : ''}`,
+          `Buys copied: ${s.buys} · Sells: ${s.sells} · Skipped on purpose: ${s.skipped ?? 0}`,
+          `Closed trades: ${closed}${closed ? ` · won ${s.wins}, lost ${s.losses} (${Math.round((s.wins / closed) * 100)}% winners)` : ''}`,
+          `Open positions: ${t.positionsList(mode).length}`,
+        ].join('\n'),
+      );
+    }
+    // Bot vs trader: was a loss the trader's pick, or the bot (price and exits)?
+    const trips = t.state.trips?.[t.mode] ?? [];
+    if (trips.length) {
+      const lines = trips
+        .slice(-5)
+        .reverse()
+        .map((x) => {
+          const v = tripView(x, t.walletName(x.source));
+          const name = v.symbol ? `$${esc(v.symbol)}` : short(v.mint);
+          return `${name} (${esc(v.name)}, ${v.tag}): you ${pct(v.botPct)} · them ${v.traderPct == null ? '–' : `${v.approx ? '≈' : ''}${pct(v.traderPct)}`} · ${esc(v.verdict)}`;
+        });
+      blocks.push([`<b>🆚 Bot vs trader</b>`, esc(vsSentence(vsSummary(trips), fmtSigned)), ...lines].join('\n'));
+    }
+    const recent = t.state.history.slice(-8).reverse();
+    if (recent.length) {
+      const lines = recent.map((h) => {
+        const name = h.symbol ? `$${esc(h.symbol)}` : short(h.mint);
+        const extra = h.side === 'sell' ? ` (${fmtSigned(h.pnlSol)})` : '';
+        return `${h.side === 'buy' ? '🟢' : '🔴'} ${ago(t.now() - h.t)} ago · ${h.side} ${name} ${fmtSol(h.sol)} SOL${extra}${h.mode === 'practice' ? ' 🧪' : ''}`;
+      });
+      blocks.push([`<b>Last trades</b>`, ...lines].join('\n'));
+    }
+    const skips = (t.state.skips ?? []).slice(-3).reverse();
+    if (skips.length) {
+      const lines = skips.map((k) => `⏭ ${ago(t.now() - k.t)} ago · ${k.symbol ? `$${esc(k.symbol)}` : short(k.mint)}: ${esc(k.reason)}`);
+      blocks.push([`<b>Last skipped buys</b>`, ...lines].join('\n'));
+    }
+    return { text: blocks.join('\n\n'), markup: inline([[btn('📊 Positions', 'v:pos'), btn('🔄 Refresh', 'v:pnl')]]) };
+  }
+
+  async liveView() {
+    const t = this.trader;
+    if (t.mode === 'live') return this.statusView();
+    const s = t.settings();
+    let check;
+    try {
+      check = await t.liveCheck();
+    } catch (e) {
+      return { text: `❌ Couldn't read the bot wallet balance: ${esc(e.message)}`, markup: inline([[btn('🔄 Try again', 'live?'), btn('✖ Cancel', 'v:st')]]) };
+    }
+    if (!check.ok) {
+      return {
+        text: `❌ The bot wallet has ${fmtSol(check.balanceSol)} SOL. Live mode needs at least ${fmtSol(check.neededSol)} SOL (one buy of ${fmtSol(s.buySol)} plus ${fmtSol(s.solReserve)} kept for fees).\n\nSend SOL from Phantom or an exchange to:\n<code>${check.address}</code>`,
+        markup: inline([[btn('🔄 I sent it, check again', 'live?'), btn('✖ Cancel', 'v:st')]]),
+      };
+    }
+    return {
+      text: [
+        `⚠️ <b>Live mode uses real money.</b>`,
+        `The bot will trade with the SOL in its wallet (${fmtSol(check.balanceSol)} SOL now).`,
+        `Each copied buy: ${fmtSol(s.buySol)} SOL · Max per day: ${fmtSol(s.dailyLimitSol)} SOL · Max open: ${s.maxOpenPositions}`,
+        `Memecoins can go to zero fast. Only use money you can afford to lose.`,
+      ].join('\n'),
+      markup: inline([[btn('✅ Yes, use real money', 'live!')], [btn('✖ Cancel', 'v:st')]]),
+    };
+  }
+
+  // ------------------------------------------------------------ actions
+
+  async add(args) {
+    const t = this.trader;
+    const address = args[0];
+    if (!address) return this.reply('Paste the wallet address here, and I will ask if you want to copy it.');
+    if (!isAddress(address)) return this.reply("❌ That doesn't look like a Solana wallet address. It should be 32–44 letters and numbers.");
+    if (this.keypair && address === this.keypair.address) return this.reply("❌ That is the bot's own wallet.");
+    const exists = !!t.state.wallets[address];
+    if (!exists && Object.keys(t.state.wallets).length >= MAX_WALLETS) return this.reply(`❌ You are already copying ${MAX_WALLETS} wallets. Remove one first.`);
+    let name = args.slice(1).join(' ').trim().slice(0, 30);
+    if (!name) name = exists ? t.state.wallets[address].name : this.nextName();
+    const clash = t.findWallet(name);
+    if (clash && clash !== address) return this.reply(`❌ The name "${esc(name)}" is already used. Pick another one.`);
+
+    const w = await t.addWallet(address, name);
+    const s = t.settings();
+    await this.reply(
+      [
+        `✅ ${exists ? 'Updated' : 'Now copying'} <b>${esc(w.name)}</b>`,
+        `<a href="${accountLink(address)}">${short(address)}</a>${w.tokenAccounts?.length ? ' (also watching their USDC account, for Fomo trades)' : ''}`,
+        ``,
+        `When they buy a token, the bot ${t.mode === 'live' ? 'buys' : 'pretends to buy'} ${fmtSol(s.buySol)} SOL of it. When they sell, it sells the same share.`,
+        `Mode: ${modeLabel(t.mode)}`,
+        exists ? '' : `<i>To rename it: <code>/add ${address} newname</code></i>`,
+      ]
+        .filter((l) => l !== '')
+        .join('\n'),
+    );
+  }
+
+  nextName() {
+    const names = new Set(Object.values(this.trader.state.wallets).map((w) => w.name?.toLowerCase()));
+    let i = Object.keys(this.trader.state.wallets).length + 1;
+    while (names.has(`wallet${i}`)) i++;
+    return `wallet${i}`;
+  }
+
+  /** /size NAME 0.2  → that wallet gets its own buy size;  /size NAME 0 → back to normal. */
+  async size(args) {
+    const t = this.trader;
+    const amount = args.at(-1);
+    const address = t.findWallet(args.slice(0, -1).join(' '));
+    if (!address || args.length < 2) return this.reply(`Usage: <code>/size NAME 0.2</code> gives one wallet its own buy size. <code>/size NAME 0</code> goes back to the normal size (${t.settings().buySol} SOL).`);
+    try {
+      const v = t.setWalletBuySol(address, amount);
+      await this.reply(v != null ? `✅ <b>${esc(t.walletName(address))}</b>: ${v} SOL per copied buy.` : `✅ <b>${esc(t.walletName(address))}</b> uses the normal size again (${t.settings().buySol} SOL).`);
+    } catch (e) {
+      await this.reply(`❌ ${esc(e.message)}`);
+    }
+  }
+
+  /** /rename OLDNAME NEWNAME (the old one can also be the address). */
+  async rename(args) {
+    const t = this.trader;
+    let address = null;
+    let rest = [];
+    for (let i = args.length - 1; i >= 1 && !address; i--) {
+      address = t.findWallet(args.slice(0, i).join(' '));
+      rest = args.slice(i);
+    }
+    if (!address || !rest.length) return this.reply('Usage: <code>/rename OLDNAME NEWNAME</code>, for example <code>/rename wallet3 sneaky</code>. The old name can also be the wallet address.');
+    const old = t.walletName(address);
+    try {
+      const name = t.renameWallet(address, rest.join(' '));
+      await this.reply(`✏️ <b>${esc(old)}</b> is now called <b>${esc(name)}</b>. Its results and settings stay the same.`);
+    } catch (e) {
+      await this.reply(`❌ ${esc(e.message)}`);
+    }
+  }
+
+  async remove(args) {
+    const t = this.trader;
+    const address = t.findWallet(args.join(' '));
+    if (!address) return this.show(this.walletsView());
+    const name = t.walletName(address);
+    const open = MODES.flatMap((m) => t.positionsList(m).filter((p) => p.source === address));
+    t.removeWallet(address);
+    let text = `🗑 Stopped copying <b>${esc(name)}</b>.`;
+    if (open.length) text += `\n\n${open.length} open position(s) came from this wallet. Their sells won't be copied any more, so sell them yourself from 📊 Positions when you want.`;
+    await this.reply(text);
+  }
+
+  async sell(args) {
+    const t = this.trader;
+    let mode = t.mode;
+    if (MODES.includes((args[0] ?? '').toLowerCase())) mode = args.shift().toLowerCase();
+    const list = t.positionsList(mode);
+    if (!list.length) return this.reply(`No open ${mode} positions to sell.`);
+    const arg = (args[0] ?? '').toLowerCase();
+    let targets;
+    if (arg === 'all') targets = list;
+    else if (/^\d+$/.test(arg) && list[Number(arg) - 1]) targets = [list[Number(arg) - 1]];
+    else {
+      const match = arg && list.find((p) => p.mint === args[0] || p.symbol?.toLowerCase() === arg.replace(/^\$/, ''));
+      if (!match) return this.show(this.positionsView());
+      targets = [match];
+    }
+    await this.reply(`⏳ Selling ${targets.length === 1 ? tokenName(targets[0]) : `${targets.length} positions`}…`);
+    for (const p of targets) await t.sellPosition(mode, p.mint, 1, 'you sold it with /sell', { retries: 2 });
+  }
+
+  async pause() {
+    this.trader.setPaused(true);
+    await this.show(this.statusView());
+  }
+
+  async resume(args = []) {
+    const t = this.trader;
+    // "/resume niuniu" turns one paused wallet back on; plain "/resume" restarts all buying.
+    if (args[0]) {
+      const addr = t.findWallet(args.join(' ').trim());
+      if (!addr) return this.reply(`❌ No wallet called "${esc(args.join(' '))}". See /wallets`);
+      if (!t.state.wallets[addr].paused) return this.reply(`<b>${esc(t.walletName(addr))}</b> isn't paused: I'm already copying their buys.${t.state.paused ? '\nThe whole bot is paused, though. Send /resume to start buying again.' : ''}`);
+      t.resumeWallet(addr);
+      return this.reply(`▶️ Copying <b>${esc(t.walletName(addr))}</b>'s buys again.`);
+    }
+    t.setPaused(false);
+    await this.show(this.statusView());
+  }
+
+  /** /check ADDRESS: the wallet report card (grade A–F with the reasons). */
+  async check(args = []) {
+    const address = String(args[0] ?? '').trim();
+    if (!isAddress(address)) return this.reply('Send <code>/check ADDRESS</code> with the wallet address, and I will grade the trader.');
+    const box = this.getBot()?.toolbox;
+    if (!box) return this.reply('Starting up, try again in a few seconds.');
+    await this.reply('🔍 Checking their recent trades… (about 20–40 seconds)');
+    const r = await box.run('check_wallet', { address });
+    await this.reply(reportCardText(address, r), r.already_copied ? null : inline([[btn('✅ Copy this wallet', `add:${address}`), btn('✖ No', 'x')]]));
+  }
+
+  async set(args) {
+    const t = this.trader;
+    const name = (args[0] ?? '').toLowerCase();
+    if (name === 'reset') {
+      t.state.overrides = {};
+      t.store.save();
+      return this.reply('✅ Settings reset to the values in .env');
+    }
+    if (!SETTINGS[name]) return this.show(this.settingsView());
+    const r = parseSetting(name, args[1]);
+    if (r.error) return this.reply(`❌ ${esc(r.error)}. Example: <code>/set ${name} ${t.settings()[SETTINGS[name].key]}</code>`);
+    t.state.overrides[r.key] = r.value;
+    t.store.save();
+    await this.reply(`✅ ${esc(r.def.label)}: <b>${r.value}</b>`);
+  }
+
+  async wallet() {
+    if (!this.keypair) return this.reply('No bot wallet loaded.');
+    let bal = null;
+    try {
+      bal = (await this.trader.liveCheck()).balanceSol;
+    } catch {}
+    await this.reply(
+      [
+        `<b>Bot wallet</b> (the bot trades from this one)`,
+        `<code>${this.keypair.address}</code>`,
+        `Balance: ${bal != null ? `${fmtSol(bal)} SOL` : '?'}`,
+        `<a href="${accountLink(this.keypair.address)}">See it on Solscan</a>`,
+        ``,
+        `To fund it, send SOL to the address above from Phantom or an exchange.`,
+        `To see it in Phantom, open the Alex Bot dashboard on your PC → Money → "Open in Phantom".`,
+        `🔒 Never send that key to anyone, and never paste it into Telegram.`,
+      ].join('\n'),
+    );
+  }
+
+  async live(args) {
+    const t = this.trader;
+    if (t.mode === 'live') return this.show(this.statusView());
+    if ((args[0] ?? '').toUpperCase() === 'CONFIRM') {
+      const check = await t.liveCheck();
+      if (!check.ok) return this.show(this.liveView());
+      t.setMode('live');
+      return this.reply('💰 <b>Live mode is ON.</b> New copied buys use real SOL. Send /practice to go back, or /pause to stop new buys.');
+    }
+    await this.show(this.liveView());
+  }
+
+  async practice() {
+    const t = this.trader;
+    if (t.mode === 'practice') return this.reply('Already in practice mode.');
+    t.setMode('practice');
+    const liveOpen = t.positionsList('live').length;
+    await this.reply(
+      `🧪 Practice mode is ON. New buys are simulated.${liveOpen ? `\nYou still have ${liveOpen} live position(s). Their sells are still copied with real money. To sell them now: <code>/sell live all</code>` : ''}`,
+    );
+  }
+
+  async text(args) {
+    const raw = (args[0] ?? '').trim();
+    const lower = raw.toLowerCase();
+    const fromKeyboard = KEYBOARD_COMMANDS.find(([word]) => lower.includes(word));
+    if (fromKeyboard && raw.length < 20) return this.handle(fromKeyboard[1], []);
+    const ai = this.getAi();
+    if (ai) return this.askAi(ai, raw);
+    if (isAddress(raw)) {
+      if (this.trader.state.wallets[raw]) return this.reply(`You already copy this wallet (<b>${esc(this.trader.walletName(raw))}</b>).`);
+      return this.reply(`Copy this wallet?\n<code>${esc(raw)}</code>`, inline([[btn('✅ Yes, copy it', `add:${raw}`), btn('🔍 Check it first', `chk:${raw}`)], [btn('✖ No', 'x')]]));
+    }
+    await this.reply(`Tap the buttons below 👇, or paste a wallet address to copy it.\n\n💬 <i>Want to talk to me in normal words, like Grok? Open the Alex Bot app on your PC and add an AI key in the chat box.</i>`, MAIN_KEYBOARD);
+  }
+
+  /** Free text goes to the chat brain; sells it prepares come back as buttons. */
+  async askAi(ai, text) {
+    this.tg.api('sendChatAction', { chat_id: this.tg.ownerId, action: 'typing' }).catch(() => {});
+    let r;
+    try {
+      r = await ai.chat('telegram', text);
+    } catch (e) {
+      return this.reply(`🤖 I couldn't think right now: ${esc(e.message)}\nThe buttons below still work.`);
+    }
+    const rows = r.actions.map((a) =>
+      a.kind === 'sell_all' ? [btn(`✅ ${a.label}`.slice(0, 60), `sa!:${modeKey(a.mode)}`)] : [btn(`✅ ${a.label}`.slice(0, 60), `s!:${modeKey(a.mode)}:a:${a.mint}`)],
+    );
+    if (rows.length) rows.push([btn('✖ No', 'x')]);
+    await this.reply(esc(r.text), rows.length ? inline(rows) : undefined);
+  }
+}

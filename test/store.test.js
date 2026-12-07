@@ -1,0 +1,42 @@
+// The bot's memory file: daily backups, and recovering from a damaged file.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Store } from '../src/store.js';
+import { tmpDir, quietLog } from './helpers.js';
+
+test('daily backups: one copy per day, only the last 7 kept, never overwritten', () => {
+  const dir = tmpDir();
+  const store = new Store(path.join(dir, 'state.json'), { log: quietLog });
+  store.backup('2026-11-01'); // nothing saved yet: no backup
+  assert.equal(fs.existsSync(path.join(dir, 'backups')), false);
+  store.data.mode = 'practice';
+  store.saveNow();
+  for (let d = 1; d <= 10; d++) store.backup(`2026-11-${String(d).padStart(2, '0')}`);
+  const files = fs.readdirSync(path.join(dir, 'backups')).sort();
+  assert.deepEqual(files, ['04', '05', '06', '07', '08', '09', '10'].map((d) => `state-2026-11-${d}.json`));
+  store.data.mode = 'live';
+  store.saveNow();
+  store.backup('2026-11-10');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'backups', 'state-2026-11-10.json'), 'utf8')).mode, 'practice', "a day's backup is not overwritten");
+  store.backup('../../evil');
+  assert.equal(fs.readdirSync(path.join(dir, 'backups')).length, 7, 'bad names are ignored');
+});
+
+test('a damaged state.json is set aside and the bot starts fresh (nothing crashes)', () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, 'state.json'), '{ this is not json');
+  const store = new Store(path.join(dir, 'state.json'), { log: quietLog });
+  assert.equal(store.data.mode, 'practice');
+  assert.ok(fs.readdirSync(dir).some((f) => f.startsWith('state.json.broken-')));
+  // Older saved files without the newer fields still load.
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ mode: 'live', wallets: { X: { name: 'x' } }, daily: { date: '2026-11-01', spent: { practice: 1 } } }));
+  const s2 = new Store(path.join(dir, 'state.json'), { log: quietLog });
+  assert.equal(s2.data.mode, 'live');
+  assert.deepEqual(s2.data.skips, []);
+  assert.deepEqual(s2.data.walletStats, { practice: {}, live: {} });
+  assert.deepEqual(s2.data.daily.pnl, { practice: 0, live: 0 });
+  assert.equal(s2.data.stats.practice.skipped, 0);
+});
