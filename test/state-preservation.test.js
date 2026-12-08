@@ -239,6 +239,8 @@ test('ST6: field upgrades are skipped for live positions (their records stay exa
 
 // ---------------------------------------------------------------- PF-C: the preserved copy
 
+const DIR_FD = -4242; // Windows only: stand-in handle for a folder (see recorder)
+
 /** fs with a call log, for the order of operations and injected failures. */
 function recorder({ fail = null } = {}) {
   const calls = [];
@@ -246,6 +248,13 @@ function recorder({ fail = null } = {}) {
     const what = `${name}(${typeof a[0] === 'string' ? path.basename(a[0]) : typeof a[0] === 'number' ? 'fd' : ''}${name === 'openSync' ? `,${a[1]}` : ''})`;
     calls.push(what);
     if (fail && fail(name, a, calls)) throw Object.assign(new Error(`injected ${name}`), { code: 'EIO' });
+    // PF-D tests run the Linux path (platform: 'linux'). Windows can't fsync a folder, so there the
+    // folder's open/fsync/close are simulated with a stand-in handle; every call is still recorded
+    // and can still be made to fail above. On Linux and macOS the real calls run.
+    if (process.platform === 'win32') {
+      if (name === 'openSync' && a[1] === 'r' && fs.statSync(a[0]).isDirectory()) return DIR_FD;
+      if ((name === 'fsyncSync' || name === 'closeSync') && a[0] === DIR_FD) return undefined;
+    }
     return fs[name](...a);
   };
   const ops = {};
@@ -399,7 +408,12 @@ for (const point of ['a', 'b', 'c']) {
       fs.writeFileSync(stateFile, raw);
       const r = await runChild({ env: world.env, dataDir, walletFile, point });
       const leftovers = Object.fromEntries(fs.readdirSync(dataDir).filter((f) => f.startsWith('state.json.tmp')).map((f) => [f, sha(fs.readFileSync(path.join(dataDir, f)))]));
-      assert.equal(r.signal, 'SIGKILL', `killed at ${point} (${r.err.slice(0, 300)})`);
+      // Killed at this point and nowhere else: the child's last stderr line is its kill marker, and the
+      // exit is a kill (Linux/macOS: signal SIGKILL; Windows: exit code 1 with no signal, how Windows
+      // reports a process that killed itself).
+      assert.ok(r.err.endsWith(`KILLED AT ${point}\n`), `killed at ${point} (${r.err.slice(0, 300)})`);
+      if (process.platform === 'win32') assert.deepEqual([r.code, r.signal], [1, null], `killed at ${point} (Windows exit)`);
+      else assert.equal(r.signal, 'SIGKILL', `killed at ${point} (${r.err.slice(0, 300)})`);
       const preserved = fs.readdirSync(path.join(dataDir, 'preserved'));
       assert.equal(preserved.length, 1, 'the preserved copy exists (made before the save)');
       const keptBytes = fs.readFileSync(path.join(dataDir, 'preserved', preserved[0]));

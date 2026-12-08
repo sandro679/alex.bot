@@ -168,15 +168,21 @@ test('interrupted writes: a process saving a large state non-stop is killed 200 
   let lastCounter = 0;
   let killedMidWrite = 0;
   for (let i = 0; i < 200; i++) {
-    const child = spawn(process.execPath, [path.join(here, 'durability-child.mjs'), file], { stdio: 'ignore' });
-    const exited = new Promise((r) => child.once('exit', r));
+    const child = spawn(process.execPath, [path.join(here, 'durability-child.mjs'), file], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let childErr = '';
+    child.stderr.on('data', (d) => (childErr += d));
+    let ended = null;
+    const exited = new Promise((r) => child.once('exit', (code, signal) => r((ended = { code, signal }))));
     // wait until it has saved at least once more, then kill it at a random moment
     const t0 = Date.now();
     for (;;) {
       try {
         if (JSON.parse(fs.readFileSync(file, 'utf8')).counter > lastCounter) break;
       } catch {}
-      if (Date.now() - t0 > 10_000) throw new Error('the saving process did not save');
+      if (ended || Date.now() - t0 > 10_000) {
+        child.kill('SIGKILL');
+        throw new Error(`the saving process did not save (run ${i + 1}; ${ended ? `it ended: ${JSON.stringify(ended)}` : 'no save in 10 s'}; files: ${fs.readdirSync(dir).join(', ')})\n${childErr.slice(0, 2000)}`);
+      }
       await sleep(2);
     }
     await sleep(Math.random() * 15);

@@ -10,6 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import * as W from '../src/wallet-identity.js';
 import { Rpc } from '../src/rpc.js';
@@ -184,7 +185,7 @@ test('ST8: a marker whose position is gone (removed by another program) is repor
 });
 
 test('marker file: append-only lines, read back exactly; a missing file is empty', () => {
-  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? '/tmp', 'alexbot-m-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alexbot-m-'));
   const f = path.join(dir, 'sale-locks.jsonl');
   assert.deepEqual(W.readMarkerFile(f), { ok: true, entries: [], missing: true });
   W.appendMarkers(f, [{ mint: 'a', openedAt: 1 }]);

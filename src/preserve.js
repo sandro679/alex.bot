@@ -86,7 +86,8 @@ export function preserveOriginal({ dataDir, bytes, platform = process.platform, 
       fsyncDir(ops, dir);
       dirSync = 'done';
     }
-    return { ok: true, file: path.join('preserved', name), path: file, sha256: sha256(bytes), size: bytes.length, dirSync };
+    // `file` uses '/' on every system, the form store.js lists and recovery looks up.
+    return { ok: true, file: `preserved/${name}`, path: file, sha256: sha256(bytes), size: bytes.length, dirSync };
   } catch (e) {
     return { ok: false, step, error: e.message };
   }
