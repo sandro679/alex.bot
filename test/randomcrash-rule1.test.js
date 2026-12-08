@@ -52,6 +52,28 @@ test('Q7 (unchanged): an interrupted view or re-runnable command may run once mo
   assert.deepEqual(rule1Runs([run(A, 6, 'pause', ''), run(B, 6, 'pause', ''), ran(B, 6)]), [], '/pause is re-runnable');
 });
 
+// ---- 'begun' (8 Dec, seed 4 on Windows): the kit's 'run' comes a moment before the command log saved
+// "started". Records from the child now include 'begun' when the command itself starts.
+const begun = (pid, u) => r(pid, 'begun', { u });
+const executedB = (pid, u, cmd, args) => [run(pid, u, cmd, args), begun(pid, u), r(pid, 'start', { type: 'typed', cmd, args }), r(pid, 'handlerEnd', { u }), ran(pid, u)];
+
+test('Q9 (seed 4, Windows): killed after the update reached the bot but before the command began, then run once after the restart → no problem', () => {
+  assert.deepEqual(rule1Runs([run(A, 2, 'sell', '2'), ...executedB(B, 2, 'sell', '2')]), []);
+});
+
+test('Q10 (regression, with begun): every genuine duplicate is still caught', () => {
+  assert.deepEqual(rule1Runs([...executedB(A, 1, 'sell', 'all'), ...executedB(B, 1, 'sell', 'all')]), ['update 1 (typed sell all) ran 2 times although the first run finished'], 'finished, then executed again');
+  assert.deepEqual(rule1Runs([run(A, 1), begun(A, 1), ...executedB(B, 1, 'sell', 'all')]), ['update 1 (typed sell all) ran 2 times'], 'begun and killed, then executed again');
+  assert.deepEqual(rule1Runs([run(A, 1), begun(A, 1), run(B, 1), begun(B, 1), ask(B, 1), ran(B, 1), ...executedB(C, 1, 'sell', 'all')]), ['update 1 (typed sell all) ran 2 times'], 'asked, then executed in a third process');
+  assert.deepEqual(rule1Runs([...executedB(A, 1, 'sell', 'all'), run(B, 1), begun(B, 1), ask(B, 1), ran(B, 1)]), ['update 1 (typed sell all): asked again although it had already run']);
+  const view = (pid) => [run(pid, 5, 'status', '', 'typed', 'view'), begun(pid, 5)];
+  assert.equal(rule1Runs([...view(A), ...view(B), ...view(C), ran(C, 5)]).length, 1, 'a view command may run once more, not twice more');
+});
+
+test('Q11 (with begun): a run that never began does not hide a real duplicate of the runs that did', () => {
+  assert.deepEqual(rule1Runs([run(A, 3, 'sell', '1'), ...executedB(B, 3, 'sell', '1'), run(C, 3, 'sell', '1'), begun(C, 3), ran(C, 3)]), ['update 3 (typed sell 1) ran 2 times although the first run finished']);
+});
+
 // ---- end to end: the child records what the bot actually did (real bot, fake world, practice)
 
 test('Q8 (end to end): "/sell all" sent while the bot is off → after the start, an ask for that update, and the sale never executed', async () => {

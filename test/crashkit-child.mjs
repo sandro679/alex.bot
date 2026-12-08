@@ -43,8 +43,9 @@ const wrap = (name, kind) => {
     return r;
   };
 };
-// Every Telegram update the bot runs a command for: 'run' when it starts, 'ran' when it is done
-// (after the command log marked it handled). Used by the random crash test (Stage F).
+// Every Telegram update the bot runs a command for: 'run' when it reaches the bot, 'begun' when the
+// command itself starts (after the command log saved "started"), 'ran' when it is done (after the
+// command log marked it handled). Used by the random crash test (Stage F).
 // 'ask': inside a run, the bot asked you to confirm again (a money command found waiting after a
 // restart) instead of running the command. Tagged with the update it belongs to, so the random crash
 // test counts actual executions, not confirmation prompts (seed 519, 1 Dec).
@@ -61,6 +62,9 @@ Telegram.prototype.runLogged = async function (update, info, fn) {
   // Not written if the command threw, was never run, or the process died first.
   const r = await runningUpdate.run(update.update_id, () =>
     origRunLogged.call(this, update, info, async () => {
+      // 'begun': the command log saved "started" and the command itself begins now. A run without it
+      // was killed before the bot did anything for that update (8 Dec, seed 4 on Windows).
+      rec({ kind: 'begun', u: update.update_id });
       const out = await fn();
       rec({ kind: 'handlerEnd', u: update.update_id });
       return out;

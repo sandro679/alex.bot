@@ -273,17 +273,25 @@ export async function runScenario(script, { noCommandLog = false } = {}) {
  * restart the bot correctly asked again; that prompt was counted as a second run). Every other run
  * still counts, including one killed before its command started. Asking again about a command that
  * had already finished is a violation. Returns the problems found (texts).
+ *
+ * 'begun' (8 Dec, seed 4 on Windows): the kit records 'run' when an update reaches the bot, a moment
+ * before the bot's command log has saved "started". A kill in that moment leaves a run in which the
+ * bot did nothing for the update; after the restart the command runs once, correctly. When the
+ * records include 'begun' (the command itself started), a run without it is not an execution. A run
+ * with it counts exactly as before, killed or not.
  */
 export function rule1Runs(recs) {
   const problems = [];
   const runs = new Map();
+  const withBegun = recs.some((x) => x.kind === 'begun');
   for (const x of recs) {
-    if (x.kind === 'run') runs.set(x.u, [...(runs.get(x.u) ?? []), { ...x, done: false, ask: false }]);
-    if (x.kind === 'ran' || x.kind === 'ask') {
+    if (x.kind === 'run') runs.set(x.u, [...(runs.get(x.u) ?? []), { ...x, done: false, ask: false, begun: !withBegun }]);
+    if (x.kind === 'ran' || x.kind === 'ask' || x.kind === 'begun') {
       const list = runs.get(x.u) ?? [];
       const open = list.find((y) => !y.done && y.pid === x.pid);
       if (open && x.kind === 'ran') open.done = true;
       if (open && x.kind === 'ask') open.ask = true;
+      if (open && x.kind === 'begun') open.begun = true;
     }
   }
   for (const [u, list] of runs) {
@@ -291,7 +299,7 @@ export function rule1Runs(recs) {
     for (const a of list.filter((y) => y.ask)) {
       if (list.some((y) => !y.ask && y.done && y.at <= a.at)) problems.push(`${label}: asked again although it had already run`);
     }
-    const executions = list.filter((y) => !y.ask);
+    const executions = list.filter((y) => !y.ask && y.begun);
     if (executions.length < 2) continue;
     const first = executions[0];
     const okAgain = !first.done && first.type === 'typed' && (RERUNNABLE.has(first.cmd) || first.risk === 'view') && executions.length === 2;
