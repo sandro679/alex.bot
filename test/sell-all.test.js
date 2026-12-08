@@ -56,14 +56,16 @@ function prepareRoot(symbols, extra = {}) {
 /** Slow or failing price requests (sales included) for chosen coins, in the fake world. */
 function jupiterRules(world) {
   const slow = new Map();
+  const hold = new Map(); // mint → a promise: the sale waits until the test releases it
   const drop = new Set();
   world.intercept = async (kind, method, p) => {
     if (kind !== 'jupiter' || method !== 'order') return undefined;
+    if (hold.has(p.inputMint)) await hold.get(p.inputMint);
     if (slow.has(p.inputMint)) await sleep(slow.get(p.inputMint));
     if (drop.has(p.inputMint)) return 'drop';
     return undefined;
   };
-  return { slow, drop };
+  return { slow, hold, drop };
 }
 
 async function setup({ symbols = ['AAA', 'BBB', 'CCC'], log = quietLog, extra = {} } = {}) {
@@ -423,7 +425,11 @@ test('I1/I2: single Telegram sales (s? question, /sell N, /sell ADDRESS, an AI-p
   for (const route of ['s?', '/sell N', '/sell ADDRESS', 'AI']) {
     const s = await setup({ symbols: ['AAA'] });
     try {
-      s.rules.slow.set(s.M.AAA, 500);
+      // The other sale is held until this sale has started and is waiting behind it, so the
+      // after-wait check is what refuses, on any computer at any speed (a fixed delay was not
+      // enough on a busy Windows computer).
+      let release;
+      s.rules.hold.set(s.M.AAA, new Promise((r) => (release = r)));
       let yes = null;
       if (route === 's?') yes = await s.tapForEditedYes(`s?:p:a:${s.M.AAA}`);
       if (route === '/sell N') yes = s.yesOf(await s.ask('/sell 1', /Sell \$AAA/));
@@ -434,8 +440,13 @@ test('I1/I2: single Telegram sales (s? question, /sell N, /sell ADDRESS, an AI-p
       const other = s.realSell('practice', s.M.AAA, 1, 'copied sell');
       s.reopenAfterInFlight('AAA');
       const n = s.world.sent.length;
+      const c0 = s.calls.length;
       if (yes) s.world.tap(yes, 1);
       else s.world.say(`/sell ${s.M.AAA}`);
+      // this sale has begun (it waits behind the other one, which is held), then the other one ends
+      await waitFor(() => s.calls.slice(c0).some((a) => a[1] === s.M.AAA), { what: `${route}: this sale started`, timeoutMs: 6000 });
+      assert.ok(s.t.inFlight.has(`practice:${s.M.AAA}`), `${route}: the other sale is still running`);
+      release();
       await waitFor(() => s.sentAfter(n, REOPENED_TG).length, { what: `${route}: refused`, timeoutMs: 6000 });
       await other;
       assert.deepEqual(s.open(), ['AAA'], `${route}: the new position is kept`);
