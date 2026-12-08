@@ -288,7 +288,16 @@ test('chrome trap: a browser that resets a refused tunnel at once is still recor
       await new Promise((res) => {
         const s = net.connect(trap.port, '127.0.0.1', () => {
           s.write('CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n');
-          if (i % 2) setImmediate(() => { s.resetAndDestroy(); res(); });
+          // Odd runs reset the tunnel at once. Windows throws away bytes not yet delivered when a
+          // socket is reset, so there the reset waits until the trap has the request (it records and
+          // refuses it in the same step); the trap still meets the reset while refusing.
+          const reset = () => setImmediate(() => { s.resetAndDestroy(); res(); });
+          if (i % 2 && process.platform !== 'win32') reset();
+          else if (i % 2) {
+            const seen = trap.caught.length;
+            const wait = () => (trap.caught.length > seen ? reset() : setImmediate(wait));
+            wait();
+          }
         });
         s.on('data', (d) => { replies.push(String(d)); s.destroy(); res(); });
         s.on('error', res);
