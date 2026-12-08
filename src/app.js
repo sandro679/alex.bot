@@ -113,11 +113,38 @@ export async function createApp({
   ctx.recoveryCandidates = () => listCandidates(config.dataDir);
   ctx.dataDir = () => config.dataDir;
 
+  // S: setup only in first-run mode (the app started without a complete .env, the bot isn't
+  // running or starting, and there is no safe stop or lock refusal). An allow-list: any other
+  // state, a future one included, refuses.
+  ctx.firstRun = !configured(config);
+  ctx.setupAllowed = () => {
+    if (ctx.safeStop) return { ok: false, reason: 'safe-stop' };
+    if (ctx.lockRefused) return { ok: false, reason: 'lock-refused' };
+    if (ctx.starting || ctx.finishing) return { ok: false, reason: 'starting' };
+    if (ctx.bot) return { ok: false, reason: 'running' };
+    if (ctx.firstRun !== true) return { ok: false, reason: 'configured' };
+    return { ok: true };
+  };
+
   ctx.finishSetup = async () => {
-    updateEnvFile(envFile, templateFile, ctx.setup.envValues());
-    await ctx.setup.stop();
-    config = readConfig();
-    if (!configured(config)) throw new Error(validateConfig(config).join(' ') || 'Setup is not complete.');
+    const allowed = ctx.setupAllowed();
+    if (!allowed.ok) throw Object.assign(new Error("Setup isn't available now: Alex Bot is already set up or stopped safely. Nothing was written."), { status: 409, reason: allowed.reason });
+    if (!ctx.setup.ready()) throw Object.assign(new Error('Finish all the steps first.'), { status: 400 });
+    // Closed at once (synchronously): a second finish or any setup call meanwhile is refused.
+    ctx.finishing = true;
+    try {
+      updateEnvFile(envFile, templateFile, ctx.setup.envValues());
+      await ctx.setup.stop();
+      config = readConfig();
+      if (!configured(config)) throw new Error(validateConfig(config).join(' ') || 'Setup is not complete.');
+    } catch (e) {
+      ctx.finishing = false; // not started: setup can be corrected (no lock-out)
+      throw e;
+    }
+    // From here on this process is set up: setup stays closed, whatever the start brings.
+    ctx.firstRun = false;
+    ctx.setup.lock('configured');
+    ctx.finishing = false;
     await launch();
   };
 
@@ -131,8 +158,10 @@ export async function createApp({
   });
   const url = `http://localhost:${server.address().port}/`;
 
-  if (configured(config)) await launch();
-  else await ctx.setup.resume();
+  if (configured(config)) {
+    ctx.setup.lock('configured'); // S: set up already: the helper never contacts anything
+    await launch();
+  } else await ctx.setup.resume();
 
   const stop = async () => {
     server.closeAllConnections?.();

@@ -26,10 +26,12 @@ export async function createFakeWorld({ token = 'TOKEN', ownerId = 4242 } = {}) 
     subs: new Map(), // subscription id -> address
     ws: null,
     rpcCalls: [],
+    requests: [], // S tests: every HTTP request this fake receives { at, method, url, apiKey } (additive)
   };
   let subId = 100;
 
   const server = http.createServer(async (req, res) => {
+    w.requests.push({ at: Date.now(), method: req.method, url: req.url, apiKey: req.headers['x-api-key'] ?? null });
     const url = new URL(req.url, 'http://x');
     const json = (obj, status = 200) => {
       res.writeHead(status, { 'content-type': 'application/json' });

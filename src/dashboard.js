@@ -297,7 +297,7 @@ async function route(ctx, method, pathname, body) {
           rows.push({ mode, mint: p.mint, symbol: p.symbol ?? null, decimals: p.decimals, recorded: String(p.amount), actual, note });
         }
       }
-      return { label: 'Actual wallet balances, read from the chain. Nothing here creates positions or trades.', restoredFrom: b.store.recoveryReview.restoredFrom, rows };
+      return { label: reviewLabel(rows), restoredFrom: b.store.recoveryReview.restoredFrom, rows };
     }
     case '/api/recovery/finish-review': {
       const b = needBot();
@@ -574,6 +574,67 @@ async function route(ctx, method, pathname, body) {
   }
 }
 
+/** W4: the review's first line says what was actually compared (live: the chain; practice: nothing). */
+export function reviewLabel(rows) {
+  return rows.some((r) => r.mode === 'live')
+    ? 'Live positions are compared with the actual wallet balances read from the chain. Practice positions are paper only. Nothing here creates positions or trades.'
+    : 'These positions are practice (paper) only: there is nothing on the chain to compare. Nothing here creates positions or trades.';
+}
+
+export const SETUP_REFUSED = "Alex Bot stopped safely (or is already set up). Setup isn't available now: finish recovery or close the other copy first.";
+
+/**
+ * S: is this a setup request that must be refused now? Returns null (let it through) or
+ * { route, reason }. A path that can't be decoded counts as a setup request (refused unless setup
+ * is allowed). Fails closed: without ctx.setupAllowed, setup is refused.
+ */
+export function setupGate(ctx, rawUrl) {
+  const raw = String(rawUrl ?? '');
+  // Every reading of the path that the server (the URL parser) or a lenient reader could use:
+  // the raw path, and the URL parser's own result; each decoded, lower-cased, with "." and ".."
+  // resolved both with empty segments kept (as the URL parser does) and with repeated slashes merged.
+  const readings = [raw.split(/[?#]/)[0]];
+  try {
+    readings.push(new URL(raw, 'http://x').pathname);
+  } catch {
+    readings.push(null);
+  }
+  let undecodable = false;
+  const forms = [];
+  for (const r of readings) {
+    if (r === null) {
+      undecodable = true;
+      continue;
+    }
+    let p = r;
+    for (let i = 0; i < 3; i++) {
+      try {
+        const d = decodeURIComponent(p);
+        if (d === p) break;
+        p = d;
+      } catch {
+        undecodable = true;
+        break;
+      }
+    }
+    p = p.toLowerCase().replace(/\\/g, '/');
+    for (const merge of [false, true]) {
+      const segs = [];
+      for (const seg of (merge ? p.replace(/\/+/g, '/') : p).split('/').slice(1)) {
+        if (seg === '..') segs.pop();
+        else if (seg !== '.') segs.push(seg);
+      }
+      forms.push(`/${segs.join('/')}`);
+    }
+  }
+  const hit = forms.find((f) => /(^|\/)api\/+setup(\/|$)/.test(f));
+  if (!undecodable && !hit) return null;
+  const allowed = typeof ctx.setupAllowed === 'function' ? ctx.setupAllowed() : { ok: false, reason: 'unknown' };
+  if (allowed.ok) return null;
+  const route = hit ? (hit.match(/api\/+setup(\/+[a-z]*)?/)?.[0].replace(/\/+/g, '/') ?? 'api/setup') : 'undecodable path';
+  return { route: route.slice(0, 40), reason: allowed.reason };
+}
+
 export function createDashboardServer(ctx) {
   const server = http.createServer(async (req, res) => {
     const send = (status, body, type = 'application/json; charset=utf-8') => {
@@ -584,6 +645,13 @@ export function createDashboardServer(ctx) {
       const port = server.address()?.port;
       const host = String(req.headers.host ?? '').toLowerCase();
       if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return send(403, { error: 'Forbidden' });
+      // S: setup requests only in first-run mode. Checked on the raw path, before any handler is
+      // matched and before the body is read, so slashes, letter case, escapes or a query can't slip by.
+      const gate = setupGate(ctx, req.url);
+      if (gate) {
+        ctx.log.warn(`dashboard: a setup request was refused (${gate.route}; ${gate.reason})`);
+        return send(409, { error: SETUP_REFUSED });
+      }
       const url = new URL(req.url, `http://${host}`);
       if (url.pathname.startsWith('/api/')) {
         if (req.headers['x-alex-bot'] !== '1') return send(403, { error: 'Forbidden' });

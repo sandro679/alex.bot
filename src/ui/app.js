@@ -448,7 +448,14 @@ function recoveryMsg() {
     ),
   );
   return botMsg([
-    para('♻️ Recovery. ', recoveryList.preserved ? `The damaged state.json was copied to data/${recoveryList.preserved} (checked byte for byte).` : 'state.json is missing.'),
+    para(
+      '♻️ Recovery. ',
+      recoveryList.preserved
+        ? `The damaged state.json was copied to data/${recoveryList.preserved} (checked byte for byte).`
+        : recoveryList.readOnly
+          ? 'state.json is damaged and could not be copied first, so it was left exactly as it is.'
+          : 'state.json is missing.',
+    ),
     recoveryList.readOnly ? para(`Recovery is read only here: ${recoveryList.reason}. Restore a backup by hand (copy it to data/state.json).`) : para('Choose the file to restore. After restoring, all trading stays stopped until you review the positions.'),
     rows.length ? h('ol', {}, rows) : para('No backups were found.'),
   ]);
@@ -1665,6 +1672,8 @@ function showBoot() {
 
 function presence() {
   const dot = (cls) => h('span', { class: `dot ${cls}` });
+  if (!S.setupDone && S.safeStop) return [dot('paused'), 'Stopped safely · recovery needed'];
+  if (!S.setupDone && S.lockRefused) return [dot('paused'), 'Not started · another copy is running'];
   if (!S.setupDone) return [dot('paused'), `Setting up · step ${setupStep().n} of 4`];
   if (!S.feed) return [dot('off'), 'Reconnecting to Solana…'];
   if (S.paused) return [dot('paused'), 'Paused · not copying buys'];
@@ -1788,7 +1797,12 @@ function renderComposer() {
   let enabled = true;
   let chips = [];
   let hint = '';
-  if (!S.setupDone) {
+  if (!S.setupDone && (S.safeStop || S.lockRefused)) {
+    // W3: setup is closed here (the server refuses it too); the box is shown but disabled.
+    placeholder = 'Setup is not available now';
+    enabled = false;
+    hint = S.safeStop ? 'Recovery first: choose a backup above (or restore one by hand).' : 'Close the other copy of Alex Bot first.';
+  } else if (!S.setupDone) {
     const step = setupStep().key;
     placeholder = { token: 'Paste your Telegram bot token here…', owner: 'Send "hi" to your bot in Telegram…', helius: 'Paste your Helius API key here…', jupiter: 'Paste your Jupiter API key here…', finish: 'Press "Start Alex Bot" above' }[step];
     enabled = ['token', 'helius', 'jupiter'].includes(step) && !setupBusy;

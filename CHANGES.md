@@ -830,3 +830,52 @@ nothing here can switch to live mode, sign or touch keys.
   phase (19.1 min), so copying correctly resumed while the test was selling everything. The same
   resume appears in earlier runs before Step 1, and the rerun passed. A race in the test, not in the
   bot; changing the test needs Alex's approval.
+
+### Step 1 on Windows (fixes found by the Windows runs, 8 Dec)
+
+- **Bot fix:** the preserved copy's name is recorded as `preserved/<name>` on every system (Windows
+  recorded `preserved\<name>`, which recovery and `store.js` could not match).
+- **Tests made portable, none weakened:** PF-D1–D3 simulate the folder fsync on Windows instead of
+  skipping; PF-C4 requires a "KILLED AT" marker plus the platform's kill exit; the interrupted-writes
+  test kills a child that stopped saving (a left-running child was the Windows hang) and says why;
+  the reset-tunnel security test waits for the trap on Windows; I1/I2 holds the other sale until this
+  sale waits behind it (a timing race); `os.tmpdir()` instead of `/tmp`.
+- Two Windows runs from `90d7b1c`: 454 pass, 0 fail, 1 skipped; security 8 pass, 8 skipped; random
+  crash 30 scenarios, 0 problems; 0 blocked.
+
+## S + W1–W4: setup only in first-run setup, and clearer recovery wording (approved 7 Dec)
+
+- **S (`claude/s-yes-design.md`):** setup requests are allowed only while the app started without a
+  complete `.env`, the bot isn't running or starting, and there is no safe stop or lock refusal. Every
+  other state refuses (an allow-list; `ctx.setupAllowed()` gives the reason). Three independent layers:
+  - the dashboard gate (`setupGate`): checked on the raw path before any handler or body, so slashes,
+    case, percent-escapes, backslashes or a query can't slip by; an undecodable path is refused;
+    answer 409 with a fixed message; one log line with the route and reason, never a value;
+  - `ctx.finishSetup()` refuses by itself before writing `.env`;
+  - the setup helper's `lock()`: called at start-up when `.env` is complete and just before setup
+    starts the bot. It stops the message loop, drops the Telegram client, and every check throws before
+    any network call or change to its memory (also if it was locked while a service was answering).
+  The R1.3 safe-stop Telegram notice is kept. Recovery routes and first-run setup are unchanged.
+- **W1:** the read-only recovery screen says "state.json is damaged and could not be copied first, so
+  it was left exactly as it is" instead of "missing".
+- **W2:** the read-only reason names the step and the system error code, never a path:
+  "…couldn't be copied safely into data/preserved/ (step: create; system error: ENOTDIR)".
+- **W3:** during a safe stop the header says "Stopped safely · recovery needed" and the input box is
+  disabled with "Recovery first: choose a backup above (or restore one by hand)." During a folder or
+  wallet lock refusal the box is also disabled ("Close the other copy of Alex Bot first."), header
+  "Not started · another copy is running" (not in the reviewed wording; added so the page matches
+  the server, which refuses setup there too).
+- **W4:** the review dialog's first line matches what was compared (practice only, or live with the chain).
+- **Tests:** new `test/setup-gate.test.js` (G1–G12, W1, W3, W4): every setup call in each refused state
+  (damaged, missing, read-only recovery, folder lock, wallet lock, running) → 409 with no request to the
+  fake Telegram/Helius/Jupiter in the window (strict while the bot is stopped; while it runs, no setup
+  request and no typed value), the helper's memory unchanged, no typed value in memory, answers or log,
+  `.env` byte-identical, no temp files; bypass spellings and methods; internal bypasses; first run
+  works, a failed finish doesn't lock out, a first run ending in a safe stop locks. `test/fakeworld.js`
+  records every request (additive). `test/recovery.test.js`: the W2 and W4 asserts updated to the new
+  wording, each as strict (W2 adds a check that no path appears). Mutation checks: 8/8 caught.
+- **Independent review:** found and fixed before commit, each with a test that fails without the fix:
+  dot segments (`/api/./setup/…`, `/api/setup//../…`) passed the gate (layers 2 and 3 still refused;
+  the gate now also checks the URL parser's own path); two `finish` requests at once both wrote `.env`
+  and started the bot (now closed at once while finishing); a helper locked while Telegram answered
+  could still clear the owner (now checked first). Final verdict: safe to commit.

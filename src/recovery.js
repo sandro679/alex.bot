@@ -76,7 +76,8 @@ export function beginRecovery(dataDir, { preserve = preserveOriginal } = {}) {
   }
   if (!bytes) return { readOnly: false, preserved: null, current: null };
   const pres = preserve({ dataDir, bytes });
-  if (!pres.ok) return { readOnly: true, reason: `the damaged state.json couldn't be copied safely (${pres.step}: ${pres.error})`, current: fingerprint(bytes) };
+  // W2: the step and the system error code, never a full path (no personal folder names on screen).
+  if (!pres.ok) return { readOnly: true, reason: `the damaged state.json couldn't be copied safely into data/preserved/ (step: ${pres.step}; system error: ${pres.code ?? pres.error})`, current: fingerprint(bytes) };
   return { readOnly: false, preserved: pres.file, current: fingerprint(bytes) };
 }
 

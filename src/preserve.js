@@ -44,7 +44,7 @@ export function preservedName({ now = Date.now(), pid = process.pid, rand = () =
 /**
  * Steps 2–5. `ops` (fs functions) and `rand` exist for the tests (operation order, injected failures,
  * name collisions); production uses node:fs and crypto.randomBytes.
- * Returns { ok: true, file, path, sha256, size, dirSync: 'done' | 'unavailable' } or { ok: false, step, error }.
+ * Returns { ok: true, file, path, sha256, size, dirSync: 'done' | 'unavailable' } or { ok: false, step, error, code? }.
  */
 export function preserveOriginal({ dataDir, bytes, platform = process.platform, ops = fs, rand, now = Date.now(), pid = process.pid }) {
   const dir = path.join(dataDir, 'preserved');
@@ -89,6 +89,6 @@ export function preserveOriginal({ dataDir, bytes, platform = process.platform, 
     // `file` uses '/' on every system, the form store.js lists and recovery looks up.
     return { ok: true, file: `preserved/${name}`, path: file, sha256: sha256(bytes), size: bytes.length, dirSync };
   } catch (e) {
-    return { ok: false, step, error: e.message };
+    return { ok: false, step, error: e.message, ...(e.code ? { code: e.code } : {}) };
   }
 }

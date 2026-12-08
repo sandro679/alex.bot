@@ -79,7 +79,10 @@ test('RC2: recovery begins by copying the damaged state.json (byte-verified, nev
   assert.deepEqual([missing.readOnly, missing.preserved, missing.current], [false, null, null]);
   const failed = beginRecovery(dataWith({ state: '{x' }), { preserve: () => ({ ok: false, step: 'write', error: 'disk full' }) });
   assert.equal(failed.readOnly, true);
-  assert.match(failed.reason, /couldn't be copied safely \(write: disk full\)/);
+  assert.match(failed.reason, /couldn't be copied safely into data\/preserved\/ \(step: write; system error: disk full\)/);
+  const coded = beginRecovery(dataWith({ state: '{x' }), { preserve: () => ({ ok: false, step: 'create', error: "ENOTDIR: not a directory, open '/home/someone/data/preserved/x'", code: 'ENOTDIR' }) });
+  assert.match(coded.reason, /\(step: create; system error: ENOTDIR\)$/, 'W2: the step and the error code');
+  assert.doesNotMatch(coded.reason, /home|someone|open '/, 'W2: no path');
 });
 
 test('RC3: a restore writes the chosen file\'s exact bytes, then the review marker keeps trading stopped', () => {
@@ -186,7 +189,7 @@ test('RC5/RC8: damaged state → recovery on the dashboard → restore → bot r
     await waitFor(() => a.ctx.bot?.tg.polledOnce, { what: 'restarted' });
     assert.match(a.ctx.bot.store.tradingStop, /waiting for your review/);
     const review = (await env.api(a, '/api/recovery/review', {})).json;
-    assert.match(review.label, /Actual wallet balances, read from the chain\. Nothing here creates positions or trades\./);
+    assert.equal(review.label, 'These positions are practice (paper) only: there is nothing on the chain to compare. Nothing here creates positions or trades.', 'W4: practice only');
     assert.equal(review.rows.length, 2);
     for (const x of review.rows) assert.match(x.note, /practice \(paper\): nothing on the chain/);
     assert.equal((await env.api(a, '/api/recovery/finish-review', {})).status, 400, 'asks for confirmation first');
