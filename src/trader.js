@@ -417,11 +417,12 @@ export class CopyTrader extends EventEmitter {
     if (saveBlock) return this.log.warn(`Not copying buys: ${saveBlock}`);
     if (book[ev.mint] || this.inFlight.has(key)) return this.log.info('Already holding this token, not buying again');
     // Step 4c: too late to copy (checked again just before buying, in doBuy).
-    if (await this.copyTooLate(mode, owner, ev, receivedAt)) return;
+    if (await this.copyTooLate(mode, owner, ev, receivedAt, signature)) return;
     // Step 4b: a buy paid in dollars needs a fresh SOL price (its size in SOL depends on it).
     if (ev.usdChange < -USD_PAID_MIN && !this.solPriceFresh()) {
       const why = this.solPriceUsd == null || this.solPriceAt == null ? 'I have no SOL price yet' : `my SOL price is ${Math.round((this.now() - this.solPriceAt) / 60_000)} minutes old`;
       this.log.warn(`Not copying ${this.walletName(owner)}'s dollar-paid buy of ${ev.mint}: ${why}`);
+      this.recordSkip(mode, owner, ev, signature, `they paid in dollars and ${why}, so I can't tell how big their buy was in SOL`, 'stale-price');
       return this.notifyOnce(
         `usdprice:${mode}:${Math.floor(this.now() / 3_600_000)}`,
         `⏭ Skipped a buy by <b>${who}</b>: they paid in dollars and ${why}, so I can't tell how big their buy was in SOL. Buys paid in SOL are still copied, and sells are always copied. I won't repeat this for an hour.`,
@@ -446,6 +447,7 @@ export class CopyTrader extends EventEmitter {
     const reservedSol = pending.reduce((sum, [, sol]) => sum + sol, 0);
     if (Object.keys(book).length + pending.length >= s.maxOpenPositions) {
       // Said at most once every 3 hours: a busy trader would otherwise trigger this on every buy.
+      this.recordSkip(mode, owner, ev, signature, `the bot already has ${s.maxOpenPositions} open positions (your max)`, 'max-positions');
       return this.notifyOnce(
         `maxpos:${mode}:${Math.floor(this.now() / (3 * 3_600_000))}`,
         `⏭ Skipped a buy by <b>${who}</b>: the bot already has ${s.maxOpenPositions} open positions (your max). New buys are skipped until one is sold. I won't repeat this for 3 hours.\nChange it with <code>/set maxpos 10</code>`,
@@ -453,12 +455,21 @@ export class CopyTrader extends EventEmitter {
     }
     const daily = this.daily();
     if (s.dailyLossLimitSol > 0 && -daily.pnl[mode] >= s.dailyLossLimitSol - 1e-9) {
+      this.recordSkip(mode, owner, ev, signature, `daily loss limit reached: today's closed trades lost ${fmtSol(-daily.pnl[mode])} SOL (your limit is ${fmtSol(s.dailyLossLimitSol)})`, 'daily-loss');
       return this.notifyOnce(
         `lossstop:${mode}`,
         `🛑 <b>Daily loss limit reached</b> · ${modeLabel(mode)}\nToday's closed trades lost ${fmtSol(-daily.pnl[mode])} SOL (your limit is ${fmtSol(s.dailyLossLimitSol)}), so I won't copy new buys until tomorrow. Sells are still copied.\nChange it with <code>/set maxloss 1</code>`,
       );
     }
     if (daily.spent[mode] + reservedSol + s.buySol > s.dailyLimitSol + 1e-9) {
+      this.recordSkip(
+        mode,
+        owner,
+        ev,
+        signature,
+        `daily ${dailyHard ? 'hard limit (HARD_MAX_DAILY)' : 'limit'} reached: spent ${fmtSol(daily.spent[mode])} SOL today${reservedSol > 0 ? ` plus ${fmtSol(reservedSol)} SOL in buys still running` : ''}, and this buy of ${fmtSol(s.buySol)} SOL would go over ${fmtSol(s.dailyLimitSol)} SOL`,
+        'daily-limit',
+      );
       return this.notifyOnce(
         `daily:${mode}`,
         `🛑 Daily limit reached: the bot has spent ${fmtSol(daily.spent[mode])} of ${fmtSol(s.dailyLimitSol)} SOL today, so it won't copy more buys until tomorrow. Sells are still copied.\n${dailyHard ? 'This is the hard limit per day (HARD_MAX_DAILY in the .env file); it can only be changed there.' : 'Change it with <code>/set daily 2</code>'}`,
@@ -497,12 +508,13 @@ export class CopyTrader extends EventEmitter {
    * than MAX_COPY_AGE_MS right now. The age counts from ev.tradeAt (set by processTx: the block time,
    * never later than arrival) or, for a direct call without it, from when the buy was received.
    */
-  async copyTooLate(mode, owner, ev, receivedAt) {
+  async copyTooLate(mode, owner, ev, receivedAt, signature) {
     const from = Number.isFinite(ev.tradeAt) ? ev.tradeAt : Number.isFinite(receivedAt) ? receivedAt : this.now();
     const ageMs = this.now() - from;
     if (ageMs <= MAX_COPY_AGE_MS) return false;
     const who = esc(this.walletName(owner));
     this.log.warn(`Not copying ${this.walletName(owner)}'s buy of ${ev.mint}: their trade is ${Math.round(ageMs / 1000)} s old (limit ${MAX_COPY_AGE_MS / 1000} s)`);
+    this.recordSkip(mode, owner, ev, signature, `too late to copy: their trade was ${Math.round(ageMs / 1000)} s old (I only copy buys up to ${MAX_COPY_AGE_MS / 1000} s old)`, 'too-late');
     await this.notifyOnce(
       `late:${mode}:${Math.floor(this.now() / 3_600_000)}`,
       `⏭ Skipped a buy by <b>${who}</b>: their trade was ${Math.round(ageMs / 1000)} s old when I could copy it (I only copy buys up to ${MAX_COPY_AGE_MS / 1000} s old, because a late copy buys at a different price). Sells are always copied. I won't repeat this for an hour.\nIf this happens on every buy, check that this computer's clock is right.`,
@@ -576,7 +588,7 @@ export class CopyTrader extends EventEmitter {
     // Step 4c, second check: the quote and the safety checks above take time; the age counts up to the buy itself.
     // 4e: a stop that started while this buy was being prepared drops it before anything is bought.
     if (this.emergencyStop()) return this.log.info(`Emergency stop: dropped the buy of ${ev.mint} before it started`);
-    if (await this.copyTooLate(mode, owner, ev, receivedAt)) return;
+    if (await this.copyTooLate(mode, owner, ev, receivedAt, signature)) return;
 
     let result;
     try {
@@ -630,6 +642,22 @@ export class CopyTrader extends EventEmitter {
       ].join('\n'),
       { replyMarkup: { inline_keyboard: [[{ text: '🔴 Sell now', callback_data: `s?:${mode === 'live' ? 'l' : 'p'}:a:${ev.mint}` }]] } },
     );
+  }
+
+  /**
+   * Records why a buy was refused by one of the checks that tell Alex in their own message (stale SOL
+   * price, too late, max positions, daily loss limit, daily limit): a skip entry with the reason, the
+   * trader's transaction and the skipped counts, and nothing else. No message (each check sends its own
+   * notice), no network read, and no await: it runs inside the buy's claim, where a pause would let two
+   * buys pass the limits together. It never changes the decision; the caller still refuses the buy.
+   */
+  recordSkip(mode, owner, ev, signature, reason, kind) {
+    this.state.stats[mode].skipped = (this.state.stats[mode].skipped ?? 0) + 1;
+    this.walletScore(mode, owner).skipped++;
+    this.state.skips.push({ t: this.now(), mode, mint: ev.mint, symbol: null, source: owner, reason, kind, traderSig: signature ?? null });
+    if (this.state.skips.length > 100) this.state.skips.splice(0, this.state.skips.length - 100);
+    this.store.save();
+    this.emit('skip', { mode, mint: ev.mint, source: owner, reason });
   }
 
   /** Records a buy we chose not to copy, and tells the owner why (once per token per day). */

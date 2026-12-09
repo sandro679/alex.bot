@@ -961,3 +961,35 @@ Design: `claude/step4-emergency-stop-design.md` (with Alex's decision: manual se
   longer crash the bot, and an early quote that is never used can't become an unhandled rejection (L3).
   A fee extension without a readable state is unreadable, not 0% (re-check). BLOCKED reuse (10 minutes)
   is now tested. The re-check found only this last fee case; it is fixed with a test.
+
+## Skip records for five refusals (approved 9 Dec)
+
+Five checks refused a buy with only a log line and a throttled notice, so the bot's records had no
+trace of the refused buy (found while tracing a "missing buy" in the 20-minute long test, which was the
+hard daily limit working correctly). Now each of them also leaves a skip entry:
+
+- **Which:** stale SOL price on a dollar-paid buy (4b), too late to copy (4c, both checks), max open
+  positions, daily loss limit, daily limit (your setting or the hard limit HARD_MAX_DAILY; the reason
+  says which).
+- **What is recorded:** time, mode, coin, the trader, the trader's transaction, a plain reason (e.g.
+  `daily hard limit (HARD_MAX_DAILY) reached: spent 9.9600 SOL today, and this buy of 0.1000 SOL would
+  go over 10.0000 SOL`) and a `kind`. The skipped counts (today's results and the trader's scorecard)
+  include them, so they show in the app, `/status`, the daily summary and the assistant's results.
+- **What does not change:** the decision (each check still refuses the buy exactly as before), every
+  limit, and every notice and its throttling. The new `recordSkip` makes no network read, sends no
+  message and does not await, so it can sit inside the buy's claim without letting two buys pass a limit
+  together. The skip list stays capped at 100 entries; a day of refusals at the daily limit can push
+  older skip entries out of that list (the counts are not capped).
+- **Visible effects of the records (found in the independent review, kept as approved):** the app's
+  chat shows a "⏭ Skipped …" line for each skip entry, as it already did for scam-filter and chasing
+  skips, so at a limit it shows one line per refused buy (no popup, no sound, Telegram unchanged). The
+  Guard card's and the evening summary's skipped counts include these refusals (the summary groups
+  them under "other"). Today's skipped figure in the summary is counted from the capped list, so on a
+  day with more than 100 skips it stops at 100 while the running count continues (as before for any
+  100+ skip day; now more likely).
+- **Tests:** new `test/skip-records.test.js` (11): each refusal leaves one record per refused buy with
+  the right reason and transaction; the notices are unchanged; buys running at the same moment still
+  pass only what fits; the same trades give the same buys, positions, spending and notices with and
+  without the records, crossing all five refusals (exact count of each kind); the cap. Mutation checks
+  9/9 (removing any of the five calls, the trader's transaction on the second too-late check, the
+  scorecard count or the cap, or adding a notice in the helper, fails a test).
