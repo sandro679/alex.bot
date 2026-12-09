@@ -40,6 +40,25 @@ start, or to `GRAND_OUT` if set. The test refuses to write results inside the pr
 - **Pause check:** `/pause` typed, then the Resume button tapped. Buys are rejected while paused,
   sells are still copied, buys are copied again after the resume.
 - **Restart check:** the state saved at stop must match the state after start.
+- **Emergency stop under load (Step 4e, at 18 of 20 minutes):** the simulated user is held (trader
+  traffic keeps running, about three times faster than usual, for 30 s). The stop is started from the
+  dashboard and must be on the disk when it is confirmed. A fresh position, bought for this
+  check with all traffic held and no longer traded by its trader, is pushed below its stop-loss. During the stop: no buy may start and no automatic sale may run (a trade already in flight
+  at the stop may finish), the position below its stop-loss stays open, and three deterministic buys are
+  refused with the stop as the recorded reason. Trades are checked by time (the history keeps only 300 entries).
+  Then the two-step resume (offer, confirm): the stop-loss sale must follow (within 170 s: the exit
+  check runs every 20 s and a failed sale waits 2 minutes), and a copy check (5 clean buys) must pass. Random 🛑 taps stay excluded; this phase
+  is the test's stop coverage. If the phase fails part-way, it still lifts the stop, so later phases
+  report their own results.
+- **Held simulated user:** during the emergency stop phase and the panic sell, only the simulated user
+  waits (random `/pause`, `/resume` and Pause/Resume taps, or a random dashboard sale, could undo the
+  phase's own state); trader traffic and network chaos continue. Before such a phase, every message the user already sent is
+  handled first.
+- **Hard daily limit:** the app runs with `HARD_MAX_DAILY` set to 60 (the same as its daily limit
+  setting), and the test records a violation at the start if the bot doesn't use it. Every expectation (the limit
+  rule checked every second, the "bot free to buy" check and the accounting of refused buys) uses the
+  effective limit: the smaller of the setting and the hard limit. Before 9 Dec the test didn't know about
+  the hard limit (default 10 SOL), so a refusal at 10 SOL looked unexplained.
 - **Accounting:** every generated buy is either copied, rejected by a rule, missing data, or inside a
   deliberate gap (the restart and the feed outages). Anything else is a violation.
 - Rules checked every second (positions, ladder sells, the state file and more).

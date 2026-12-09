@@ -94,6 +94,10 @@ let botAddress = null;
 
 let chaosOn = false; // switched on once setup is done
 let hold = false; // true during the deterministic checks: random traffic, users and network errors pause
+// true while a phase relies on the bot's pause or emergency-stop state: only the simulated user (Telegram
+// and dashboard clicks) waits; trader traffic and network chaos keep running. A random /pause, /resume or
+// Pause/Resume tap could otherwise undo the phase's own setting.
+let userHold = false;
 const frozen = new Set(); // coins of the deterministic checks: their price doesn't move
 const gapWindows = []; // deliberate outages: { kind, from, to }
 const checks = []; // results of the deterministic checks
@@ -146,7 +150,11 @@ globalThis.fetch = async (url, opts = {}) => {
 const root = tmpDir();
 fs.copyFileSync(path.join(ROOT, '.env.example'), path.join(root, '.env.example'));
 const PORT = 3796;
-const env = { TELEGRAM_API_BASE: world.env.TELEGRAM_API_BASE, JUPITER_BASE_URL: world.env.JUPITER_BASE_URL, RPC_URL: world.env.RPC_URL, WS_URL: world.env.WS_URL, MAX_OPEN_POSITIONS: '8', DAILY_LIMIT_SOL: '60', DAILY_SUMMARY_HOUR: '-1' };
+// Step 1's hard daily limit (HARD_MAX_DAILY, default 10 SOL) caps the daily limit setting. A 20-minute run
+// spends more than 10 SOL, so the test sets it explicitly (equal to its daily limit) and every expectation
+// below uses the effective limit: the smaller of the two.
+const HARD_DAILY_SOL = 60;
+const env = { TELEGRAM_API_BASE: world.env.TELEGRAM_API_BASE, JUPITER_BASE_URL: world.env.JUPITER_BASE_URL, RPC_URL: world.env.RPC_URL, WS_URL: world.env.WS_URL, MAX_OPEN_POSITIONS: '8', DAILY_LIMIT_SOL: '60', DAILY_SUMMARY_HOUR: '-1', HARD_MAX_DAILY: String(HARD_DAILY_SOL) };
 const startApp = () => createApp({ rootDir: root, port: PORT, env, log: diagLog, rpcUrlForKey: () => world.env.RPC_URL, onQuit: () => {} });
 let app = await startApp();
 const call = async (p, body) => {
@@ -165,6 +173,8 @@ await call('/api/setup/finish', {});
 await waitFor(() => app.ctx.bot, { what: 'bot started' });
 botAddress = app.ctx.bot.keypair.address;
 const trader = () => app.ctx.bot.trader;
+if (trader().hardLimits.maxDailySol !== HARD_DAILY_SOL) violate('setup', `hard daily limit is ${trader().hardLimits.maxDailySol}, expected ${HARD_DAILY_SOL} from HARD_MAX_DAILY`);
+const dailyCap = (t, s) => Math.min(s.dailyLimitSol, t.hardLimits.maxDailySol);
 log('app ready at', app.url, 'bot wallet', botAddress.slice(0, 6));
 
 const traders = [];
@@ -199,7 +209,7 @@ const diagSnapshot = () => {
   const s = t.settings();
   const mode = t.mode;
   const pending = [...t.inFlight.keys()].filter((k) => k.startsWith(`${mode}:`)).length;
-  return { mode, open: Object.keys(t.book(mode)).length, pending, maxpos: s.maxOpenPositions, paused: !!t.state.paused, blocked: t.blockedReason ?? null, spent: Math.round(t.daily().spent[mode] * 1000) / 1000, dailyLimit: s.dailyLimitSol, dayPnl: Math.round(t.daily().pnl[mode] * 1000) / 1000, lossLimit: s.dailyLossLimitSol, feedOpen: app.ctx.bot.stream.isOpen() };
+  return { mode, open: Object.keys(t.book(mode)).length, pending, maxpos: s.maxOpenPositions, paused: !!t.state.paused, blocked: t.blockedReason ?? null, spent: Math.round(t.daily().spent[mode] * 1000) / 1000, dailyLimit: Math.min(s.dailyLimitSol, t.hardLimits.maxDailySol), hardDaily: t.hardLimits.maxDailySol, dayPnl: Math.round(t.daily().pnl[mode] * 1000) / 1000, lossLimit: s.dailyLossLimitSol, feedOpen: app.ctx.bot.stream.isOpen() };
 };
 async function traderStep() {
   const tr = traders[Math.floor(Math.random() * traders.length)];
@@ -350,6 +360,12 @@ diagHook = (level, text) => {
     else if (/^Not copying buys:/.test(text)) lastDecoded.early = `blocked: ${text.slice(19)}`;
     else if (/^Already holding/.test(text)) lastDecoded.early = 'already holding this coin';
     else if (/below the .* minimum/.test(text)) lastDecoded.early = 'trader buy below minimum';
+    else if (/^Emergency stop: not copying buys/.test(text)) lastDecoded.early = 'emergency stop';
+  }
+  const es = text.match(/^Emergency stop: dropped the buy of (\S+) before it started/);
+  if (es) {
+    const b = byMint.get(es[1]) ?? [...diag.buys.values()].find((x) => x.mint === es[1]);
+    if (b) b.early = 'emergency stop (dropped before it started)';
   }
   const g = text.match(/^Gave up loading transaction (\S+)/);
   if (g && diag.buys.has(g[1])) diag.buys.get(g[1]).readFailed = true;
@@ -374,7 +390,7 @@ function classify(b) {
   if (b.notified === false) return ['monitoring', `notification not delivered (${b.notifyError})`];
   if (b.readFailed) return ['data unavailable', 'bot could not read the transaction'];
   if (!b.decoded) return [b.notified ? 'monitoring' : 'test generation', b.notified ? 'notified, but the bot never decoded it' : 'never notified'];
-  if (b.early) return [/paused|holding|minimum|auto-paused|blocked/.test(b.early) ? 'rejected by a rule' : 'other', b.early];
+  if (b.early) return [/paused|holding|minimum|auto-paused|blocked|emergency stop/.test(b.early) ? 'rejected by a rule' : 'other', b.early];
   const s = b.decoded.snap;
   if (s.open + s.pending >= s.maxpos) return ['rejected by a rule', `max open positions (${s.open}+${s.pending} of ${s.maxpos})`];
   if (s.lossLimit > 0 && -s.dayPnl >= s.lossLimit) return ['rejected by a rule', 'daily loss limit'];
@@ -393,6 +409,14 @@ async function settle() {
   await sleep(700);
 }
 const release = () => { hold = false; };
+/** Holds only the simulated user, and waits until every message they already sent has been handled. */
+async function quietUser() {
+  userHold = true;
+  await uiStepRunning;
+  await waitFor(() => app.ctx.bot.tg.polledOnce && world.updates.length === 0, { what: 'bot caught up with Telegram (user held)', timeoutMs: 30_000 });
+  await sleep(700);
+}
+const freeUser = () => { userHold = false; };
 async function freeBot(mode) {
   await call('/api/pause', { paused: false });
   for (let i = 0; i < 6 && trader().positionsList(mode).length; i++) {
@@ -462,6 +486,125 @@ async function copyCheck(label, mode) {
   checks.push(r);
   if (r.copied !== 5 || (mode === 'live' && r.signedAndSent !== 5)) violate('copy check', `${label}: ${JSON.stringify(r)}`);
   log('CHECK', JSON.stringify(r));
+}
+/**
+ * Step 4e under load: a deterministic emergency stop and resume while trader traffic runs at about three
+ * times its usual rate (the simulated user is held so nothing else touches the stop or the pause).
+ * During the stop: no buy starts, no automatic sale runs (a position pushed below its stop-loss stays
+ * open), deterministic buys are refused with the stop as the recorded reason, and the stop is on disk.
+ * After the two-step resume: the stop-loss sale runs and buys are copied again (copy check).
+ */
+async function emergencyStopCheck() {
+  startPhase('emergency stop');
+  const STOP_MS = 30_000;
+  const r = { check: 'emergency stop under heavy activity', stoppedBy: 'dashboard', savedToDisk: false, tradesDuringStop: 0, boughtDuringStop: [], soldAutomaticallyDuringStop: [], refusedWhileStopped: 0, heldPastStopLoss: null, stillStopped: null, resumedBy: 'offer + confirm', soldAfterResume: null, problems: [] };
+  const t = trader();
+  let stopAt = null;
+  try {
+    await quietUser();
+    // A fresh position to watch, bought with all traffic held: not in flight, no failed sale, its
+    // wallet not paused. Its trader then stops trading it (their tokens stay, so no missed-sell check
+    // fires): only the bot's own stop-loss can close it.
+    hold = true;
+    await sleep(1500);
+    await waitFor(() => t.inFlight.size === 0, { what: 'no trade in flight', timeoutMs: 30_000 });
+    await call('/api/pause', { paused: false });
+    // the "two copies" phase just before can leave its block on for a while (as in freeBot)
+    await waitFor(() => !t.blockedReason, { what: 'no other-copy block', timeoutMs: 120_000 });
+    const tr = cleanTraders()[0];
+    if (t.state.wallets[tr.a]?.paused) await call('/api/wallets/resume', { address: tr.a });
+    const open = t.positionsList('practice');
+    if (open.length >= t.settings().maxOpenPositions) {
+      const p = open[0];
+      await call('/api/sell', { mode: 'practice', mint: p.mint, openedAt: p.openedAt });
+      await waitFor(() => !t.book('practice')[p.mint], { what: 'a free position slot', timeoutMs: 15_000 });
+    }
+    const { sig, mint } = cleanBuy(tr, 'emergency stop: position to watch');
+    await waitFor(() => buyEntry(sig), { what: 'a position to watch', timeoutMs: 15_000 }).catch((e) => {
+      throw new Error(`${e.message} (${classify(diag.buys.get(sig)).join(': ')})`);
+    });
+    const w = { mint, openedAt: t.book('practice')[mint].openedAt };
+    for (const x of traders) x.holding.delete(mint);
+    release(); // trader traffic and chaos back on
+    await sleep(3000);
+    const inFlightAtStop = new Set(t.inFlight.keys());
+    const res = await call('/api/emergency-stop', {});
+    for (const k of t.inFlight.keys()) inFlightAtStop.add(k); // anything that passed the bot's gates just before the stop
+    stopAt = res.at;
+    const disk = JSON.parse(fs.readFileSync(path.join(root, 'data', 'state.json'), 'utf8'));
+    r.savedToDisk = disk.emergencyStop?.at === stopAt;
+    if (!r.savedToDisk) r.problems.push('the stop was not on the disk when it was confirmed');
+    // below the stop-loss: worth 20% of what it cost
+    const pos = t.book('practice')[w.mint];
+    if (!pos) throw new Error('the watched position closed before the stop');
+    price.set(w.mint, (0.2 * pos.costSol * SOL) / Number(pos.amount));
+    // heavy activity: extra trader traffic on top of the usual loop, plus deterministic buys
+    const until = Date.now() + STOP_MS;
+    const burst = (async () => {
+      while (Date.now() < until) {
+        await traderStep().catch(() => {});
+        r.tradesDuringStop++;
+        await sleep(40 + Math.random() * 60);
+      }
+    })();
+    const refused = [];
+    for (let i = 0; i < 3; i++) {
+      await sleep(STOP_MS / 4);
+      refused.push(cleanBuy(cleanTraders()[(i + 1) % cleanTraders().length], 'emergency stop: must be refused'));
+    }
+    await burst;
+    await sleep(2000);
+    // Every trade recorded since the stop (by time: the history is capped at 300 entries). A trade in
+    // flight at the stop may finish: one entry for each such coin.
+    const allowed = new Set(inFlightAtStop);
+    for (const h of t.state.history.filter((x) => x.t >= stopAt)) {
+      const k = `${h.mode}:${h.mint}`;
+      if (allowed.delete(k)) continue;
+      if (h.side === 'buy') r.boughtDuringStop.push(h.mint.slice(0, 6));
+      else r.soldAutomaticallyDuringStop.push(`${h.mint.slice(0, 6)} (${h.reason ?? '?'})`);
+    }
+    for (const { sig: s } of refused) {
+      const [cat, why] = classify(diag.buys.get(s));
+      if (cat === 'rejected by a rule' && /emergency stop/.test(why)) r.refusedWhileStopped++;
+      else r.problems.push(`${s} during the stop: ${cat}: ${why}`);
+    }
+    const still = t.book('practice')[w.mint];
+    r.heldPastStopLoss = !!still && still.openedAt === w.openedAt;
+    r.stillStopped = !!t.emergencyStop() && t.emergencyStop().at === stopAt;
+    if (r.boughtDuringStop.length) r.problems.push(`bought during the stop: ${r.boughtDuringStop.join(', ')}`);
+    if (r.soldAutomaticallyDuringStop.length) r.problems.push(`sold automatically during the stop: ${r.soldAutomaticallyDuringStop.join(', ')}`);
+    if (!r.heldPastStopLoss) r.problems.push('the position below its stop-loss was sold during the stop');
+    if (!r.stillStopped) r.problems.push('the stop was lifted without the two-step resume');
+    // resume: offer, then confirm with the offer's id
+    const offer = await call('/api/emergency-stop/offer', {});
+    await call('/api/emergency-stop/resume', { confirm: true, id: offer.id });
+    if (t.emergencyStop()) r.problems.push('still stopped after the confirmed resume');
+    // The exit check runs every 20 s; a failed sale (the chaos fails about 5% of calls) waits 2 minutes.
+    try {
+      await waitFor(() => !t.book('practice')[w.mint], { what: 'stop-loss sale after the resume', timeoutMs: 170_000 });
+      const sale = t.state.history.find((h) => h.side === 'sell' && h.mint === w.mint && h.t > stopAt);
+      r.soldAfterResume = sale ? sale.reason ?? 'sold' : 'closed';
+      if (!sale || !/stop-loss/.test(sale.reason ?? '')) r.problems.push(`after the resume the position closed, but not by its stop-loss (${r.soldAfterResume})`);
+    } catch (e) {
+      r.soldAfterResume = false;
+      r.problems.push(e.message);
+    }
+  } catch (e) {
+    r.problems.push(e.message);
+  } finally {
+    release();
+    freeUser();
+    // never leave the stop on for the rest of the run: later phases would fail for this reason
+    if (stopAt != null && t.emergencyStop()?.at === stopAt) {
+      const offer = await call('/api/emergency-stop/offer', {}).catch(() => null);
+      if (offer) await call('/api/emergency-stop/resume', { confirm: true, id: offer.id }).catch((e) => r.problems.push(`resume after an error failed: ${e.message}`));
+    }
+  }
+  checks.push(r);
+  if (r.problems.length) violate('emergency stop', JSON.stringify(r));
+  log('CHECK', JSON.stringify(r));
+  await copyCheck('after the emergency stop', 'practice');
+  startPhase('practice after the emergency stop');
 }
 async function pauseCheck() {
   startPhase('pause check');
@@ -657,23 +800,31 @@ const schedule = [
     await setSettings({ ladder: 0, maxcoin: 0 });
     phase.maxcoinOff = Date.now();
   }],
+  [at(18), async () => {
+    await emergencyStopCheck();
+  }],
   [at(19), async () => {
     startPhase('panic sell');
-    await call('/api/pause', { paused: true });
-    await sleep(3000);
-    let n = 0;
-    for (let i = 0; i < 4; i++) {
+    try {
+      await quietUser(); // a random /resume must not reopen buys while Sell all runs
+      await call('/api/pause', { paused: true });
+      await sleep(3000);
+      let n = 0;
+      for (let i = 0; i < 4; i++) {
+        const left = trader().positionsList('practice').length;
+        if (!left) break;
+        const r = await call('/api/sell', { mode: 'practice', mint: 'all' }).catch((e) => ({ error: e.message }));
+        n++;
+        log('panic sell try', n, JSON.stringify(r));
+        await sleep(5000);
+      }
       const left = trader().positionsList('practice').length;
-      if (!left) break;
-      const r = await call('/api/sell', { mode: 'practice', mint: 'all' }).catch((e) => ({ error: e.message }));
-      n++;
-      log('panic sell try', n, JSON.stringify(r));
-      await sleep(5000);
+      phase.panicOk = left === 0;
+      if (left) violate('panic', `${left} practice positions still open after Sell all`);
+      await call('/api/pause', { paused: false });
+    } finally {
+      freeUser();
     }
-    const left = trader().positionsList('practice').length;
-    phase.panicOk = left === 0;
-    if (left) violate('panic', `${left} practice positions still open after Sell all`);
-    await call('/api/pause', { paused: false });
   }],
 ];
 
@@ -769,7 +920,7 @@ function checkRules() {
   for (const m of ['practice', 'live']) {
     const open = t.positionsList(m);
     if (open.length > s.maxOpenPositions) violate('limits', `${m}: ${open.length} open > max ${s.maxOpenPositions}`);
-    if (t.daily().spent[m] > s.dailyLimitSol + 1e-9) violate('limits', `${m}: spent ${t.daily().spent[m]} > daily ${s.dailyLimitSol}`);
+    if (t.daily().spent[m] > dailyCap(t, s) + 1e-9) violate('limits', `${m}: spent ${t.daily().spent[m]} > daily ${dailyCap(t, s)} (setting ${s.dailyLimitSol}, hard ${t.hardLimits.maxDailySol})`);
     for (const p of open) {
       if (!(p.costSol > 0) || !(BigInt(p.amount) > 0n)) violate('positions', `bad position ${m} ${p.mint.slice(0, 6)} cost ${p.costSol} amount ${p.amount}`);
       if (p.spark && (p.spark.length > 60 || p.spark.some((x) => !Number.isFinite(x)))) violate('spark', `bad price history on ${p.mint.slice(0, 6)}`);
@@ -1056,7 +1207,7 @@ loops.push((async () => {
 })());
 loops.push((async () => {
   while (Date.now() < end) {
-    if (!hold) await telegramStep().catch((e) => log('tg step', e.message));
+    if (!hold && !userHold) await telegramStep().catch((e) => log('tg step', e.message));
     await sleep(1500 + Math.random() * 2500);
   }
 })());
@@ -1064,14 +1215,14 @@ loops.push((async () => {
   while (Date.now() < end) {
     k++;
     await stateStep();
-    if (!hold) await appStep(k);
+    if (!hold && !userHold) await appStep(k);
     await sleep(1000);
   }
 })());
 loops.push((async () => {
   let n = 0;
   while (Date.now() < end) {
-    if (!hold) {
+    if (!hold && !userHold) {
       uiStepRunning = uiStep().catch(() => {});
       await uiStepRunning;
     }

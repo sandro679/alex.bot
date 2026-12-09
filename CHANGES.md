@@ -993,3 +993,33 @@ hard daily limit working correctly). Now each of them also leaves a skip entry:
   without the records, crossing all five refusals (exact count of each kind); the cap. Mutation checks
   9/9 (removing any of the five calls, the trader's transaction on the second too-late check, the
   scorecard count or the cap, or adding a notice in the helper, fails a test).
+
+## Long test: hard daily limit, held user, emergency stop phase (test only, approved 9 Dec)
+
+Only `test/long/grand47.mjs` and `test/long/README.md` change; no bot code.
+
+- **Hard daily limit:** the app in the test runs with `HARD_MAX_DAILY=60` (equal to its daily limit
+  setting), and the test records a violation at the start if the bot doesn't use it. The limit rule checked every
+  second, the "bot free to buy" check and the accounting of refused buys use the effective limit (the
+  smaller of the setting and the hard limit). Before, the default hard limit of 10 SOL stopped buys in
+  the 20-minute run and the test, expecting 60, couldn't explain the refusal.
+- **Held simulated user:** during the panic sell and the new emergency stop phase only the simulated
+  user waits (random `/pause`, `/resume` and Pause/Resume taps or clicks, or a random dashboard sale, could
+  undo the phase's own state); trader traffic and network chaos keep running. Everything the user already sent is handled
+  first.
+- **Emergency stop phase (at 18 of 20 minutes):** the stop is started from the dashboard during extra
+  trader traffic (about three times the usual rate, 30 s). Checked: the stop is on the disk when it is
+  confirmed; no buy starts and no automatic sale runs during it (trades already in flight may finish);
+  a fresh position (bought for the check with all traffic held, then no longer traded by its trader)
+  pushed below its stop-loss stays open; trades since the stop are found by time (the history keeps
+  only 300 entries); three deterministic buys are refused with the stop
+  as the reason. After the two-step resume (offer, confirm) the stop-loss sale follows, and a copy check
+  (5 clean buys) passes. Random 🛑 taps stay excluded. If the phase fails part-way it still lifts
+  the stop. Fault runs (6 minutes, bot code changed in a throwaway copy only): with both buy gates for
+  the stop removed, 5 buys during the stop were reported; with the copied-sell gate removed, 2 copied
+  sells; with both exit gates removed, 2 stop-loss sales and the watched position sold. With only the
+  exit check's gate removed nothing was sold, because the sale itself still refuses during the stop
+  (both layers hold), and the phase correctly passed. Independent review findings fixed before commit: the first draft compared history by
+  position (blind once the history held 300 entries), let random dashboard sales run, watched any
+  open position, waited only 30 s for the stop-loss sale and could leave the stop on after an error.
+- The accounting recognises the stop's refusals ("Emergency stop: not copying buys", "dropped the buy").
