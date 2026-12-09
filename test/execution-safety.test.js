@@ -40,7 +40,7 @@ const sellTx = (trader, mint, pre, { blockTime } = {}) => ({
 async function setup() {
   let clock = T0;
   const rpc = new FakeRpc();
-  rpc.getMintInfo = async () => ({ program: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', mintAuthority: null, freezeAuthority: null, extensions: [], transferFeeBps: 0 });
+  rpc.getMintInfo = async () => ({ isMint: true, program: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', mintAuthority: null, freezeAuthority: null, extensions: [], transferFeeBps: 0 });
   const jupiter = new FakeJupiter();
   jupiter.prices[USDC_MINT] = SOL / 140e6; // 1 SOL = $140 for the price refresh
   const alerts = [];

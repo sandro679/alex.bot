@@ -17,7 +17,7 @@ const READ_TOOLS = ['get_overview', 'list_positions', 'get_today', 'get_team', '
 function setup({ defaults = {}, hardLimits } = {}) {
   let clock = Date.parse('2026-12-06T12:00:00Z');
   const rpc = new FakeRpc();
-  rpc.getMintInfo = async () => ({ program: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', mintAuthority: null, freezeAuthority: null, extensions: [], transferFeeBps: 0 });
+  rpc.getMintInfo = async () => ({ isMint: true, program: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', mintAuthority: null, freezeAuthority: null, extensions: [], transferFeeBps: 0 });
   const jupiter = new FakeJupiter();
   const alerts = [];
   const trader = new CopyTrader({

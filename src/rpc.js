@@ -140,9 +140,14 @@ export class Rpc {
     if (!v) return null;
     const info = v.data?.parsed?.info ?? {};
     const exts = Array.isArray(info.extensions) ? info.extensions : [];
-    const fee = exts.find((e) => e?.extension === 'transferFeeConfig')?.state;
-    const feeBps = Number(fee?.newerTransferFee?.transferFeeBasisPoints ?? fee?.olderTransferFee?.transferFeeBasisPoints ?? 0) || 0;
+    const feeExt = exts.find((e) => e?.extension === 'transferFeeConfig');
+    const fee = feeExt ? (feeExt.state ?? {}) : null; // present without a readable state: unreadable below (review)
+    // Step 2: the higher of the current and the scheduled fee (the newer one takes over at an epoch).
+    // Each fee must be a whole number; anything else (missing, null, text) makes the fee unreadable: NaN (needs review).
+    const raw = fee ? [fee.newerTransferFee?.transferFeeBasisPoints, fee.olderTransferFee?.transferFeeBasisPoints] : [];
+    const feeBps = !fee ? 0 : raw.every((x) => Number.isInteger(x)) ? Math.max(...raw) : NaN;
     return {
+      isMint: v.data?.parsed?.type === 'mint', // Step 2: only a real token mint can pass the scam filter
       program: v.owner ?? null,
       mintAuthority: info.mintAuthority ?? null,
       freezeAuthority: info.freezeAuthority ?? null,

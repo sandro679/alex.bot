@@ -167,6 +167,10 @@ export class FakeRpc {
   async getTokenInfo() {
     return { symbol: 'TEST', name: 'Test token' };
   }
+  /** A clean token (as the real RPC reports one); tests that need another token replace this. */
+  async getMintInfo() {
+    return { isMint: true, program: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', mintAuthority: null, freezeAuthority: null, extensions: [], transferFeeBps: 0 };
+  }
   async getTokenBalance(owner, mint) {
     return { amount: this.tokenBalances.get(`${owner}:${mint}`) ?? 0n, decimals: 6 };
   }

@@ -318,7 +318,7 @@ test('a trade that cannot be read from the blockchain is reported once, not sile
 // ---------------------------------------------------------------- v4.1 protections
 
 const ON = { maxChasePct: 15, safetyChecks: 1 };
-const cleanMint = async () => ({ program: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', mintAuthority: null, freezeAuthority: null, extensions: [], transferFeeBps: 0 });
+const cleanMint = async () => ({ isMint: true, program: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', mintAuthority: null, freezeAuthority: null, extensions: [], transferFeeBps: 0 });
 
 test('no chasing: skips a copy when the price already ran away from the trader, copies when it is close', async () => {
   // The trader pays 1 SOL (+ account rent) for 1,000,000 units: about 1002 lamports per unit.
@@ -385,13 +385,16 @@ test('scam filter: skips coins that can be frozen, printed, taken or taxed; buys
   await trader.processTx(buyTx(A, OK2), 'ok2', [A], Date.now());
   assert.ok(trader.book()[OK2]);
 
-  // If the blockchain can't be read, the filter doesn't block (it says so in the log).
+  // Step 2 (approved 9 Dec, fails closed): if the blockchain can't be read (after one retry), the coin
+  // NEEDS REVIEW and is not copied. (Before Step 2 this copied it.)
+  trader.scamRetryMs = 1;
   rpc.getMintInfo = async () => {
     throw new Error('rate limited');
   };
   const OK3 = randomAddress();
   await trader.processTx(buyTx(A, OK3), 'ok3', [A], Date.now());
-  assert.ok(trader.book()[OK3]);
+  assert.equal(trader.book()[OK3], undefined);
+  assert.match(alerts.at(-1), /scam filter: NEEDS REVIEW: the token couldn't be read \(rate limited\)/);
 });
 
 test('scam filter: skips coins that cannot be sold back, or only at a big loss', async () => {
@@ -416,21 +419,24 @@ test('scam filter: skips coins that cannot be sold back, or only at a big loss',
   assert.equal(trader.book()[TAXED], undefined);
   assert.match(alerts.at(-1), /selling right back would lose 50%/);
 
-  // Jupiter busy (429) during the check: don't block the copy.
+  // Step 2 (fails closed): Jupiter still busy (429) after one retry: NEEDS REVIEW, not copied.
+  // (Before Step 2 this copied it.)
+  trader.scamRetryMs = 1;
   const BUSY = randomAddress();
   jupiter.quoteOut = async (inp, out, amt) => {
     if (inp === BUSY) throw Object.assign(new Error('Jupiter: rate limited'), { status: 429, retryable: true });
     return realQuote(inp, out, amt);
   };
   await trader.processTx(buyTx(A, BUSY), 'busy', [A], Date.now());
-  assert.ok(trader.book()[BUSY]);
+  assert.equal(trader.book()[BUSY], undefined);
+  assert.match(alerts.at(-1), /scam filter: NEEDS REVIEW: no sell-back price could be checked \(rate limited\)/);
 
   // Only one "Skipped" message per token per day, even if the trader buys it again.
   const before = alerts.length;
   jupiter.quoteOut = async (inp, out, amt) => (inp === TAXED ? 1n : realQuote(inp, out, amt));
   await trader.processTx(buyTx(A, TAXED), 'tx2', [A], Date.now());
   assert.equal(alerts.length, before);
-  assert.equal(trader.state.stats.practice.skipped, 3);
+  assert.equal(trader.state.stats.practice.skipped, 4);
 });
 
 test('live path with all checks on (R1.3 live lock): no live order is fetched, checked or used (order reuse: R4)', async () => {

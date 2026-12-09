@@ -28,7 +28,7 @@ async function setup({ stopLossPct = 0, file = null } = {}) {
   const stateFile = file ?? path.join(dir, 'state.json');
   const store = new Store(stateFile, { log: quietLog });
   const rpc = new FakeRpc();
-  rpc.getMintInfo = async () => ({ program: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', mintAuthority: null, freezeAuthority: null, extensions: [], transferFeeBps: 0 });
+  rpc.getMintInfo = async () => ({ isMint: true, program: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', mintAuthority: null, freezeAuthority: null, extensions: [], transferFeeBps: 0 });
   const jupiter = new FakeJupiter();
   const alerts = [];
   const defaults = { buySol: 0.1, dailyLimitSol: 5, maxOpenPositions: 20, minTraderBuySol: 0.05, solReserve: 0.03, stopLossPct, takeProfitPct: 0, slippageBps: 0, maxChasePct: 15, trailingStopPct: 0, safetyChecks: 1 };

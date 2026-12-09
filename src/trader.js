@@ -9,21 +9,13 @@ import { esc, short, fmtSol, fmtSigned, fmtToken, pct, chartLink, txLink, tokenN
 import { tripView } from './vs.js';
 import { hardLimitsFrom } from './policy.js';
 import { stopOf, exitDecision, newOfferId, RESUME_OFFER_MS, MANUAL_CONFIRM_MS } from './emergency.js';
+import { judgeMint, judgeSellBack, describeChecks, VERDICT_LABEL, SAFE_CACHE_MS, BLOCKED_CACHE_MS, RETRY_WAIT_MS } from './scam-filter.js';
 import { LIVE_LOCK, liveLocked, liveSwitchRefusal, recordBlockedExit, blockedExitAlert, alertButton } from './wallet-identity.js';
 
 const LAMPORTS_PER_SOL = 1e9;
 export const MODES = ['live', 'practice'];
 
 // Scam filter. Token-2022 features that let a coin's creator take, freeze or block your tokens:
-const RISKY_EXTENSIONS = {
-  permanentDelegate: 'its creator can take the tokens out of any wallet',
-  transferHook: 'it runs custom code on every transfer, which can block selling',
-  nonTransferable: "it can't be sold or moved",
-  pausableConfig: 'its creator can pause all transfers',
-  defaultAccountState: 'new holders start out frozen',
-};
-const MAX_TRANSFER_FEE_BPS = 500; // a coin that takes more than 5% on every move is a trap
-const MAX_ROUND_TRIP_LOSS = 0.2; // selling right back after buying may cost at most 20%
 export const TRAIL_ARM = 1.2; // the trailing stop starts working once a position is up 20%
 // Step 4b (approved 30 Nov): a buy the trader paid for in dollars (USDC/USDT) is only copied with a fresh
 // SOL price, because its size in SOL (the minimum-size check and the trader's price) is worked out with it.
@@ -123,7 +115,7 @@ export class CopyTrader extends EventEmitter {
     this.timers = [];
     this.checkingExits = false;
     this.reconciling = false;
-    this.mintCache = new Map(); // mint -> { at, risk } from the scam filter
+    this.mintCache = new Map(); // mint -> { at, result } from the scam filter (PASSED 60 s, BLOCKED 10 min)
     this.summaryHour = summaryHour; // evening summary in Telegram (-1 = off)
   }
 
@@ -531,6 +523,7 @@ export class CopyTrader extends EventEmitter {
     const estTokens = traderPrice ? BigInt(Math.floor(s.buySol / traderPrice)) : 0n;
     const riskP = safety ? this.tokenRisk(ev.mint) : Promise.resolve(null);
     let sellBackP = safety && estTokens > 0n ? this.sellBackQuote(ev.mint, estTokens) : null;
+    sellBackP?.catch(() => {}); // it may never be awaited (an early skip): never an unhandled rejection
 
     let order;
     const getOrder = () =>
@@ -563,21 +556,22 @@ export class CopyTrader extends EventEmitter {
     if (s.maxChasePct > 0 && gap != null && gap > s.maxChasePct / 100) {
       return this.skipBuy(mode, owner, ev, signature, `the price is already ${pct(gap)} higher than what they paid (your limit is +${s.maxChasePct}%)`, { gap });
     }
-    // 2. Scam filter: who controls the token, and can we get out again?
+    // 2. Scam filter (Step 2, fails closed): who controls the token, and can we get out again? Only
+    // PASSED is copied; BLOCKED and NEEDS REVIEW are refused with their reason.
+    let safetyRecord;
     if (safety) {
-      const risk = await riskP;
-      if (risk) return this.skipBuy(mode, owner, ev, signature, `scam filter: ${risk}`);
-      if (!sellBackP) sellBackP = this.sellBackQuote(ev.mint, outAmount);
+      const token = await riskP;
+      if (token.verdict !== 'passed') return this.skipBuy(mode, owner, ev, signature, `scam filter: ${VERDICT_LABEL[token.verdict]}: ${token.reason}`, { safety: { verdict: token.verdict, checks: token.checks } });
+      // The early quote is only good for at least the amount we'd really get (a smaller amount hides the
+      // price impact in a thin pool: review H1); otherwise quote again for exactly what we'd buy.
+      if (!sellBackP || estTokens < outAmount) sellBackP = this.sellBackQuote(ev.mint, outAmount);
       const back = await sellBackP;
-      if (back.ok === false) return this.skipBuy(mode, owner, ev, signature, `scam filter: there's no way to sell it back (${back.why})`);
-      if (back.ok) {
-        const worth = Number(back.tokens) * ourPrice * LAMPORTS_PER_SOL; // what those tokens cost us, in lamports
-        const loss = worth > 0 ? 1 - Number(back.out) / worth : 0;
-        if (loss > MAX_ROUND_TRIP_LOSS) {
-          return this.skipBuy(mode, owner, ev, signature, `scam filter: selling right back would lose ${Math.round(loss * 100)}% (hidden tax or almost no buyers)`);
-        }
-      }
-    }
+      const worth = back?.ok ? Number(back.tokens) * ourPrice * LAMPORTS_PER_SOL : 0; // what those tokens cost us, in lamports
+      const sell = judgeSellBack(back, worth);
+      const checks = { ...token.checks, ...sell.checks };
+      if (sell.verdict !== 'passed') return this.skipBuy(mode, owner, ev, signature, `scam filter: ${VERDICT_LABEL[sell.verdict]}: ${sell.reason}`, { safety: { verdict: sell.verdict, checks } });
+      safetyRecord = { verdict: 'passed', checks, at: this.now() };
+    } else safetyRecord = { verdict: 'off', reason: 'scam filter off (your setting)', at: this.now() };
 
     // Step 4c, second check: the quote and the safety checks above take time; the age counts up to the buy itself.
     // 4e: a stop that started while this buy was being prepared drops it before anything is bought.
@@ -603,11 +597,12 @@ export class CopyTrader extends EventEmitter {
     const costSol = Number(result.inAmount) / LAMPORTS_PER_SOL;
     const lagSec = Math.max(0, (this.now() - receivedAt) / 1000);
     const pos = buildPosition({ mode, ev, result, info, owner, signature, now: this.now(), gap, traderPrice, wallet: mode === 'live' ? (this.keypair?.address ?? null) : null });
+    pos.safety = safetyRecord; // Step 2: why this coin was copied (every check's result, or "filter off")
     this.book(mode)[ev.mint] = pos;
     this.daily().spent[mode] += costSol;
     this.state.stats[mode].buys++;
     this.walletScore(mode, owner).buys++;
-    this.pushHistory({ mode, side: 'buy', mint: ev.mint, symbol: pos.symbol, sol: costSol, source: owner, sig: result.signature, traderSig: signature, lagSec: Math.round(lagSec * 10) / 10, gapPct: pos.entryGapPct });
+    this.pushHistory({ mode, side: 'buy', mint: ev.mint, symbol: pos.symbol, sol: costSol, source: owner, sig: result.signature, traderSig: signature, lagSec: Math.round(lagSec * 10) / 10, gapPct: pos.entryGapPct, safety: safetyRecord });
     this.store.save();
     if (mode === 'live') this.refreshBalance().catch(() => {});
     if (!info) {
@@ -630,6 +625,7 @@ export class CopyTrader extends EventEmitter {
         `<b>${who}</b> bought ${tokenName(pos)}`,
         `Bot ${mode === 'live' ? 'spent' : 'would spend'} ${fmtSol(costSol)} SOL → ${fmtToken(pos.amount, pos.decimals)} tokens`,
         `Done ${lagSec.toFixed(1)}s after their trade showed up${priceNote}`,
+        safetyRecord.verdict === 'passed' ? `Scam filter: PASSED (${esc(describeChecks(safetyRecord.checks))})` : `⚠️ ${esc(safetyRecord.reason)}`,
         links.join(' · '),
       ].join('\n'),
       { replyMarkup: { inline_keyboard: [[{ text: '🔴 Sell now', callback_data: `s?:${mode === 'live' ? 'l' : 'p'}:a:${ev.mint}` }]] } },
@@ -653,41 +649,61 @@ export class CopyTrader extends EventEmitter {
     );
   }
 
-  /** Scam filter, part 1: can the coin's creator freeze it, print more, or block selling? Returns a reason or null. */
+  /**
+   * Scam filter, part 1 (Step 2, fails closed): the token's own rules. Returns a verdict from
+   * judgeMint: { verdict: 'passed' | 'blocked' | 'review', reason?, checks }. A read that fails is
+   * tried once more; if it fails again the verdict is NEEDS REVIEW (never a pass). A PASSED result is
+   * reused for at most 60 s, a BLOCKED one for 10 minutes; NEEDS REVIEW is never reused.
+   */
   async tokenRisk(mint) {
     const hit = this.mintCache.get(mint);
-    if (hit && this.now() - hit.at < 10 * 60_000) return hit.risk;
+    if (hit && hit.result?.verdict === 'passed' && this.now() - hit.at < SAFE_CACHE_MS) return hit.result;
+    if (hit && hit.result?.verdict === 'blocked' && this.now() - hit.at < BLOCKED_CACHE_MS) return hit.result;
     let info;
-    try {
-      info = await this.rpc.getMintInfo(mint);
-    } catch (e) {
-      this.log.warn(`Scam filter couldn't read ${short(mint)} (${e.message}); not blocking the copy`);
-      return null;
+    let error = null;
+    for (let i = 0; i < 2; i++) {
+      try {
+        info = await this.rpc.getMintInfo(mint);
+        error = null;
+        break;
+      } catch (e) {
+        error = e;
+        if (i === 0) await sleep(this.scamRetryMs ?? RETRY_WAIT_MS);
+      }
     }
-    let risk = null;
-    if (info?.freezeAuthority) risk = "its creator can freeze your tokens so you can't sell them";
-    else if (info?.mintAuthority) risk = 'its creator can still print more of it';
-    else if (info) {
-      const bad = info.extensions.find((e) => RISKY_EXTENSIONS[e]);
-      if (bad) risk = RISKY_EXTENSIONS[bad];
-      else if (info.transferFeeBps > MAX_TRANSFER_FEE_BPS) risk = `it takes a ${info.transferFeeBps / 100}% fee every time it moves`;
+    if (error) {
+      this.log.warn(`Scam filter couldn't read ${short(mint)} (${error.message}): NEEDS REVIEW, not copied`);
+      return { verdict: 'review', reason: `the token couldn't be read (${String(error.message).slice(0, 80)})`, checks: { account: 'unreadable' } };
     }
-    this.mintCache.set(mint, { at: this.now(), risk });
-    if (this.mintCache.size > 500) this.mintCache.delete(this.mintCache.keys().next().value);
-    return risk;
+    const result = judgeMint(info);
+    if (result.verdict !== 'review') {
+      this.mintCache.set(mint, { at: this.now(), result });
+      if (this.mintCache.size > 500) this.mintCache.delete(this.mintCache.keys().next().value);
+    }
+    return result;
   }
 
-  /** Scam filter, part 2: a quote for selling `tokens` straight back. ok: true / false (no way out) / null (couldn't check). */
+  /**
+   * Scam filter, part 2: a quote for selling `tokens` straight back. ok: true / false (no way out) /
+   * null (couldn't check: a busy service, tried once more first). null is never a pass (judgeSellBack).
+   */
   async sellBackQuote(mint, tokens) {
-    try {
-      const out = await this.jupiter.quoteOut(mint, SOL_MINT, tokens);
-      return { ok: true, tokens, out };
-    } catch (e) {
-      if (e.retryable) {
-        this.log.warn(`Scam filter couldn't get a sell quote (${e.message}); not blocking the copy`);
-        return { ok: null, why: e.message };
+    for (let i = 0; ; i++) {
+      try {
+        const out = await this.jupiter.quoteOut(mint, SOL_MINT, tokens);
+        return { ok: true, tokens, out };
+      } catch (e) {
+        const why = (typeof e?.message === 'string' ? e.message : 'unknown error').replace(/^Jupiter:\s*/, '');
+        // Only "no route" (Jupiter's 400 for a token nobody trades) means there's no way out; any other
+        // refusal (a bad key, an unreadable answer) can't establish anything: NEEDS REVIEW (review L2).
+        if (!e?.retryable && e?.status === 400 && /route|liquidity|not tradable|no.*market/i.test(why)) return { ok: false, why };
+        if (!e?.retryable) return { ok: null, why };
+        if (i >= 1) {
+          this.log.warn(`Scam filter couldn't get a sell quote (${why}): NEEDS REVIEW, not copied`);
+          return { ok: null, why };
+        }
+        await sleep(this.scamRetryMs ?? RETRY_WAIT_MS);
       }
-      return { ok: false, why: e.message.replace(/^Jupiter:\s*/, '') };
     }
   }
 

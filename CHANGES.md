@@ -923,3 +923,41 @@ Design: `claude/step4-emergency-stop-design.md` (with Alex's decision: manual se
   phases rely on; the stop has its own tests). **Known limit (not changed):** restoring an older backup through R3 recovery
   (only after state.json was damaged) restores that backup's stop state; the restored bot still waits
   for your review before any trading.
+
+## Step 2: the scam filter fails closed (approved 9 Dec)
+
+- **Verdicts** (`src/scam-filter.js`, used by `src/trader.js`): PASSED (copied), BLOCKED (a known
+  danger) or NEEDS REVIEW (safety couldn't be established). Only PASSED is copied; the other two are
+  skipped with the reason in the skip record and the Telegram message (`scam filter: BLOCKED: …` /
+  `scam filter: NEEDS REVIEW: …`).
+- **Token checks:** the account must be a real mint (`isMint`, from the parsed account type) of the
+  Token or Token-2022 program; no freeze or mint authority; no dangerous extension (BLOCKED); any
+  extension not on the known-safe list (metadata, groups, interest display, close authority, transfer
+  fee) NEEDS REVIEW; a transfer fee above 5% is BLOCKED, an unreadable one NEEDS REVIEW. The fee is now
+  the higher of the current and the scheduled fee (`src/rpc.js`).
+- **Sell-back check:** no route BLOCKED; a loss above 20% BLOCKED; no quote, or a value that can't be
+  worked out, NEEDS REVIEW.
+- **Never a pass:** a read error, missing data, a busy service, an inconclusive value. A failed read or
+  a busy Jupiter gets one retry (300 ms), then NEEDS REVIEW. Before Step 2 these copied the coin.
+- **No stale data:** a PASSED token check is reused for at most 60 s (was 10 minutes; a fee can be
+  raised), BLOCKED for 10 minutes, NEEDS REVIEW never.
+- **Recorded explanation for copies too:** the position and the buy record carry `safety` (verdict and
+  every check's result, e.g. `program: Token · freeze: none · mint: none · extensions: none · fee: 0% ·
+  sell-back: −2%`), and the "Copied BUY" message shows it. With the filter turned off (your setting,
+  unchanged) the record says `scam filter off (your setting)`.
+- **Tests:** new `test/scam-filter.test.js` (11): the rules, mint reading, missing data, unavailable
+  services (retry once, then refused; recovering → copied), stale cache, suspicious tokens, false
+  positives (plain, Token-2022 with metadata, 1% fee) and the records. Mutation checks 12/12 (one
+  equivalent: caching a NEEDS REVIEW result has no effect because the cache only serves PASSED/BLOCKED).
+  `test/trader.test.js`: the two assertions that required the old fail-open behaviour (an unreadable
+  token and a busy Jupiter were copied) now require a refusal; the skip count follows. Test stubs of
+  the mint reader add `isMint: true` (what the real reader returns for a mint); `FakeRpc` gets a clean
+  default mint reader (before, its missing reader made the filter pass by failing open).
+- **Independent review, fixed before commit (each with a test):** the early sell-back quote (for an
+  estimated amount) is used only if it covers at least the amount really bought; otherwise the quote is
+  made again for that amount (H1: a smaller estimate hid a thin pool after a price drop). An empty or
+  non-integer fee is unreadable, not 0% (L1). Only Jupiter's 400 "no route" means no way out; other
+  refusals (a bad key, an unreadable answer) NEED REVIEW (L2). A quote error without a message can no
+  longer crash the bot, and an early quote that is never used can't become an unhandled rejection (L3).
+  A fee extension without a readable state is unreadable, not 0% (re-check). BLOCKED reuse (10 minutes)
+  is now tested. The re-check found only this last fee case; it is fixed with a test.

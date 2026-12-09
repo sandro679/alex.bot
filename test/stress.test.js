@@ -19,7 +19,7 @@ function setup({ defaults = {}, keypair = null } = {}) {
   const rpc = new FakeRpc();
   rpc.getMintInfo = async () => {
     await sleep(Math.random() * 15);
-    return { program: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', mintAuthority: null, freezeAuthority: null, extensions: [], transferFeeBps: 0 };
+    return { isMint: true, program: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', mintAuthority: null, freezeAuthority: null, extensions: [], transferFeeBps: 0 };
   };
   const jupiter = new FakeJupiter();
   // Every Jupiter answer takes 0–25 ms, in random order.
