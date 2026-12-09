@@ -2,6 +2,7 @@
 // Other websites can't use it either: every API call needs a custom header (which browsers
 // won't let other sites send) and the right Host (which blocks DNS-rebinding tricks).
 
+import { STOP_RULES } from './emergency.js';
 import { teamStatus } from './team.js';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -201,6 +202,7 @@ export function botView(bot, ctx) {
   return {
     mode: t.mode,
     paused: t.state.paused,
+    emergencyStop: t.emergencyStop() ? { at: t.emergencyStop().at, source: t.emergencyStop().source ?? null, rules: STOP_RULES, ...t.resumeSummary() } : null,
     feed: bot.stream.isOpen(),
     now: t.now(),
     telegram: { username: bot.tg.me?.username ?? null },
@@ -398,6 +400,14 @@ async function route(ctx, method, pathname, body) {
         for (const m of mints) await t.blockLiveSale(m, 1, 'you asked to sell it from the dashboard', { kind: 'manual', source: 'dashboard' });
         fail(SALE_REFUSAL);
       }
+      // 4e: during an emergency stop: one position at a time, and the page's confirmation must name this stop.
+      const stop = t.emergencyStop();
+      if (stop) {
+        if (body.mint === 'all') fail('The emergency stop is on: sell positions one at a time (each with its own confirmation). Nothing was sold.', 409);
+        if (body.manualDuringStop !== true || Number(body.stopAt) !== stop.at) fail('The emergency stop is on: confirm this manual sale on the page first. Nothing was sold.', 409);
+        const why = t.takeManualConfirm(body.confirmId, { mode, mint: body.mint, openedAt: body.openedAt });
+        if (why) fail(`${why} Nothing was sold.`, 409);
+      }
       // R2/R3: all trading stopped (another program changed state.json, or a review is waiting).
       if (t.store.tradingStop) fail(`Nothing was sold: ${t.store.tradingStop}.`);
       // L19 (R1.3): a single dashboard sale is bound to the exact position it was shown for (openedAt,
@@ -473,7 +483,38 @@ async function route(ctx, method, pathname, body) {
     case '/api/pause':
       needBot();
       t.setPaused(!!body.paused);
+      return { ok: true, ...(t.emergencyStop() && !body.paused ? { emergencyStop: true, note: 'The emergency stop is still on: resuming buys does not lift it.' } : {}) };
+    // ---------------- 4e emergency stop
+    case '/api/emergency-stop': {
+      const b = needBot();
+      const r = b.trader.startEmergencyStop({ source: 'dashboard' });
+      if (!r.already && b.commands) Promise.resolve(b.commands.reply(b.commands.stopNoticeText(r, r.cancelledApprovals ?? 0))).catch(() => {});
+      return { ok: true, already: r.already, saved: r.saved, cancelledApprovals: r.cancelledApprovals ?? 0, at: r.stop.at };
+    }
+    case '/api/sell/confirm': {
+      // 4e: a single-use, 10-minute confirmation for one manual sale during the emergency stop.
+      const b = needBot();
+      const mode = MODES.includes(body.mode) ? body.mode : fail('Bad mode');
+      const p = b.trader.book(mode)[body.mint] ?? fail('That position is already closed.');
+      if (Number(body.openedAt) !== p.openedAt) fail('That position is closed, and the coin was bought again since. Nothing was sold.');
+      const c = b.trader.createManualConfirm({ mode, mint: p.mint, openedAt: p.openedAt });
+      if (!c) fail('The emergency stop is not on.');
+      return c;
+    }
+    case '/api/emergency-stop/offer': {
+      const b = needBot();
+      const offer = b.trader.offerResume();
+      if (!offer) fail('The emergency stop is not on.');
+      return offer;
+    }
+    case '/api/emergency-stop/resume': {
+      const b = needBot();
+      if (body.confirm !== true) fail('Confirm that you want to resume all automatic trading first.');
+      const r = b.trader.resumeFromStop(String(body.id ?? ''));
+      if (r.error) fail(r.error, 409);
+      b.tg.send('▶️ Emergency stop lifted from the dashboard. Copy buys, automatic exits and AI actions work again.').catch(() => {});
       return { ok: true };
+    }
     case '/api/settings': {
       needBot();
       const errors = [];

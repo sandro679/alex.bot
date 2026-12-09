@@ -575,6 +575,11 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
 
   // Step 1: every AI tool call passes the policy first. Changes wait for your tap.
   const approvals = new Approvals({ now: () => t.now() });
+  // 4e: the emergency stop cancels every pending approval at once (the trader announces the stop;
+  // the toolbox itself offers no extra way in).
+  t.on?.('emergency-stop', (info) => {
+    info.cancelledApprovals = (info.cancelledApprovals ?? 0) + approvals.cancelAll();
+  });
   // Wallet changes are bound to the address (M3): the button shows the name and the address, and the tap
   // acts on that address only, even if names change in between.
   const nameOf = (w) => {
@@ -582,7 +587,7 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
     return a ? `${t.walletName(a)} (${a})` : w;
   };
   const WALLET_TOOLS = ['remove_wallet', 'set_wallet_size', 'rename_wallet'];
-  const check = (name, input) => decide(name, input, { hardLimits: t.hardLimits, walletName: nameOf });
+  const check = (name, input) => decide(name, input, { hardLimits: t.hardLimits, walletName: nameOf, emergencyStop: !!t.emergencyStop?.() });
   const unknownWallet = () => ({ error: 'No copied wallet with that name or address', copied: Object.values(t.state.wallets).map((w) => w.name) });
   const precheck = (name, input) => {
     if (name === 'add_wallet') {
@@ -637,6 +642,7 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
         used: 'This change was already approved and made.',
         expired: 'This approval had already expired. Nothing was changed.',
         unknown: 'This approval is unknown or was cancelled by a restart. Nothing was changed.',
+        cancelled: 'This approval was cancelled by the emergency stop. Nothing was changed.',
       }[was];
       return { ok: true, message };
     },

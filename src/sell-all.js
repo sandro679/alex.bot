@@ -93,6 +93,8 @@ export function busyText(view) {
  */
 export async function runSellAll({ t, mode, scope, coins = [], reason, source, requestId = null, beforeStart = null, onConfirmed = null, summarize = null }) {
   if (liveLocked(mode)) return { refused: 'live', message: SALE_REFUSAL }; // the safety lock: nothing is sold
+  // 4e: during an emergency stop a manual sale is one position with its own confirmation.
+  if (t.emergencyStop?.()) return { refused: 'emergency-stop', message: "The emergency stop is on: sell positions one at a time (each with its own confirmation). Nothing was sold." };
   const r = registry(t);
   const running = r.active.get(mode);
   if (running) return { busy: true, active: viewOf(running) };
@@ -131,6 +133,8 @@ export async function runSellAll({ t, mode, scope, coins = [], reason, source, r
     for (let i = 0; i < included.length; i++) {
       const { c, decimals, amountAtConfirmation } = included[i];
       const base = { mint: c.mint, symbol: c.symbol ?? null, openedAt: c.openedAt, decimals, amountAtConfirmation };
+      // 4e: an emergency stop that starts during a "Sell all" ends it here: the rest is not sold.
+      if (!stopped && t.emergencyStop?.()) stopped = true;
       if (stopped) {
         report.notProcessed.push(base);
         continue;

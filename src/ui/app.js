@@ -288,6 +288,7 @@ const STEP_LABEL = {
 };
 
 function actionButton(a) {
+  if (a.kind === 'approve' && S.emergencyStop) return btn(`🛑 ${a.label}`, 'ghost sm', null, { disabled: true, title: 'The emergency stop cancelled this AI approval.' });
   if (a.kind === 'approve') {
     // Step 1: a change the AI asked for. Nothing has changed until you tap Approve (once, within 10 minutes).
     const answer = (approve) => async (e) => {
@@ -301,6 +302,7 @@ function actionButton(a) {
     return h('span', { class: 'approve-pair' }, btn(`✅ Approve: ${a.label}`, 'primary sm', answer(true)), btn('✖ No', 'ghost sm', answer(false)));
   }
   if (a.kind === 'add') {
+    if (S.emergencyStop) return btn(`🛑 ${a.label}`, 'ghost sm', null, { disabled: true, title: 'The emergency stop is on: AI actions are blocked.' });
     return btn(`✅ ${a.label}`, 'primary sm', async (e) => {
       const r = await act(e.target, () => api('/api/wallets/add', { address: a.address, name: a.name ?? '' }));
       if (r) push({ type: 'event', text: `Started copying ${a.name || fmt.short(a.address)}` });
@@ -310,6 +312,7 @@ function actionButton(a) {
   // included, and the result says so); a single AI sale is bound to its position.
   const sell = a.kind === 'sell_all' ? { mode: a.mode, mint: 'all', ...(Array.isArray(a.positions) ? { positions: a.positions } : {}) } : { mode: a.mode, mint: a.mint, openedAt: a.openedAt, buyTx: a.buyTx };
   if (a.mode === 'live') return btn(`🔒 ${a.label}`, 'ghost sm', null, { disabled: true, title: SAFETY_SALE });
+  if (S.emergencyStop) return btn(`🛑 ${a.label}`, 'ghost sm', null, { disabled: true, title: 'The emergency stop is on: AI sale buttons are blocked. Sell by hand from Positions.' });
   return btn(`✅ ${a.label}`, 'danger sm', (e) => act(e.target, () => api('/api/sell', sell), (r) => `${r?.message ?? 'Sold.'} Details in Telegram.`));
 }
 
@@ -724,8 +727,47 @@ function viewPositions() {
 }
 
 async function sellOne(button, p) {
-  const ok = await modal({ title: `Sell ${tokenLabel(p)}?`, body: [para(`I'll sell the whole position now${p.mode === 'live' ? ' with real money' : ' (practice)'}.`)], confirmText: 'Sell', danger: true });
-  if (ok) await act(button, () => api('/api/sell', { mode: p.mode, mint: p.mint, openedAt: p.openedAt }), 'Sold. Details in Telegram.');
+  // 4e: during an emergency stop this is a manual sale of this one position, confirmed here for this stop.
+  const stop = S.emergencyStop;
+  let confirm = null;
+  if (stop) {
+    try {
+      confirm = await api('/api/sell/confirm', { mode: p.mode, mint: p.mint, openedAt: p.openedAt }); // single use, 10 minutes
+    } catch (e) {
+      return toast(e.message);
+    }
+  }
+  const body = [para(`I'll sell the whole position now${p.mode === 'live' ? ' with real money' : ' (practice)'}.`)];
+  if (stop) body.push(para('🛑 The emergency stop is on. This is a manual sale of this one position only. Nothing automatic runs. This confirmation works once, within 10 minutes.'));
+  const ok = await modal({ title: `Sell ${tokenLabel(p)}?`, body, confirmText: 'Sell', danger: true });
+  if (ok) await act(button, () => api('/api/sell', { mode: p.mode, mint: p.mint, openedAt: p.openedAt, ...(stop ? { manualDuringStop: true, stopAt: stop.at, confirmId: confirm.id } : {}) }), 'Sold. Details in Telegram.');
+}
+
+/** 4e: one click, no confirmation (stopping is always safe). */
+async function emergencyStopUi(button) {
+  await act(button, () => api('/api/emergency-stop', {}), (r) => (r.already ? 'The emergency stop was already on.' : `Emergency stop is on.${r.saved ? '' : " (Couldn't save it to disk yet: it holds now and saving is retried.)"}`));
+}
+
+/** 4e: lifting the stop: what resuming would do, then an explicit confirmation (two steps). */
+async function resumeFromStopUi(button) {
+  let offer;
+  try {
+    offer = await api('/api/emergency-stop/offer', {});
+  } catch (e) {
+    return toast(e.message);
+  }
+  const due = offer.due.length
+    ? para(`⚠️ These would be sold right away by an automatic exit (last known price): ${offer.due.map((d) => `${d.symbol ? `$${d.symbol}` : fmt.short(d.mint)} (${d.kind})`).join(', ')}.`)
+    : para('No position is past an automatic exit by the last known price.');
+  const ok = await modal({
+    title: 'Resume all automatic trading?',
+    body: [para(`Positions held: ${offer.held}. Wallets copied: ${offer.wallets}. Copy buys, automatic exits and AI actions start again.`), due],
+    confirmText: 'Yes, resume all automatic trading',
+    cancelText: 'Keep the stop on',
+    requireCheck: 'I understand automatic exits may sell positions right away',
+  });
+  if (!ok) return;
+  await act(button, () => api('/api/emergency-stop/resume', { id: offer.id, confirm: true }), 'Emergency stop lifted. Automatic trading works again.');
 }
 
 function viewResults() {
@@ -1675,6 +1717,7 @@ function presence() {
   if (!S.setupDone && S.safeStop) return [dot('paused'), 'Stopped safely · recovery needed'];
   if (!S.setupDone && S.lockRefused) return [dot('paused'), 'Not started · another copy is running'];
   if (!S.setupDone) return [dot('paused'), `Setting up · step ${setupStep().n} of 4`];
+  if (S.emergencyStop) return [dot('off'), 'Emergency stop · nothing automatic runs'];
   if (!S.feed) return [dot('off'), 'Reconnecting to Solana…'];
   if (S.paused) return [dot('paused'), 'Paused · not copying buys'];
   const n = S.wallets.length;
@@ -1691,7 +1734,14 @@ function renderHead() {
   const acts = [];
   if (S.setupDone) {
     const open = S.positions[S.mode].length;
-    if (open) acts.push(btn(`🛑 Sell all (${open})`, 'danger sm', (e) => sellEverything(e.target)));
+    if (S.emergencyStop) {
+      // 4e: the stop's banner and the only way out (two steps); "Sell all" is not offered during the stop.
+      acts.push(h('span', { class: 'chip-s neg', title: S.emergencyStop.rules }, '🛑 EMERGENCY STOP'));
+      acts.push(btn('▶ Resume automatic trading…', 'sm', (e) => resumeFromStopUi(e.target)));
+    } else {
+      acts.push(btn('🛑 Emergency stop', 'danger sm', (e) => emergencyStopUi(e.target), { title: 'Stops copy buys, automatic exits, retries and AI actions at once. Your positions are kept.' }));
+      if (open) acts.push(btn(`Sell all (${open})`, 'danger sm', (e) => sellEverything(e.target)));
+    }
     acts.push(btn(S.paused ? '▶ Resume' : '⏸ Pause', S.paused ? 'primary sm' : 'sm', (e) => act(e.target, () => api('/api/pause', { paused: !S.paused }), S.paused ? 'Copying buys again' : 'Paused: no new buys')));
     acts.push(h('button', { type: 'button', class: 'icon-btn', title: soundOn ? 'Sounds and pop-ups are on (click to turn off)' : 'Sounds and pop-ups are off (click to turn on)', onclick: toggleSound }, soundOn ? '🔔' : '🔕'));
     acts.push(h('button', { type: 'button', class: 'icon-btn', title: 'Show / hide the side panel', onclick: () => (panelView ? ((panelView = null), renderPanel()) : openPanel('team')) }, '▤'));

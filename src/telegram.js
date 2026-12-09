@@ -412,6 +412,12 @@ export class Telegram {
     }
     for (const it of items) {
       if (it.type === 'tap') {
+        // 4e: the 🛑 emergency stop tapped while the bot was off is applied (it only lowers risk; recorded above).
+        if (it.decision.action === 'run' && it.cmd === 'estop') {
+          await this.api('answerCallbackQuery', { callback_query_id: it.update.callback_query.id, text: 'Emergency stop: applied now.' }).catch(() => {});
+          await Promise.resolve(this.onCommand?.('estop', [], null)).catch((e) => this.log.error(`command failed: ${e.stack || e.message}`));
+          continue;
+        }
         await this.api('answerCallbackQuery', { callback_query_id: it.update.callback_query.id, text: 'I was off when you tapped this. Tap again if you still want it.' }).catch(() => {});
         continue;
       }

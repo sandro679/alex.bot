@@ -66,8 +66,8 @@ export function teamStatus(bot, now = Date.now()) {
     emoji: '📉',
     name: 'Exit checker',
     job: 'Sells on your stop-loss, take-profit or trailing stop (every 20 s)',
-    status: exits.length ? 'ok' : 'off',
-    detail: exits.length ? exits.join(' · ') : 'Nothing to check: no stop-loss, take-profit or trailing stop set (Settings → Selling)',
+    status: t.emergencyStop?.() ? 'off' : exits.length ? 'ok' : 'off',
+    detail: t.emergencyStop?.() ? 'Stopped: the emergency stop is on (no automatic exit runs)' : exits.length ? exits.join(' · ') : 'Nothing to check: no stop-loss, take-profit or trailing stop set (Settings → Selling)',
     lastAt: t.lastExitCheckAt ?? null,
   });
 

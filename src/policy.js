@@ -13,6 +13,7 @@
 // or the AI. The trader enforces them on every buy (src/trader.js), whatever the settings say.
 // Nothing here can switch to live mode: LIVE_LOCK stays permanent (src/wallet-identity.js).
 
+import { AI_REFUSAL } from './emergency.js';
 import crypto from 'node:crypto';
 import { parseSetting } from './config.js';
 import { isAddress } from './base58.js';
@@ -54,8 +55,11 @@ const str = (v, max = 100) => String(v ?? '').trim().slice(0, max);
  * For 'approve', `input` is the cleaned copy that will run after your tap (never the AI's own object)
  * and `summary` is the exact change shown on the button.
  */
-export function decide(name, rawInput, { hardLimits = DEFAULT_HARD_LIMITS, walletName = (w) => w } = {}) {
+export function decide(name, rawInput, { hardLimits = DEFAULT_HARD_LIMITS, walletName = (w) => w, emergencyStop = false } = {}) {
   const input = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {};
+  // 4e: during an emergency stop the AI may only read. Every change and every prepared sale is refused,
+  // also at the moment of an approval tap (decide runs again then).
+  if (emergencyStop && (CHANGES.has(name) || name === 'prepare_sell')) return { verdict: 'refuse', safety: true, reason: AI_REFUSAL };
   if (READ_ONLY.has(name)) return { verdict: 'allow' };
   if (!CHANGES.has(name)) return { verdict: 'refuse', safety: true, reason: `Unknown tool ${str(name, 40)}` };
   switch (name) {
@@ -133,9 +137,22 @@ export class Approvals {
       e.state = 'expired';
       return { error: 'This approval expired (they last 10 minutes). Nothing was changed. Ask again if you still want it.' };
     }
+    if (e.state === 'cancelled') return { error: 'This approval was cancelled by the emergency stop. Nothing was changed.' };
     if (e.state !== 'pending') return { error: 'This approval expired. Nothing was changed.' };
     e.state = 'used';
     return { item: e.item };
+  }
+
+  /** 4e: the emergency stop cancels every pending approval. Returns how many were pending. */
+  cancelAll() {
+    let n = 0;
+    for (const e of this.items.values()) {
+      if (e.state === 'pending') {
+        e.state = 'cancelled';
+        n++;
+      }
+    }
+    return n;
   }
 
   /** Says no to a pending approval. Returns what it was before: 'pending', 'used', 'declined', 'expired' or 'unknown'. */

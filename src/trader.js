@@ -8,6 +8,7 @@ import { orderError } from './jupiter.js';
 import { esc, short, fmtSol, fmtSigned, fmtToken, pct, chartLink, txLink, tokenName, modeLabel } from './format.js';
 import { tripView } from './vs.js';
 import { hardLimitsFrom } from './policy.js';
+import { stopOf, exitDecision, newOfferId, RESUME_OFFER_MS, MANUAL_CONFIRM_MS } from './emergency.js';
 import { LIVE_LOCK, liveLocked, liveSwitchRefusal, recordBlockedExit, blockedExitAlert, alertButton } from './wallet-identity.js';
 
 const LAMPORTS_PER_SOL = 1e9;
@@ -413,6 +414,7 @@ export class CopyTrader extends EventEmitter {
     const key = `${mode}:${ev.mint}`;
 
     this.noteTraderBuy(owner, ev);
+    if (this.emergencyStop()) return this.log.info('Emergency stop: not copying buys');
     if (this.state.paused) return this.log.info('Paused: not copying buys');
     if (this.state.wallets[owner]?.paused) return this.log.info(`${this.walletName(owner)} is paused (too many losses in a row): not copying their buys`);
     // Another copy of Alex Bot is running (same Telegram bot): don't buy everything twice.
@@ -578,6 +580,8 @@ export class CopyTrader extends EventEmitter {
     }
 
     // Step 4c, second check: the quote and the safety checks above take time; the age counts up to the buy itself.
+    // 4e: a stop that started while this buy was being prepared drops it before anything is bought.
+    if (this.emergencyStop()) return this.log.info(`Emergency stop: dropped the buy of ${ev.mint} before it started`);
     if (await this.copyTooLate(mode, owner, ev, receivedAt)) return;
 
     let result;
@@ -729,6 +733,14 @@ export class CopyTrader extends EventEmitter {
       this.log.warn(`Not selling ${mint}: ${this.store.tradingStop}`);
       return null;
     }
+    // 4e: during an emergency stop only manual sales run (they carry `expect`: bound to the exact
+    // position you confirmed). Automatic exits, copied sells and missed-sell checks are refused.
+    if (this.emergencyStop() && !expect) {
+      this.log.warn(`Emergency stop: not selling ${mint} automatically (${reason})`);
+      const pos = this.book(mode)[mint];
+      if (pos) await this.notifyOnce(`estop-sell:${mode}:${mint}:${pos.openedAt}`, `🛑 Emergency stop: I didn't sell ${tokenName(pos)} automatically (${esc(reason)}). It is still open; you can sell it by hand.`).catch(() => {});
+      return null;
+    }
     const key = `${mode}:${mint}`;
     while (this.inFlight.has(key)) await this.inFlight.get(key).catch(() => {});
     const pos = this.book(mode)[mint];
@@ -742,12 +754,31 @@ export class CopyTrader extends EventEmitter {
     }
     if (!pos) return null;
     const attempt = async () => {
+      // 4a: what this sale is about; checked again before every retry.
+      const first = { amount: pos.amount, openedAt: pos.openedAt, buyTx: pos.buyTx ?? null, startedAt: this.now() };
       for (let i = 0; ; i++) {
+        // 4e: no retry during an emergency stop (a manual sale that fails is not tried again by itself).
+        const mayRetry = i < retries && !this.emergencyStop();
         const failsBefore = pos.sellFails ?? 0;
-        const r = await this.doSell(mode, pos, Math.min(1, fraction), reason, traderSig, auto, i < retries);
+        const r = await this.doSell(mode, pos, Math.min(1, fraction), reason, traderSig, auto, mayRetry);
         const failed = !r && (pos.sellFails ?? 0) > failsBefore && this.book(mode)[mint] === pos;
         if (!failed || i >= retries) return r;
+        if (this.emergencyStop()) {
+          await this.notify(`🛑 The sale of ${tokenName(pos)} failed and the emergency stop is on, so I didn't try again. Nothing more was sold. You can sell it by hand.`);
+          return r;
+        }
         await sleep(this.sellRetryMs ?? 700 * (i + 1));
+        // 4e: a stop that started during the wait ends the retries (checked after the wait, right before the retry).
+        if (this.emergencyStop()) {
+          await this.notify(`🛑 The sale of ${tokenName(pos)} failed and the emergency stop is now on, so I didn't try again. Nothing more was sold.`);
+          return r;
+        }
+        const why = this.retryCheck(mode, mint, pos, first);
+        if (why) {
+          this.log.warn(`Not retrying the sale of ${mint}: ${why}`);
+          await this.notify(`ℹ️ I didn't retry the sale of ${tokenName(pos)}: ${why}. Nothing more was sold.`);
+          return r;
+        }
       }
     };
     const run = attempt();
@@ -757,6 +788,125 @@ export class CopyTrader extends EventEmitter {
     } finally {
       this.inFlight.delete(key);
     }
+  }
+
+  /**
+   * 4a: before retrying a failed sale, the position is read again from the bot's own records. The
+   * retry runs only if it is still exactly the position this sale was for, with the same amount, and
+   * no sale of it was recorded since. Returns why not, or null.
+   */
+  retryCheck(mode, mint, pos, first) {
+    const now = this.book(mode)[mint];
+    if (!now) return 'the position is already closed';
+    if (now !== pos || now.openedAt !== first.openedAt || (now.buyTx ?? null) !== first.buyTx) return 'the coin was sold and bought again since';
+    if (String(now.amount) !== String(first.amount)) return 'its amount changed since';
+    const soldSince = (this.state.history ?? []).some((h) => h.side === 'sell' && h.mode === mode && h.mint === mint && h.t >= first.startedAt);
+    if (soldSince) return 'a sale of it was already recorded';
+    return null;
+  }
+
+  // ---------------------------------------------------------------- 4e emergency stop
+
+  /** The active emergency stop, or null (a damaged record counts as active). */
+  emergencyStop() {
+    return stopOf(this.state);
+  }
+
+  /**
+   * Turns the emergency stop on (no confirmation: stopping is always safe). Saved onto the disk before
+   * it is reported. If the save fails, the stop still holds here and the save is retried.
+   * Returns { stop, already, saved, error? }.
+   */
+  startEmergencyStop({ source = 'unknown' } = {}) {
+    const existing = this.emergencyStop();
+    if (existing) return { stop: existing, already: true, saved: true };
+    this.state.emergencyStop = { at: this.now(), source: String(source).slice(0, 40) };
+    this.log.warn(`EMERGENCY STOP (${source}): all automatic trading and AI actions are stopped`);
+    const info = { cancelledApprovals: 0 };
+    this.emit('emergency-stop', info); // the AI toolbox cancels its pending approvals
+    try {
+      this.store.saveNow();
+      return { stop: this.state.emergencyStop, already: false, saved: true, cancelledApprovals: info.cancelledApprovals };
+    } catch (e) {
+      this.log.error(`The emergency stop could not be saved to disk (${e.message}); it still holds, and saving is retried`);
+      this.store.save();
+      return { stop: this.state.emergencyStop, already: false, saved: false, error: e.message, cancelledApprovals: info.cancelledApprovals };
+    }
+  }
+
+  /**
+   * 4e: a manual dashboard sale during the stop: a single-use confirmation bound to this stop and this
+   * exact position, valid for 10 minutes (memory only: a restart cancels it). Returns { id, expiresAt }.
+   */
+  createManualConfirm({ mode, mint, openedAt }) {
+    const stop = this.emergencyStop();
+    if (!stop) return null;
+    this.manualConfirms ??= new Map();
+    for (const [k, v] of this.manualConfirms) if (!(this.now() - v.at <= MANUAL_CONFIRM_MS)) this.manualConfirms.delete(k);
+    const id = newOfferId();
+    this.manualConfirms.set(id, { mode, mint, openedAt: Number(openedAt), at: this.now(), stopAt: stop.at });
+    return { id, expiresAt: this.now() + MANUAL_CONFIRM_MS };
+  }
+
+  /** Uses up a manual-sale confirmation. Returns null if it may be used, or why not. */
+  takeManualConfirm(id, { mode, mint, openedAt }) {
+    const stop = this.emergencyStop();
+    const c = this.manualConfirms?.get(String(id ?? ''));
+    if (!c) return 'This sale confirmation is unknown or was already used.';
+    this.manualConfirms.delete(String(id));
+    if (!stop || c.stopAt !== stop.at) return 'This sale confirmation is from another emergency stop.';
+    if (!(this.now() - c.at <= MANUAL_CONFIRM_MS)) return 'This sale confirmation expired (10 minutes).';
+    if (c.mode !== mode || c.mint !== mint || c.openedAt !== Number(openedAt)) return 'This sale confirmation is for another position.';
+    return null;
+  }
+
+  /** What resuming would do: positions held, and those an automatic exit would sell at once. */
+  resumeSummary() {
+    const s = this.settings();
+    const due = [];
+    let held = 0;
+    for (const mode of MODES) {
+      for (const pos of this.positionsList(mode)) {
+        held++;
+        const d = exitDecision(pos, pos.lastValueSol ?? null, s, { trailArm: TRAIL_ARM });
+        if (d) due.push({ mode, mint: pos.mint, symbol: pos.symbol ?? null, kind: d.kind, change: d.change });
+      }
+    }
+    return { held, due, wallets: Object.keys(this.state.wallets ?? {}).length };
+  }
+
+  /** Step 1 of resuming: a single-use offer, bound to this stop, valid for 10 minutes. */
+  offerResume() {
+    const stop = this.emergencyStop();
+    if (!stop) return null;
+    if (stop.damaged) this.state.emergencyStop = { at: 0, source: 'unreadable record' };
+    const offer = { id: newOfferId(), at: this.now() };
+    this.state.emergencyStop.resumeOffer = offer;
+    this.store.save();
+    return { id: offer.id, expiresAt: offer.at + RESUME_OFFER_MS, stopAt: this.state.emergencyStop.at, ...this.resumeSummary() };
+  }
+
+  /**
+   * Step 2: "Yes, resume all automatic trading" with the offer's id. Saved before it takes effect; if
+   * the save fails, the stop stays on. Returns { ok } or { error }.
+   */
+  resumeFromStop(id) {
+    const stop = this.emergencyStop();
+    if (!stop) return { error: 'The emergency stop is not on.' };
+    const offer = stop.resumeOffer;
+    if (!offer || typeof offer !== 'object' || typeof offer.id !== 'string' || String(id ?? '') !== offer.id) return { error: 'This resume button is not the current one (or was already used). The emergency stop is still on.' };
+    if (!(this.now() - offer.at <= RESUME_OFFER_MS)) return { error: 'This resume button expired (10 minutes). The emergency stop is still on.' };
+    const before = { ...stop };
+    delete before.resumeOffer; // the offer is used up either way
+    this.state.emergencyStop = null;
+    try {
+      this.store.saveNow();
+    } catch (e) {
+      this.state.emergencyStop = before;
+      return { error: `I couldn't save to disk (${e.message}), so the emergency stop stays on. Nothing was resumed.` };
+    }
+    this.log.warn('Emergency stop lifted by the owner: automatic trading resumes');
+    return { ok: true };
   }
 
   /** After a failed automatic sell, wait a while before trying again (2 min, 4 min, … up to 30 min). */
@@ -1012,6 +1162,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
   async checkExits() {
     const s = this.settings();
     if ((!s.stopLossPct && !s.takeProfitPct && !s.trailingStopPct && !s.ladderPct) || this.checkingExits) return;
+    if (this.emergencyStop()) return; // 4e: no automatic exit during an emergency stop
     this.checkingExits = true;
     this.lastExitCheckAt = this.now();
     try {
@@ -1020,13 +1171,15 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
           if (this.inFlight.has(`${mode}:${pos.mint}`) || this.sellBackoff(pos)) continue;
           const value = await this.positionValue(pos).catch(() => null);
           if (value == null || !(pos.costSol > 0)) continue;
-          const change = value / pos.costSol - 1;
-          const fromPeak = pos.peakSol > 0 ? value / pos.peakSol - 1 : 0;
-          if (s.stopLossPct && change <= -s.stopLossPct / 100) {
+          // The rule (shared with the emergency stop's resume summary): emergency.js exitDecision.
+          const d = exitDecision(pos, value, s, { trailArm: TRAIL_ARM });
+          if (!d) continue;
+          const { change, fromPeak } = d;
+          if (d.kind === 'stop-loss') {
             await this.sellPosition(mode, pos.mint, 1, `stop-loss hit (${pct(change)})`, { auto: true, kind: 'stop-loss' });
-          } else if (s.takeProfitPct && change >= s.takeProfitPct / 100) {
+          } else if (d.kind === 'take-profit') {
             await this.sellPosition(mode, pos.mint, 1, `take-profit hit (${pct(change)})`, { auto: true, kind: 'take-profit' });
-          } else if (s.ladderPct && !pos.ladderDone && change >= s.ladderPct / 100) {
+          } else if (d.kind === 'ladder') {
             // Take-profit ladder: lock in half the win once, let the rest ride.
             const r = await this.sellPosition(mode, pos.mint, 0.5, `take-profit ladder: sold half at ${pct(change)}`, { auto: true, kind: 'ladder' });
             const left = this.book(mode)[pos.mint];
@@ -1034,7 +1187,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
               left.ladderDone = true;
               this.store.save();
             }
-          } else if (s.trailingStopPct && pos.peakSol >= pos.costSol * TRAIL_ARM && fromPeak <= -s.trailingStopPct / 100) {
+          } else if (d.kind === 'trailing') {
             await this.sellPosition(mode, pos.mint, 1, `trailing stop: fell ${pct(fromPeak)} from its peak (${pct(pos.peakSol / pos.costSol - 1)}); now ${pct(change)}`, { auto: true, kind: 'trailing' });
           }
         }

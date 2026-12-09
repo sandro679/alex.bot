@@ -696,9 +696,11 @@ async function telegramStep() {
     world.say('/resume trader5');
     tgCounts.said++;
   } else {
-    // tap a button under one of the last messages (never: remove wallet, add wallet, settings, live/practice switches)
+    // tap a button under one of the last messages (never: remove wallet, add wallet, settings, live/practice
+    // switches, or the Step 4 emergency stop and its resume buttons: a random 🛑 tap would stop all automatic
+    // trading for the rest of the run, which this test's phases rely on; the stop has its own tests)
     const recent = world.sent.slice(-15).filter((m) => m.markup?.inline_keyboard);
-    const opts = recent.flatMap((m) => m.markup.inline_keyboard.flat().map((b) => ({ m, b }))).filter(({ b }) => b.callback_data && !/^(rm|add|set|live|prac|mode|go)/.test(b.callback_data) && !/live|practice/i.test(b.text));
+    const opts = recent.flatMap((m) => m.markup.inline_keyboard.flat().map((b) => ({ m, b }))).filter(({ b }) => b.callback_data && !/^(rm|add|set|live|prac|mode|go|estop|es[?!-])/.test(b.callback_data) && !/live|practice/i.test(b.text));
     if (!opts.length) return;
     const { m, b } = opts[Math.floor(Math.random() * opts.length)];
     world.tap(b.callback_data, m.id);

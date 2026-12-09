@@ -44,6 +44,7 @@ export function startupFacts({ data, previousMode, unrecognizedMode, settings, c
     positions: { practice: count('practice'), live },
     liveExits: live ? exits : [],
     paused: !!data.paused,
+    emergencyStop: data.emergencyStop != null, // 4e (a damaged record counts as on)
     wallets: Object.keys(data.wallets ?? {}).length,
     createdWallet,
     warnings: [...warnings],
@@ -53,13 +54,13 @@ export function startupFacts({ data, previousMode, unrecognizedMode, settings, c
 
 /** Facts that make a notice important: never held back by the quiet window. */
 export function isImportant(f) {
-  return f.wasLive || !!f.unrecognizedMode || f.warnings.length > 0 || !!f.createdWallet || !!f.hold || !!f.holdEarlier;
+  return f.wasLive || !!f.emergencyStop || !!f.unrecognizedMode || f.warnings.length > 0 || !!f.createdWallet || !!f.hold || !!f.holdEarlier;
 }
 
 /** Two starts with the same key have nothing new to report. */
 export function factsKey(f) {
-  const { mode, wasLive, unrecognizedMode, positions, liveExits, paused, wallets, createdWallet, warnings, hold = null } = f;
-  return JSON.stringify({ mode, wasLive, unrecognizedMode, positions, liveExits, paused, wallets, createdWallet, warnings, hold });
+  const { mode, wasLive, unrecognizedMode, positions, liveExits, paused, wallets, createdWallet, warnings, hold = null, emergencyStop = false } = f;
+  return JSON.stringify({ mode, wasLive, unrecognizedMode, positions, liveExits, paused, wallets, createdWallet, warnings, hold, ...(emergencyStop ? { emergencyStop } : {}) });
 }
 
 /** Merges the facts of an undelivered notice with a newer start's facts: nothing important is lost. */
@@ -105,6 +106,7 @@ export function renderStartupNotice(f, { starts = { count: 1, firstAt: null }, r
   }
   if (f.hold) lines.push(`⛔ <b>Wallet check:</b> ${esc((f.hold.reasons ?? [f.hold.kind]).map(holdText).join('; '))}. Live positions are kept exactly as saved.`);
   else if (f.holdEarlier) lines.push(`⛔ At an earlier start: ${esc(holdText(f.holdEarlier.kind))} (cleared now).`);
+  if (f.emergencyStop) lines.push('🛑 <b>The emergency stop is ON.</b> Nothing automatic runs (no copy buys, automatic exits, retries or AI actions). Manual sales one at a time. Only you can lift it: Status → ▶️ Resume automatic trading…, then confirm.');
   if (f.paused) lines.push('⏸ Buying is paused. /resume to copy buys again.');
   lines.push(`Copying ${f.wallets} wallet${f.wallets === 1 ? '' : 's'}.${f.wallets ? '' : ' Add one with /add ADDRESS name'}`);
   if (f.createdWallet) lines.push(`\n🆕 Created a new bot wallet:\n<code>${esc(f.createdWallet)}</code>\nSee /wallet for how to fund it and open it in Phantom.`);

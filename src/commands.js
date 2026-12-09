@@ -9,6 +9,7 @@ import { teamText } from './team.js';
 import { tripView, vsSummary, vsSentence } from './vs.js';
 import { LIVE_LOCK, SWITCH_REFUSAL, SALE_REFUSAL, liveLocked, useAlertButton, alertButton, safetyStatus, holdText } from './wallet-identity.js';
 import { runSellAll, busyText, describe, label } from './sell-all.js';
+import { STOP_RULES, MANUAL_CONFIRM_MS } from './emergency.js';
 
 const MAX_WALLETS = 25;
 const btn = (text, data) => ({ text, callback_data: data });
@@ -56,10 +57,12 @@ const coinName = (c) => `${c.symbol ? `$${esc(c.symbol)}` : 'a coin'} (<code>${s
 const coinNames = (coins) => coins.map(coinName).join(', ');
 
 // Stage D: what may run again after an interruption, and what only reduces risk.
-const RERUNNABLE = new Set(['pause', 'resume', 'set', 'size', 'rename', 'add', 'remove', 'practice']);
+const RERUNNABLE = new Set(['pause', 'resume', 'set', 'size', 'rename', 'add', 'remove', 'practice', 'stop']);
+const STOP_NOT_LIFTED = '🛑 The emergency stop is on. /resume and ▶️ Resume buys don\'t lift it: tap ▶️ Resume automatic trading… and confirm (two taps).';
+const MANUAL_SALE_NOTE = '🛑 <i>The emergency stop is on. This is a manual sale of this one position; the button works once, within 10 minutes.</i>';
 const SAFETY = { pause: 'paused', practice: 'mode' }; // re-applied after an interruption even when old
 const FRESH_MS = 120_000; // typed commands older than this, sent while the bot was off, are not run
-const TAP_LABELS = { 'pause:1': '⏸ Pause buys', 'pause:0': '▶️ Resume buys', 'mode:p': '🧪 Back to practice', 'live!': '✅ Yes, use real money' };
+const TAP_LABELS = { estop: '🛑 Emergency stop', 'pause:1': '⏸ Pause buys', 'pause:0': '▶️ Resume buys', 'mode:p': '🧪 Back to practice', 'live!': '✅ Yes, use real money' };
 
 /** 'view' if the command only shows something, otherwise 'action'. type: 'typed' | 'tap'. */
 export function riskOf(type, cmd, args = []) {
@@ -159,6 +162,8 @@ export class Commands {
       sell: this.sell,
       pause: this.pause,
       resume: this.resume,
+      stop: this.emergencyStopCmd,
+      estop: (a) => this.emergencyStopCmd(a, 'Telegram button'), // the 🛑 button, when it arrived while the bot was off
       rename: this.rename,
       check: this.check,
       set: this.set,
@@ -211,6 +216,7 @@ export class Commands {
             break;
           }
           const id = this.createConfirm({ mode: MODE_OF[m], coins: [coinOf(pos)], where });
+          if (t.emergencyStop()) await this.reply(MANUAL_SALE_NOTE);
           await buttons(inline([[btn(`✅ Yes, sell ${pos.symbol ? `$${pos.symbol}` : 'it'} (opened ${this.openedLabel(pos)})`.slice(0, 64), `sc!:${id}`), btn('✖ No', `sc-:${id}`)]]));
           break;
         }
@@ -228,6 +234,11 @@ export class Commands {
           }
           if (!Array.isArray(c.coins) || c.coins.some((x) => x.openedAt == null)) {
             await this.reply("This sell button is from before an update and isn't tied to one position, so I didn't sell anything. Open 📊 Positions to sell.");
+            break;
+          }
+          const why = this.stopRefusesConfirm(c);
+          if (why) {
+            await this.reply(`🛑 ${why} I didn't sell anything.`);
             break;
           }
           c.usedAt = t.now(); // saved together with the coin addresses, before any sale begins
@@ -329,7 +340,33 @@ export class Commands {
         }
         case 'pause':
           t.setPaused(rest[0] === '1');
+          if (rest[0] === '0' && t.emergencyStop()) await this.reply(STOP_NOT_LIFTED);
           await edit(this.statusView());
+          break;
+        case 'estop':
+          // 4e: one tap, no confirmation (stopping is always safe).
+          await this.emergencyStopCmd([], 'Telegram button');
+          break;
+        case 'es?': {
+          // 4e resume, step 1: what resuming would do, and a single-use "Yes" valid for 10 minutes.
+          const offer = t.offerResume();
+          if (!offer) {
+            await this.reply('The emergency stop is not on.');
+            break;
+          }
+          await this.reply(this.resumeOfferText(offer), inline([[btn('✖ Keep the stop on', 'es-')], [btn('✅ Yes, resume all automatic trading', `es!:${offer.id}`)]]));
+          break;
+        }
+        case 'es!': {
+          // 4e resume, step 2: only this offer's button, once, within 10 minutes.
+          await buttons(null);
+          const r = t.resumeFromStop(rest[0]);
+          await this.reply(r.ok ? '▶️ <b>Emergency stop lifted.</b> Copy buys, automatic exits and AI actions work again.' : `🛑 ${esc(r.error)}`);
+          break;
+        }
+        case 'es-':
+          await buttons(null);
+          await this.reply('🛑 OK, the emergency stop stays on.');
           break;
         case 'mode':
           if (rest[0] === 'p' && t.mode !== 'practice') await this.practice();
@@ -411,7 +448,7 @@ export class Commands {
         ``,
         `🌙 Every evening I send a short summary of the day. Get it any time with /today.`,
         ``,
-        `<i>Typed commands still work too: /add ADDRESS name, /remove name, /sell 1, /sell all, /set buy 0.1, /size NAME 0.2, /rename OLD NEW, /check ADDRESS, /resume NAME, /today, /wallet, /live, /practice</i>`,
+        `<i>Typed commands still work too: /add ADDRESS name, /remove name, /sell 1, /sell all, /set buy 0.1, /size NAME 0.2, /rename OLD NEW, /check ADDRESS, /resume NAME, /today, /wallet, /live, /practice, /stop (emergency stop)</i>`,
       ].join('\n'),
       markup: MAIN_KEYBOARD,
     };
@@ -424,6 +461,7 @@ export class Commands {
     const lines = [
       `<b>Status</b> · Alex Bot ${VERSION}`,
       `Mode: ${modeLabel(t.mode)}`,
+      ...(t.emergencyStop() ? [`🛑 <b>EMERGENCY STOP is on</b> (since ${this.clockLabel(t.emergencyStop().at)}): nothing automatic runs; manual sales one at a time.`] : []),
       `Copying buys: ${t.state.paused ? '⏸ paused (sells still copied)' : '▶️ yes'}`,
       `Live feed: ${this.stream.isOpen() ? '🟢 connected' : '🔴 reconnecting…'}`,
       `Wallets copied: ${Object.keys(t.state.wallets).length}`,
@@ -442,7 +480,7 @@ export class Commands {
       text: lines.join('\n'),
       markup: inline([
         [t.state.paused ? btn('▶️ Resume buys', 'pause:0') : btn('⏸ Pause buys', 'pause:1'), t.mode === 'live' ? btn('🧪 Back to practice', 'mode:p') : btn('💰 Go live…', 'live?')],
-        [btn('🔄 Refresh', 'v:st')],
+        [t.emergencyStop() ? btn('▶️ Resume automatic trading…', 'es?') : btn('🛑 Emergency stop', 'estop'), btn('🔄 Refresh', 'v:st')],
       ]),
     };
   }
@@ -709,6 +747,8 @@ export class Commands {
     }
     if (arg) {
       const byAddress = list.find((p) => p.mint === args[0]);
+      // 4e: during an emergency stop even /sell ADDRESS asks first (a new single-use confirmation).
+      if (byAddress && this.trader.emergencyStop()) return this.askToSell(mode, coinOf(byAddress), 'the coin you named by its address');
       if (byAddress) return this.sellCoins(mode, [coinOf(byAddress)], 'you sold it with /sell');
       const matches = list.filter((p) => p.symbol?.toLowerCase() === arg.replace(/^\$/, ''));
       if (matches.length === 1) return this.askToSell(mode, coinOf(matches[0]), `the open ${mode} coin called ${esc(args[0])}`);
@@ -725,7 +765,7 @@ export class Commands {
   askToSell(mode, coin, where) {
     const id = this.createConfirm({ mode, coins: [coin], where: 'n' });
     return this.reply(
-      `Sell ${coinName(coin)}${coin.openedAt != null ? ` (opened ${this.openedLabel(coin)})` : ''}?\nThat's ${where}.${mode === 'live' ? '\n💰 <b>Live mode: real money.</b>' : ''}`,
+      `Sell ${coinName(coin)}${coin.openedAt != null ? ` (opened ${this.openedLabel(coin)})` : ''}?\nThat's ${where}.${mode === 'live' ? '\n💰 <b>Live mode: real money.</b>' : ''}${this.trader.emergencyStop() ? `\n${MANUAL_SALE_NOTE}` : ''}`,
       inline([[btn(`✅ Yes, sell ${coin.symbol ? `$${coin.symbol}` : 'it'}`.slice(0, 60), `sc!:${id}`), btn('✖ No', `sc-:${id}`)]]),
     );
   }
@@ -806,7 +846,9 @@ export class Commands {
       // to the AI sent while the bot was off, within about 2 s before it started listening, is
       // answered like a message sent while it was running. (Money commands don't use this: below.)
       it.whileOff = it.type === 'tap' || it.at == null || it.at < startedAt - 2000;
-      if (it.type === 'tap') it.decision = { action: 'skip', reason: 'tap' };
+      // 4e: an emergency stop sent or tapped while the bot was off is applied whatever its age (it only lowers risk).
+      if ((it.type === 'typed' && it.cmd === 'stop') || (it.type === 'tap' && it.cmd === 'estop')) it.decision = { action: 'run', reason: 'stop' };
+      else if (it.type === 'tap') it.decision = { action: 'skip', reason: 'tap' };
       else if (it.interrupted) {
         it.decision = !RERUNNABLE.has(it.cmd) ? { action: 'skip', reason: 'interrupted' } : SAFETY[it.cmd] || it.fresh ? { action: 'run', reason: 'rerun' } : { action: 'skip', reason: 'old-interrupted' };
       } else if (it.ai && it.whileOff) it.decision = { action: 'skip', reason: 'ai' };
@@ -951,7 +993,7 @@ export class Commands {
     return this.reply(`🔒 ${SALE_REFUSAL}`);
   }
 
-  createConfirm({ mode, coins, all = false, where = 'n' }) {
+  createConfirm({ mode, coins, all = false, where = 'n', by = 'you' }) {
     const list = this.confirms();
     const now = this.trader.now();
     const keep = Object.entries(list)
@@ -959,7 +1001,7 @@ export class Commands {
       .sort((a, b) => a[1].at - b[1].at)
       .slice(-(CONFIRM_KEEP_MAX - 1));
     const id = randomBytes(6).toString('base64url');
-    this.logData().confirms = Object.fromEntries([...keep, [id, { mode, coins, ...(all ? { all: true } : {}), where, at: now }]]);
+    this.logData().confirms = Object.fromEntries([...keep, [id, { mode, coins, ...(all ? { all: true } : {}), where, at: now, ...(by === 'ai' ? { by: 'ai' } : {}) }]]);
     this.trader.store.save();
     return id;
   }
@@ -977,6 +1019,11 @@ export class Commands {
    */
   async sellCoins(mode, coins, reason, { all = false, scope = 'bound' } = {}) {
     const t = this.trader;
+    // 4e: during an emergency stop a manual sale is one position, with its own confirmation.
+    if (t.emergencyStop() && (all || coins.length !== 1)) {
+      await this.reply("🛑 The emergency stop is on: sell positions one at a time (each with its own confirmation). I didn't sell anything.");
+      return { refused: true, stopped: true };
+    }
     if (liveLocked(mode)) {
       await this.refuseLiveSale(coins.map((c) => c.mint), 'telegram');
       return { refused: true, locked: true };
@@ -1101,7 +1148,51 @@ export class Commands {
       return this.reply(`▶️ Copying <b>${esc(t.walletName(addr))}</b>'s buys again.`);
     }
     t.setPaused(false);
+    if (t.emergencyStop()) await this.reply(STOP_NOT_LIFTED);
     await this.show(this.statusView());
+  }
+
+  /** 4e: /stop and the 🛑 button. One tap, no confirmation. */
+  async emergencyStopCmd(args = [], source = 'Telegram') {
+    const t = this.trader;
+    const r = t.startEmergencyStop({ source });
+    await this.reply(this.stopNoticeText(r, r.cancelledApprovals ?? 0), inline([[btn('▶️ Resume automatic trading…', 'es?')], [btn('📊 Positions', 'v:pos')]]));
+  }
+
+  stopNoticeText(r, cancelled = 0) {
+    const t = this.trader;
+    const sum = t.resumeSummary();
+    const lines = [r.already ? `🛑 <b>The emergency stop is already on</b> (since ${this.clockLabel(r.stop.at)}).` : '🛑 <b>EMERGENCY STOP is on.</b>', esc(STOP_RULES)];
+    lines.push(`Positions held: ${sum.held}.`);
+    if (sum.due.length) lines.push(`⚠️ Already past an automatic exit (by the last known price): ${sum.due.map((d) => `${esc(d.symbol ? `$${d.symbol}` : short(d.mint))} (${d.kind}, ${pct(d.change)})`).join(', ')}. Nothing is sold while the stop is on.`);
+    if (cancelled) lines.push(`${cancelled} AI approval${cancelled === 1 ? '' : 's'} waiting for your tap ${cancelled === 1 ? 'was' : 'were'} cancelled.`);
+    if (r.saved === false) lines.push(`⚠️ I couldn't save the stop to disk (${esc(r.error ?? 'error')}). It holds now, and I keep trying to save it.`);
+    lines.push('It stays on after a restart. Only you can lift it: tap ▶️ Resume automatic trading… and then confirm.');
+    return lines.join('\n');
+  }
+
+  resumeOfferText(offer) {
+    const lines = ['▶️ <b>Resume all automatic trading?</b>', `Positions held: ${offer.held}. Wallets copied: ${offer.wallets}. Copy buys start again.`];
+    if (offer.due.length) lines.push(`⚠️ <b>These would be sold right away</b> by an automatic exit (by the last known price): ${offer.due.map((d) => `${esc(d.symbol ? `$${d.symbol}` : short(d.mint))} (${d.kind}, ${pct(d.change)})`).join(', ')}.`);
+    else lines.push('No position is past an automatic exit by the last known price.');
+    lines.push('<i>This button works once, for 10 minutes.</i>');
+    return lines.join('\n');
+  }
+
+  clockLabel(ms) {
+    const t = this.trader;
+    return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: t.timezone }).format(ms);
+  }
+
+  /** 4e: why a "Yes, sell" confirmation can't be used during the stop, or null (no stop, or it may). */
+  stopRefusesConfirm(c) {
+    const stop = this.trader.emergencyStop();
+    if (!stop) return null;
+    if (c.by === 'ai') return 'The emergency stop is on, and this sell button was prepared by the AI.';
+    if (!(c.at >= stop.at)) return 'This sell button is from before the emergency stop. Open 📊 Positions and confirm the sale again.';
+    if (c.all || c.coins.length !== 1) return 'The emergency stop is on: sell positions one at a time.';
+    if (!(this.trader.now() - c.at <= MANUAL_CONFIRM_MS)) return 'This sell button expired (10 minutes during the emergency stop). Confirm the sale again.';
+    return null;
   }
 
   /** /check ADDRESS: the wallet report card (grade A–F with the reasons). */
@@ -1205,7 +1296,7 @@ export class Commands {
       }
       const coins = a.kind === 'sell_all' ? this.trader.positionsList(a.mode).map(coinOf) : [coinOf(this.trader.book(a.mode)[a.mint] ?? { mint: a.mint })];
       if (!coins.length) continue;
-      const id = this.createConfirm({ mode: a.mode, coins, all: a.kind === 'sell_all', where: 'n' });
+      const id = this.createConfirm({ mode: a.mode, coins, all: a.kind === 'sell_all', where: 'n', by: 'ai' });
       rows.push([btn(`✅ ${a.label}`.slice(0, 60), `sc!:${id}`)]);
       notes.push(`<i>"${esc(a.label)}" sells exactly: ${coinNames(coins)}.</i>`);
     }

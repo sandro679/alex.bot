@@ -879,3 +879,47 @@ nothing here can switch to live mode, sign or touch keys.
   the gate now also checks the URL parser's own path); two `finish` requests at once both wrote `.env`
   and started the bot (now closed at once while finishing); a helper locked while Telegram answered
   could still clear the owner (now checked first). Final verdict: safe to commit.
+
+## Step 4 completion: 4e emergency stop + 4a check before a sale retry (approved 9 Dec)
+
+Design: `claude/step4-emergency-stop-design.md` (with Alex's decision: manual sells stay possible).
+
+- **4e emergency stop** (`src/emergency.js`, `src/trader.js`, `src/commands.js`, `src/dashboard.js`,
+  `src/ui/app.js`, `src/policy.js`, `src/assistant-tools.js`, `src/sell-all.js`, `src/startup.js`):
+  - **On:** `/stop` or the 🛑 button (Telegram status, the dashboard header). One tap, no confirmation.
+    Saved onto the disk (forced) before it is reported; if that save fails, the stop still holds and the
+    save is retried. A damaged stop record counts as on.
+  - **Blocked:** copy buys (also a buy being prepared when the stop starts), automatic exits (stop-loss,
+    take-profit, ladder, trailing), copied sells, missed-sell checks, automatic retries, every AI change
+    and AI-prepared sale (also at an approval tap); pending AI approvals are cancelled; sell buttons
+    from before the stop, AI-made ones and "Sell all" are refused; a running "Sell all" ends (the rest is
+    not sold).
+  - **Allowed:** manual sales, one position at a time, each with a new confirmation made during the stop
+    (Telegram: single use, 10 minutes; dashboard: the page's confirmation names this stop); a failed
+    manual sale is not retried. Viewing, prices for display, recovery.
+  - **Positions** are kept exactly as they are. The notice lists any position already past an exit.
+  - **Restart:** the stop holds; the startup notice says so (never held back by the quiet window). A
+    `/stop` (or the 🛑 tap) that arrived while the bot was off is applied whatever its age.
+  - **Resume:** only the owner, in two steps: the offer (positions held, those an automatic exit would
+    sell at once) and its own "Yes, resume all automatic trading" (single use, 10 minutes, bound to the
+    current offer); the dashboard also needs a ticked "I understand". Saved before it takes effect; if
+    the save fails the stop stays on. `/resume`, ▶️ Resume buys, the AI, a restart or an old button
+    don't lift it. The AI has no stop or resume tool.
+  - `checkExits` now uses the same exit rule as the resume summary (`exitDecision`), unchanged.
+- **4a:** before retrying a failed sale, the position is read again: no retry if it closed, was bought
+  again, its amount changed or a sale of it was recorded since; the owner is told why.
+- **Tests:** `test/emergency-stop.test.js` (19) and `test/emergency-stop-app.test.js` (11): every
+  boundary above, persistence, damaged records, save failures, the two-step resume, the page (source).
+  Mutation checks: 20/20 caught (each guard removed → a test fails). The toolbox's exact surface test is
+  unchanged (the stop reaches it through a trader event, not a new method).
+- **Independent review, fixed before commit (each with a test):** a stop that started during the wait
+  before a retry no longer lets the retry run (H1); during the stop `/sell ADDRESS` asks first instead of
+  selling at once (H2); a manual dashboard sale during the stop needs a server-side confirmation that is
+  single-use, bound to this stop and position, and valid 10 minutes (M1, `/api/sell/confirm`); a 🛑 tap
+  that arrived while the bot was off is applied at the start; AI buttons on the page are disabled during
+  the stop; the team view shows the exit checker as stopped; an automatic sale refused by the stop is
+  reported to you once. **Long test:** the 20-minute test's simulated user no longer taps the 🛑 and
+  resume buttons at random (a random stop ended all automatic trading for the rest of the run, which its
+  phases rely on; the stop has its own tests). **Known limit (not changed):** restoring an older backup through R3 recovery
+  (only after state.json was damaged) restores that backup's stop state; the restored bot still waits
+  for your review before any trading.
