@@ -3,7 +3,7 @@
 // right = the bot's "desk" (positions, wallets, settings, money).
 
 import { newRequestId, saveEntry, loadEntry, clearEntry, decide, TEXT as SELL_TEXT, MODES as SELL_MODES } from './sell-status.js';
-import { CHAT_MAX, addToChat, loadChat, chatShown } from './chat-log.js';
+import { CHAT_MAX, addToChat, loadChat, chatShown, capSkipLines } from './chat-log.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -220,6 +220,7 @@ let busy = false;
 // L21: the page keeps only the newest CHAT_MAX entries (see chat-log.js). chatSeq counts every entry
 // ever added: the redraw check uses it, because a full list's length no longer changes.
 let chat = loadChat(store.get('alexbot.chat.v2', []));
+capSkipLines(chat); // only the newest 50 skipped-buy lines are shown (display only)
 let chatSeq = 0;
 let lastSeen = store.get('alexbot.lastSeen.v2', 0);
 let lastSkipSeen = store.get('alexbot.lastSkip.v1', 0);
@@ -1992,7 +1993,9 @@ async function refresh() {
     if (!lastSkipSeen) lastSkipSeen = newestSkip || 1;
     const freshSkips = skips.filter((x) => x.t > lastSkipSeen).sort((a, b) => a.t - b.t);
     if (freshSkips.length) {
-      for (const k of freshSkips) chatSeq += addToChat(chat, { t: Date.now(), type: 'event', text: `⏭ Skipped ${walletName(k.source) ?? fmt.short(k.source)}'s buy of ${tokenLabel(k)}: ${k.reason}` });
+      for (const k of freshSkips) chatSeq += addToChat(chat, { t: Date.now(), type: 'event', skip: true, text: `⏭ Skipped ${walletName(k.source) ?? fmt.short(k.source)}'s buy of ${tokenLabel(k)}: ${k.reason}` });
+      // Display only: the chat keeps the newest 50 of these lines; the bot's records and counts are untouched.
+      if (capSkipLines(chat)) chatSeq++;
       lastSkipSeen = newestSkip;
       save();
     }

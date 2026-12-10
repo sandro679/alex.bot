@@ -653,6 +653,7 @@ export class CopyTrader extends EventEmitter {
    */
   recordSkip(mode, owner, ev, signature, reason, kind) {
     this.state.stats[mode].skipped = (this.state.stats[mode].skipped ?? 0) + 1;
+    this.countSkipToday(mode, reason);
     this.walletScore(mode, owner).skipped++;
     this.state.skips.push({ t: this.now(), mode, mint: ev.mint, symbol: null, source: owner, reason, kind, traderSig: signature ?? null });
     if (this.state.skips.length > 100) this.state.skips.splice(0, this.state.skips.length - 100);
@@ -665,6 +666,7 @@ export class CopyTrader extends EventEmitter {
     this.log.info(`Skipped ${this.walletName(owner)}'s buy of ${ev.mint}: ${reason}`);
     const info = await Promise.race([this.rpc.getTokenInfo(ev.mint).catch(() => null), sleep(1200).then(() => null)]);
     this.state.stats[mode].skipped = (this.state.stats[mode].skipped ?? 0) + 1;
+    this.countSkipToday(mode, reason);
     this.walletScore(mode, owner).skipped++;
     this.state.skips.push({ t: this.now(), mode, mint: ev.mint, symbol: info?.symbol ?? null, source: owner, reason, traderSig: signature, ...extra });
     if (this.state.skips.length > 100) this.state.skips.splice(0, this.state.skips.length - 100);
@@ -1311,7 +1313,6 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
   todayReport(mode = this.mode) {
     const today = this.today();
     const trades = this.state.history.filter((h) => h.mode === mode && this.dayOf(h.t) === today);
-    const skips = (this.state.skips ?? []).filter((k) => k.mode === mode && this.dayOf(k.t) === today);
     const sells = trades.filter((h) => h.side === 'sell');
     const byWallet = {};
     for (const h of sells) {
@@ -1320,11 +1321,9 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
       w.sells++;
     }
     const ranked = Object.values(byWallet).sort((a, b) => b.pnlSol - a.pnlSol);
-    const skipReasons = {};
-    for (const k of skips) {
-      const why = /scam filter/.test(k.reason) ? 'scam filter' : /higher than what they paid/.test(k.reason) ? 'price ran away' : 'other';
-      skipReasons[why] = (skipReasons[why] ?? 0) + 1;
-    }
+    // Today's skips come from the day's own counter, not from the skip list: that list keeps only the
+    // newest 100 entries, so on a busy day it would cut the total short (fixed 10 Dec).
+    const { count: skipped, reasons: skipReasons } = this.skipsToday(mode);
     return {
       mode,
       date: today,
@@ -1332,8 +1331,8 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
       sells: sells.length,
       closedPnlSol: sells.reduce((s, h) => s + (h.pnlSol ?? 0), 0),
       winners: sells.filter((h) => (h.pnlSol ?? 0) > 0).length,
-      skipped: skips.length,
-      skipReasons,
+      skipped,
+      skipReasons: { ...skipReasons },
       spentSol: this.daily().spent[mode],
       open: this.positionsList(mode).length,
       lossLimitHit: (this.settings().dailyLossLimitSol ?? 0) > 0 && -this.daily().pnl[mode] >= this.settings().dailyLossLimitSol - 1e-9,
@@ -1381,6 +1380,45 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
     await this.notifyOnce('summary', this.todayText());
   }
 
+  /** The group a skip is counted in for the evening summary. */
+  static skipGroup(reason) {
+    return /scam filter/.test(reason ?? '') ? 'scam filter' : /higher than what they paid/.test(reason ?? '') ? 'price ran away' : 'other';
+  }
+
+  /**
+   * Today's skip count per mode, kept in the day's record (reset with the day). When it is missing (a
+   * new day, a day saved before this counter existed) or damaged, it starts from today's entries in the
+   * skip list, as the summary counted before; from then on every recorded skip adds one.
+   */
+  skipsToday(mode) {
+    const d = this.daily();
+    if (!d.skipped || typeof d.skipped !== 'object' || Array.isArray(d.skipped)) d.skipped = {};
+    const e = d.skipped[mode];
+    const count = (n) => Number.isInteger(n) && n >= 0;
+    const valid = e && typeof e === 'object' && count(e.count) && e.reasons && typeof e.reasons === 'object' && !Array.isArray(e.reasons) && Object.values(e.reasons).every(count);
+    if (!valid) {
+      const today = this.today();
+      const reasons = {};
+      let n = 0;
+      for (const k of this.state.skips ?? []) {
+        if (k?.mode !== mode || this.dayOf(k.t) !== today) continue;
+        n++;
+        const g = CopyTrader.skipGroup(k.reason);
+        reasons[g] = (reasons[g] ?? 0) + 1;
+      }
+      d.skipped[mode] = { count: n, reasons };
+    }
+    return d.skipped[mode];
+  }
+
+  /** Adds one skip to today's count (called with every skip record, before the record is added). */
+  countSkipToday(mode, reason) {
+    const s = this.skipsToday(mode);
+    s.count++;
+    const g = CopyTrader.skipGroup(reason);
+    s.reasons[g] = (s.reasons[g] ?? 0) + 1;
+  }
+
   daily() {
     const d = this.state.daily;
     const today = this.today();
@@ -1390,6 +1428,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
       d.spent = { practice: 0, live: 0 };
       d.pnl = { practice: 0, live: 0 };
       d.notified = {};
+      delete d.skipped; // today's skip counts start from today's entries in the skip list (normally none)
     }
     d.pnl ??= { practice: 0, live: 0 }; // older saved state
     return d;

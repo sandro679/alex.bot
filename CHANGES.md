@@ -1023,3 +1023,23 @@ Only `test/long/grand47.mjs` and `test/long/README.md` change; no bot code.
   position (blind once the history held 300 entries), let random dashboard sales run, watched any
   open position, waited only 30 s for the stop-loss sale and could leave the stop on after an error.
 - The accounting recognises the stop's refusals ("Emergency stop: not copying buys", "dropped the buy").
+
+## Skip lines in the app chat capped at 50; exact skip total in the summary (approved 10 Dec)
+
+- **App chat (display only):** the chat keeps at most the newest 50 "⏭ Skipped …" lines (also when it
+  loads the copy kept in browser storage); older skip lines leave the page, every other chat entry
+  stays, and the 150-entry chat limit is unchanged. New skip lines carry a `skip` flag; lines stored
+  before are recognised by their text. The bot's skip records, counts, `/status`, the Results screen
+  and Telegram are untouched.
+- **Exact total:** today's skips are counted in the day's record (`daily.skipped`, per mode, with the
+  summary's groups) every time a skip is recorded, instead of being counted from the skip list, which
+  keeps only its newest 100 entries. So the evening summary, `/today`, the AI's results and the Guard
+  card give the exact number on a day with more than 100 skips. A day saved before this counter
+  existed, or a damaged counter, starts from the day's entries in the list (as before), then counts on.
+  At the change of day the counter starts again from the new day's entries in the list (normally
+  none), so skips recorded before the day's first count are not lost.
+- **Independent review:** nothing significant. Hardened after it: a damaged counter (an array, or
+  non-numeric reason counts) is rebuilt instead of kept; the restart test goes through a real save
+  and load.
+- **Tests:** new `test/skip-display.test.js` (12). The existing summary test (`trader.test.js`, which
+  adds skips straight to the list) passes unchanged. Mutation checks 12/12.
