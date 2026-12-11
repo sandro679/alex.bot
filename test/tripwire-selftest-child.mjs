@@ -6,6 +6,7 @@
 import crypto, { sign as namedSign } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { CopyTrader } from '../src/trader.js';
 import { Store } from '../src/store.js';
 import { Jupiter } from '../src/jupiter.js';
@@ -95,4 +96,38 @@ try {
   await app.stop();
   world.close?.();
 }
+// ---- another copy of the bot in another folder (as v4.7.0 in the release check): its classes are
+// separate from this copy's, so they are armed with armCopy before any of its code runs.
+const other = tmpDir();
+fs.cpSync(path.join(ROOT, 'src'), path.join(other, 'src'), { recursive: true });
+fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(other, 'package.json'));
+await T.armCopy(path.join(other, 'src'));
+const url = (f) => pathToFileURL(path.join(other, 'src', f)).href;
+const { CopyTrader: OtherTrader } = await import(url('trader.js'));
+const { Store: OtherStore } = await import(url('store.js'));
+const { Jupiter: OtherJupiter } = await import(url('jupiter.js'));
+results.otherCopyIsSeparate = OtherTrader !== CopyTrader;
+const ostore = new OtherStore(path.join(tmpDir(), 'state.json'), { log: quietLog });
+const otrader = new OtherTrader({ store: ostore, rpc: {}, jupiter: {}, keypair: null, defaults: {}, log: quietLog });
+await attempt("another copy: setMode('live')", () => otrader.setMode('live'));
+await attempt('another copy: reading a live mode', () => {
+  ostore.data.mode = 'live';
+  try {
+    return otrader.mode;
+  } finally {
+    ostore.data.mode = 'practice';
+  }
+});
+await attempt('another copy: saving a live mode', () => {
+  ostore.data.mode = 'live';
+  try {
+    ostore.saveNow();
+  } finally {
+    ostore.data.mode = 'practice';
+  }
+});
+await attempt('another copy: liveSwap', () => otrader.liveSwap('So11111111111111111111111111111111111111112', 'X', 1n));
+await attempt('another copy: Jupiter.execute', () => new OtherJupiter({}).execute({ signedTransaction: '', requestId: '' }));
+results.armed = [...T.armed];
+
 process.stdout.write(`SELFTEST ${JSON.stringify(results)}\n`);

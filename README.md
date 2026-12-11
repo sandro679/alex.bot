@@ -37,9 +37,22 @@ Alex Bot watches wallets you pick, including Fomo traders. When one of them **bu
 - **Optional, start with Windows:** press **Windows + R**, type `shell:startup`, press Enter, and copy the Alex Bot desktop icon into the folder that opens.
 
 ### Updating to a new version
-1. Click **Quit**.
-2. Copy your `.env`, `bot-wallet.json` and the `data` folder from the old bot folder into the new one.
-3. Double-click **Start Alex Bot** in the new folder.
+1. Click **Quit** in the old version and make sure its black window is closed. On a server, stop
+   **and** disable the old service (`sudo systemctl stop alex-bot` and `sudo systemctl disable alex-bot`),
+   or it starts again by itself.
+2. Extract the new version into a **new folder**, not over the old one.
+3. **Copy** (don't move) your `.env`, `bot-wallet.json` and the `data` folder from the old bot folder
+   into the new one. The old folder stays exactly as it was.
+4. Double-click **Start Alex Bot** in the new folder. It starts in practice mode.
+
+**Never run two versions at the same time,** and never two copies with the same bot wallet or the same
+Telegram bot, on any computer. v4.7.0 doesn't know v4.8.0's "one copy at a time" check.
+
+**Going back from v4.8.0 to v4.7.0:** click **Quit** in v4.8.0 first. The v4.7.0 folder still has its
+data from the day you upgraded. To keep what happened in v4.8.0, copy the v4.8.0 `data` folder over
+the one in the v4.7.0 folder before you start v4.7.0. v4.7.0 reads it (tested: copied wallets, coins,
+sales and settings are kept) and ignores what it doesn't know (`data\ti`, the command log). **v4.7.0
+has no safety lock:** keep it in practice mode.
 
 ---
 
@@ -96,6 +109,26 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 - **Every copy shows its speed:** for example "0.9s after them, price +3.1%". That's how far behind the trader you were, and how much more you paid.
 
 ---
+
+## New in v4.8: Trader Intelligence (practice only)
+
+- **🏆 Traders page:** a 30-day leaderboard of the wallets you copy, a **weekly report** (weeks start
+  Monday 00:00 Tbilisi time), the **practice portfolio** (all copied wallets together: realized, still
+  held, net, drawdown, how concentrated it is) and **alerts** when a trader gets worse (rank drop,
+  drawdown, win rate, too fast to copy, costs, inactive, coins without a price, the bot not watching).
+- **⬇ Excel:** one workbook with seven sheets (Leaderboard, Weekly Results, Trade History, Risk
+  Analysis, Fees & Slippage, Portfolio Overview, Alerts). A copy is kept in `data\ti\exports`.
+- **Telegram:** a weekly summary on Monday and alerts as they happen (at most 10 an hour).
+- **Two kinds of results, never added together:** *observed* = the trader's own trades on chain;
+  *simulated* = the bot's practice copies of that trader. A figure without a price says
+  "unavailable", never 0.
+- **Information only:** rankings and alerts never change buy sizes, copied wallets, pauses or the mode,
+  and never enable live trading.
+- **Report cards count coins still held:** realized, still held and net, with the trader's network fees
+  and tips; a trader who is down overall can't get an A from the coins they sold.
+- **Safety, since v4.7:** live trading is locked; Telegram commands can't run twice after a crash;
+  damaged saved data stops the bot safely and can be restored from the dashboard; one copy at a time
+  per data folder and bot wallet; the scam filter fails closed; an emergency stop.
 
 ## New in v4.7: bot vs trader, honest report cards, renaming
 
@@ -171,7 +204,7 @@ Like Grok Bot's team of agents, Alex Bot has **9 workers that run at the same ti
 
 ## Going live (real money)
 
-**Not available in this development version:** the safety lock (below) refuses live mode, so these steps don't switch to real money. Don't fund the bot wallet for now.
+**Not available in v4.8.0:** the safety lock (below) refuses live mode, so these steps don't switch to real money. Don't fund the bot wallet for now.
 
 1. Watch practice mode for 1–2 weeks. Is the profit positive?
 2. **Fund the bot wallet:** in the app, go to **Money** → **Copy address**, and send a small amount of SOL there from Phantom or an exchange.
@@ -180,7 +213,7 @@ Like Grok Bot's team of agents, Alex Bot has **9 workers that run at the same ti
 
 To stop using real money, click **🧪 Back to practice** or **⏸ Pause**.
 
-**Safety lock (this development version):** live trading is locked until the sale-safety update.
+**Safety lock (v4.8.0):** live trading is locked.
 The bot does not buy or sell with real money, and live mode stays off ("Live mode stays off while the
 safety lock is active. Nothing was changed."). Live coins you already hold are **watched**: when a
 copied sell, the missed-sell check, your stop-loss, take-profit, trailing stop or ladder would sell one,
@@ -248,6 +281,7 @@ Start Alex Bot.bat   double-click to start
 .env                 your keys and settings (secret)
 bot-wallet.json      the bot's wallet (secret!)
 data/                memory: wallets, positions, results
+data/ti/             Trader Intelligence: its trade record, weekly reports, alerts, Excel copies
 src/                 the code (app.js starts everything; ui/ is the app screen; ai.js is the chat brain)
 ```
 

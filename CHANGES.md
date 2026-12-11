@@ -1,7 +1,32 @@
-# Changes since v4.7.0
+# Alex Bot v4.8.0: changes since v4.7.0
 
-Development record. Every entry is practice-mode and fake-service work. Nothing here enables live
-trading or changes the trading strategy, signing, wallet or execution code.
+## v4.8.0 in short (practice-only release)
+
+- **Practice only.** The safety lock keeps live trading off; there is no way to switch it on in this
+  version. No real money is bought or sold.
+- **Trader Intelligence (new):** 🏆 Traders page with a 30-day leaderboard, weekly reports (Monday
+  00:00 Tbilisi), the practice portfolio, deterioration alerts and a seven-sheet Excel export; a weekly
+  summary and alerts in Telegram. Information only: it never changes buy sizes, copied wallets, pauses
+  or the mode. Observed (the trader's own trades) and simulated (the bot's practice copies) are never
+  added together; a figure without a price is "unavailable", never 0.
+- **Report cards** count coins still held (realized / still held / net) with fees and tips.
+- **Reliability and safety since v4.7.0:** Telegram commands can't run twice after a crash (command
+  log); restart safety (always back to practice, startup report); damaged saved data stops safely and
+  can be restored; one copy at a time per data folder and bot wallet; a check for other programs
+  writing `state.json`; the scam filter fails closed; an emergency stop; skip records.
+- **Upgrading:** quit v4.7.0 (on a server: `systemctl stop` **and** `disable` its service), extract
+  v4.8.0 into a new folder, copy `.env`, `bot-wallet.json` and `data` into it, start it. **Never run
+  v4.7.0 and v4.8.0 at the same time** against the same data folder, and never two copies with the same
+  bot wallet or Telegram bot on any computer. Going back to v4.7.0 works on v4.8.0's data (tested); see
+  the README.
+- **Moved to v4.9.0:** the R4 sale-safety decision functions; the copy-gap alert; changing alert
+  thresholds in Settings; corrections to past weekly reports; drawdown dates and liquidity risk in the
+  Excel export; the older network-guard gaps listed under Step 5.
+
+## Development record
+
+Every entry is practice-mode and fake-service work. Nothing here enables live trading or changes the
+trading strategy, signing, wallet or execution code.
 
 ## Telegram command safety (R1–R3), before Step 1
 
@@ -1069,3 +1094,56 @@ Only `test/long/grand47.mjs` and `test/long/README.md` change; no bot code.
   `lookup` returning an outside address aren't covered. No test or bot code uses these on key files or
   outside addresses today.
 - Not changed: the guard's rules, the tripwire, the bot, the security tests.
+
+## Step 5 follow-up: G2/G13 read both test reporters (Windows, Node 26)
+
+- The two guard-runner tests looked for Node 22's TAP summary ("# pass 1"); Node 26 prints "ℹ pass 1".
+  They now accept either. Tests only.
+
+## Step 3: report cards count coins still held
+
+- `src/accounting.js` (shared with Trader Intelligence): average cost per coin with the wallet's own
+  network fee and Jito tips; realized, unrealized and net kept apart; gross figures and cost drag;
+  finished trades (sold down to 3% dust); sells without a buy and unknown amounts left out and counted.
+- `check_wallet` values coins still held with a sell quote (at most 8, quotes only); no quote =
+  "unavailable", never 0, and net is marked incomplete. Grade caps: down overall while up on sold coins
+  → at most C; any unavailable coin → at most B (20% or more → C); confidence medium → B, low → C.
+- Tests: accounting (8), report card and check_wallet (7).
+
+## Trader Intelligence (A–D): rankings, weekly reports, risk, alerts, Excel
+
+Information only, practice data only. `src/ti/` imports only its own files, `accounting.js`,
+`parse.js` and Node built-ins (checked by a test); it writes only under `data/ti/` and never changes
+`state.json`, buy sizes, copied wallets, pauses or the mode.
+
+- **A, ledger and leaderboard:** an append-only monthly ledger (trader swaps, practice copies,
+  "watching" beats every 2 minutes, 90 days kept); observed vs simulated metrics, risk figures, coverage;
+  a 30-day leaderboard (30/25/15/20/10 weights with caps, provisional and not-ranked reasons); one rank
+  record per local day. The trader reports swaps through `emitSafe`: a Trader Intelligence failure can
+  never break a copy. Dashboard: 🏆 Traders page.
+- **B, weekly reports:** `data/ti/weeks/YYYY-Www.json` after Monday 00:00 Tbilisi, written once with a
+  checksum, never rewritten (a damaged one is copied aside). Late weeks (bot off at the cut-off) have no
+  prices or frozen ranks; incomplete weeks are labelled. Telegram summary (top 5, bottom 3, no buttons).
+- **C, Excel:** a built-ins-only .xlsx writer (text is never a formula; text starting with = + - @ gets
+  an apostrophe; SOL to 9 decimals); seven sheets; `data/ti/exports/`, the last 12 kept.
+- **D, alerts and portfolio:** eight rules (rank drop, drawdown, win rate, copyability, cost drag,
+  inactive, unpriced, data gap) with default thresholds shown read-only; each fires once and clears past
+  a margin; at most one per trader and rule a day and 10 an hour to Telegram; provisional traders raise
+  none. The practice portfolio over all copied wallets: realized, still held, net, drawdown, worst day,
+  concentration, overlap, contribution, and correlation of weekly results from 6 weeks.
+- **Load:** recording a trade does no disk work during the copy (written on the next turn); the ledger
+  reads only what was appended; long ledgers yield between traders (worst case measured: 66 MB, longest
+  pause about 0.5 s).
+- Tests: ti-core T1–T14, ti-service TS1–TS8, ti-weekly TW1–TW6, ti-export TX1–TX3, ti-alerts TA1–TA6 and
+  TP1–TP3.
+
+## Release check: fresh install and upgrade v4.7.0 → v4.8.0 → back
+
+- `test/long/release-check.mjs` (not part of `npm test`): `--fresh-install` installs the package from
+  scratch through the setup screen and copies a practice buy; then v4.7.0 (from the tag, in the temp
+  folder) and v4.8.0 take turns on one data folder: v4.7.0 → v4.8.0 → v4.7.0 → v4.8.0, checking that
+  copied wallets, coins, sales, buy size and practice mode are kept, each version copies new trades,
+  nothing is copied or run twice, and Trader Intelligence records under `data/ti`.
+- The no-live tripwire can now arm another copy of the bot (`armCopy`): v4.7.0's own trader, store and
+  Jupiter classes get the same tripwires before any of its code runs (v4.7.0 has no safety lock). The
+  tripwire self-test covers the five routes on another copy.

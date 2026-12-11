@@ -49,7 +49,15 @@ test('tripwire: every route into live mode, signing or execution is caught and r
       'WebCrypto subtle.sign',
       'wallet.js signTransaction',
       "the app's trader setMode('live')",
+      // another copy of the bot (the release check runs v4.7.0 from another folder), armed with armCopy
+      "another copy: setMode('live')",
+      'another copy: reading a live mode',
+      'another copy: saving a live mode',
+      'another copy: liveSwap',
+      'another copy: Jupiter.execute',
     ];
+    assert.equal(res.otherCopyIsSeparate, true, 'the other copy has its own classes');
+    assert.equal(res.armed?.length, 1, 'the armed copy is recorded');
     for (const name of routes) {
       assert.ok(res[name], `route not tried: ${name}`);
       assert.ok(res[name].hits >= 1, `not caught: ${name} (${JSON.stringify(res[name])})`);

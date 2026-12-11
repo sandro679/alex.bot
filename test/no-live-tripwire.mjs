@@ -13,6 +13,8 @@
 // live mode (Store.saveNow), CopyTrader.liveSwap (the only way the bot signs and sends), the real
 // Jupiter execute, the fake Jupiter execute in test helpers, and every signing call Node offers
 // (crypto.sign, crypto.createSign / Sign#sign, WebCrypto subtle.sign).
+// Another copy of the bot in another folder (the release check runs v4.7.0 that way) gets the same
+// class tripwires through state.armCopy(itsSrcFolder), before any of its code runs.
 //
 // Tests that need a live code path use recording stand-ins attached to their own objects
 // (trader.liveSwap = recorder). The three signTransaction unit tests use withSignStandIn(), which
@@ -21,6 +23,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import module from 'node:module';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { CopyTrader } from '../src/trader.js';
 import { Store } from '../src/store.js';
 import { Jupiter } from '../src/jupiter.js';
@@ -73,32 +77,43 @@ if (!globalThis[KEY]) {
     }
   });
 
-  // ---- live mode
-  const realSetMode = CopyTrader.prototype.setMode;
-  CopyTrader.prototype.setMode = function setMode(mode) {
-    if (mode === 'live') throw state.hit("CopyTrader.setMode('live')");
-    return realSetMode.call(this, mode);
-  };
-  Object.defineProperty(CopyTrader.prototype, 'mode', {
-    configurable: true,
-    get() {
-      const m = this.state.mode;
-      if (m === 'live') throw state.hit('the trader read a live mode (state.mode is "live")');
-      return m;
-    },
-  });
-  const realSaveNow = Store.prototype.saveNow;
-  Store.prototype.saveNow = function saveNow(...args) {
-    if (this.data?.mode === 'live') throw state.hit('saving state with mode "live"');
-    return realSaveNow.apply(this, args);
-  };
+  // ---- live mode and execution, on a copy's classes. This copy's own are armed below; another copy of
+  // the bot in another folder (the release check runs v4.7.0 that way) has separate classes and is armed
+  // with state.armCopy(itsSrcFolder) before any of its code runs.
+  state.armed = new Set();
+  state.armClasses = ({ CopyTrader, Store, Jupiter }) => {
+    const realSetMode = CopyTrader.prototype.setMode;
+    CopyTrader.prototype.setMode = function setMode(mode) {
+      if (mode === 'live') throw state.hit("CopyTrader.setMode('live')");
+      return realSetMode.call(this, mode);
+    };
+    Object.defineProperty(CopyTrader.prototype, 'mode', {
+      configurable: true,
+      get() {
+        const m = this.state.mode;
+        if (m === 'live') throw state.hit('the trader read a live mode (state.mode is "live")');
+        return m;
+      },
+    });
+    const realSaveNow = Store.prototype.saveNow;
+    Store.prototype.saveNow = function saveNow(...args) {
+      if (this.data?.mode === 'live') throw state.hit('saving state with mode "live"');
+      return realSaveNow.apply(this, args);
+    };
 
-  // ---- execution
-  CopyTrader.prototype.liveSwap = async function liveSwap() {
-    throw state.hit('the real CopyTrader.liveSwap (signing and sending a trade)');
+    CopyTrader.prototype.liveSwap = async function liveSwap() {
+      throw state.hit('the real CopyTrader.liveSwap (signing and sending a trade)');
+    };
+    Jupiter.prototype.execute = async function execute() {
+      throw state.hit('the real Jupiter execute');
+    };
   };
-  Jupiter.prototype.execute = async function execute() {
-    throw state.hit('the real Jupiter execute');
+  state.armClasses({ CopyTrader, Store, Jupiter });
+  state.armCopy = async (srcDir) => {
+    const load = (f) => import(pathToFileURL(path.join(srcDir, f)).href);
+    const [{ CopyTrader: C }, { Store: S }, { Jupiter: J }] = await Promise.all([load('trader.js'), load('store.js'), load('jupiter.js')]);
+    state.armClasses({ CopyTrader: C, Store: S, Jupiter: J });
+    state.armed.add(path.resolve(srcDir));
   };
 
   // ---- signing: every signing entry point Node offers

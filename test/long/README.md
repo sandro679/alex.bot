@@ -148,3 +148,19 @@ tripwire recorded anything. A failing seed can be
 run again with the same script. `npm test` runs 10 scenarios (`test/random-crash.test.js`), plus a
 fixed scenario that must break rules 1 and 2 when the bot runs without its command log. That proves
 the checks can fail.
+
+# Release check (`release-check.mjs`, v4.8.0)
+
+A fresh practice install of this copy and the upgrade test v4.7.0 → v4.8.0 → v4.7.0 → v4.8.0 on one
+data folder, against the fake services, under the tripwire and the network guard (v4.7.0's classes
+are armed with `armCopy` before any of its code runs). About a minute.
+
+```
+git archive --format=tar --prefix=v470/ v4.7.0 | tar -x -C <temp folder>
+node test/run.mjs --script test/long/release-check.mjs --v470 <temp folder>/v470 [--fresh-install]
+```
+
+The v4.7.0 copy must be inside the temp folder (never the installed one). `--fresh-install` needs this
+copy to be a fresh extract of the package inside the temp folder: the setup writes `.env`,
+`bot-wallet.json` and `data\` into it. Prints a `CHECK ok:` line per check and a `DONE` line; exits 1
+on the first failed check.
