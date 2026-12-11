@@ -65,6 +65,7 @@ test('TS1: a copied trader\'s swap and the bot\'s practice copy are recorded in 
   await s.trader.addWallet(W, 'w1');
   await s.trader.processTx(buyTx(W, M), 'sigbuy', [W], Date.now());
   assert.ok(s.trader.book('practice')[M], 'the practice copy happened as before');
+  await new Promise((r) => setImmediate(r)); // rows are written once the copy path yields (TS8)
   const { rows } = new Ledger(s.dir).read();
   const swap = rows.find((r) => r.k === 'swap');
   assert.equal(swap.w, W);
@@ -79,6 +80,7 @@ test('TS1: a copied trader\'s swap and the bot\'s practice copy are recorded in 
   // relayed (someone else paid): no fee for the trader
   const M2 = randomAddress();
   await s.trader.processTx(buyTx(W, M2, randomAddress()), 'sigrelay', [W], Date.now());
+  await new Promise((r) => setImmediate(r));
   assert.equal(new Ledger(s.dir).read().rows.find((r) => r.sig === 'sigrelay').fee, 0);
 });
 
@@ -215,4 +217,16 @@ test('TS7: the leaderboard row says "unavailable" (never 0), labels the simulate
   assert.equal(by.Status, 'provisional, unpriced');
   assert.equal(rankMove(null), 'new');
   assert.equal(rankMove(0), '=');
+});
+
+test('TS8: recording does no disk work in the copy path: the ledger write waits until the copy path yields', async () => {
+  const s = setup();
+  const W = randomAddress();
+  const M = randomAddress();
+  s.ti.recordSwap({ owner: W, signature: 'sigx', tx: buyTx(W, M), events: [{ side: 'buy', mint: M, amount: 1000n, sizeSol: 1 }], tradeAt: Date.now(), receivedAt: Date.now() });
+  s.ti.recordBot({ mode: 'practice', source: W, side: 'buy', mint: M, sol: 0.1, gapPct: 1, lagSec: 2, t: Date.now() });
+  assert.equal(fs.existsSync(s.dir), false, 'nothing written while the copy is running');
+  await new Promise((r) => setImmediate(r));
+  const { rows } = new Ledger(s.dir).read();
+  assert.deepEqual(rows.map((r) => r.k), ['swap', 'bot'], 'written in order once the copy path yields');
 });

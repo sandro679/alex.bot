@@ -46,6 +46,7 @@ export class TraderIntel {
     this.last = null;
     this.timers = [];
     this.refreshing = null;
+    this.pending = []; // rows recorded during a copy, written once the copy path yields
   }
 
   // ------------------------------------------------------------ recording (never throws)
@@ -56,7 +57,7 @@ export class TraderIntel {
       const costs = txCosts(tx, owner);
       const t = Number.isFinite(tradeAt) ? tradeAt : Number.isFinite(receivedAt) ? receivedAt : this.now();
       events.forEach((ev, i) => {
-        this.ledger.append({ k: 'swap', t, w: owner, sig: signature, side: ev.side, mint: ev.mint, amt: ev.amount, sol: ev.sizeSol ?? null, fee: i ? 0 : costs.fee, tip: i ? 0 : costs.tip });
+        this.queue({ k: 'swap', t, w: owner, sig: signature, side: ev.side, mint: ev.mint, amt: ev.amount, sol: ev.sizeSol ?? null, fee: i ? 0 : costs.fee, tip: i ? 0 : costs.tip });
       });
     } catch (e) {
       this.log.warn?.(`Trader Intelligence: could not record a swap (${e.message})`);
@@ -70,10 +71,22 @@ export class TraderIntel {
       const row = { k: 'bot', t: Number.isFinite(e.t) ? e.t : this.now(), w: e.source, side: e.side, mint: e.mint, sol: e.sol };
       if (e.side === 'sell') row.pnl = e.pnlSol;
       else Object.assign(row, { gap: e.gapPct ?? null, lag: e.lagSec ?? null });
-      this.ledger.append(row);
+      this.queue(row);
     } catch (err) {
       this.log.warn?.(`Trader Intelligence: could not record a practice trade (${err.message})`);
     }
+  }
+
+  /** Rows wait here and are written in order on the next turn: no disk work inside the copy path. */
+  queue(row) {
+    this.pending.push(row);
+    if (this.pending.length === 1) setImmediate(() => this.flush());
+  }
+
+  flush() {
+    const rows = this.pending;
+    this.pending = [];
+    for (const r of rows) this.ledger.append(r); // never throws
   }
 
   /** "The bot was watching": written every 2 minutes while the live feed is connected. */
@@ -99,6 +112,7 @@ export class TraderIntel {
   stop() {
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    this.flush(); // nothing recorded is lost at shutdown
   }
 
   // ------------------------------------------------------------ reading
@@ -168,9 +182,15 @@ export class TraderIntel {
     const out = [];
     const all = [...this.getTraders()].sort((a, b) => String(a.wallet).localeCompare(String(b.wallet)));
     // The largest held coins across all traders get the quotes first.
-    const held = all.flatMap((t) => openHoldings(rows, t.wallet, to).map((h) => ({ ...h, wallet: t.wallet }))).sort((a, b) => b.costSol - a.costSol);
+    const held = [];
+    for (const t of all) {
+      await yieldTurn();
+      for (const h of openHoldings(rows, t.wallet, to)) held.push({ ...h, wallet: t.wallet });
+    }
+    held.sort((a, b) => b.costSol - a.costSol);
     const quotes = priced ? await this.valueHoldings(held) : new Map(); // not priced: unavailable, never today's price
     for (const t of all) {
+      await yieldTurn(); // long ledgers: let copying run between traders
       const trackingStart = Math.max(firstBeat, Number.isFinite(t.addedAt) ? t.addedAt : 0);
       const started = trackingStart >= from; // nothing was held before watching began
       const u = startRec?.u?.[t.wallet];
@@ -364,6 +384,7 @@ export class TraderIntel {
     const names = new Map(this.getTraders().map((t) => [t.wallet, t.name ?? null]));
     const measures = [];
     for (const t of this.lastTraders ?? []) {
+      await yieldTurn();
       if (t.risk.provisional || !(t.coverage >= 0.8)) continue; // too little data: no alerts
       const w = t.wallet;
       const was = lastWeek?.traders?.find((x) => x.wallet === w)?.rank;
@@ -430,6 +451,8 @@ export class TraderIntel {
     return { weeks, week: r?.snap ?? null, corrupt: !!r?.corrupt, note: NOTE };
   }
 }
+
+const yieldTurn = () => new Promise((r) => setImmediate(r));
 
 /** The last 7 days' cost drag against the median of the daily cost drag over 30 days (null: too little data). */
 function costDragRatio(rows, w, now, tz) {

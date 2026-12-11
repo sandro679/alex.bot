@@ -229,3 +229,25 @@ test('T13: books keep each sale with its time (windowed realized results)', () =
   close(a.sales[1].resultSol, -0.25);
   assert.deepEqual(a.buyList.map((b) => [b.t, b.costSol]), [[1, 1]]);
 });
+
+test('T14: the ledger reads only what was appended since the last read; a half-written last line waits; a file that shrinks is read again', () => {
+  const dir = path.join(tmpDir(), 'ti');
+  const L = new Ledger(dir);
+  const t0 = Date.parse('2026-12-10T00:00:00Z');
+  L.append({ k: 'beat', t: t0 });
+  assert.equal(L.read().rows.length, 1);
+  const f = path.join(dir, 'ledger-2026-12.jsonl');
+  fs.appendFileSync(f, `${JSON.stringify({ k: 'beat', t: t0 + 1 })}\n{"k":"beat","t":`);
+  const mid = L.read();
+  assert.deepEqual(mid.rows.map((r) => r.t), [t0, t0 + 1]);
+  assert.equal(mid.bad, 0, 'a line still being written is not counted as unreadable');
+  fs.appendFileSync(f, `${t0 + 2}}\nnot json\n`);
+  const after = L.read();
+  assert.deepEqual(after.rows.map((r) => r.t), [t0, t0 + 1, t0 + 2]);
+  assert.equal(after.bad, 1);
+  assert.equal(L.read().bad, 1, 'a bad line is counted once per read, not again per read');
+  fs.writeFileSync(f, `${JSON.stringify({ k: 'beat', t: t0 + 9 })}\n`);
+  assert.deepEqual(L.read().rows.map((r) => r.t), [t0 + 9], 'replaced by a shorter file: read again from the start');
+  fs.rmSync(f);
+  assert.deepEqual(L.read().rows, []);
+});

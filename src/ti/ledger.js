@@ -24,6 +24,7 @@ export class Ledger {
     this.maxFileBytes = maxFileBytes;
     this.log = log;
     this.dropped = 0; // rows not written (size cap or a disk error)
+    this.cache = new Map(); // file -> { size read so far, rows, bad }
   }
 
   file(t) {
@@ -64,37 +65,65 @@ export class Ledger {
     }
   }
 
-  /** Rows with from ≤ t ≤ to, oldest first; `bad` counts lines that could not be read. */
+  /**
+   * One month file's rows, parsing only what was appended since the last call (the files are
+   * append-only). A last line without its newline is still being written: it waits for the next call.
+   * A file that got shorter was replaced: it is read again from the start.
+   */
+  parsed(f) {
+    const full = path.join(this.dir, f);
+    const size = fs.statSync(full).size;
+    let c = this.cache.get(f);
+    if (!c || size < c.size) c = { size: 0, rows: [], bad: 0 };
+    if (size > c.size) {
+      const buf = Buffer.alloc(size - c.size);
+      const fd = fs.openSync(full, 'r');
+      try {
+        fs.readSync(fd, buf, 0, buf.length, c.size);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const last = buf.lastIndexOf(10);
+      if (last >= 0) {
+        for (const line of buf.toString('utf8', 0, last).split('\n')) {
+          if (!line.trim()) continue;
+          let r;
+          try {
+            r = JSON.parse(line);
+          } catch {
+            c.bad++;
+            continue;
+          }
+          if (!r || typeof r !== 'object' || typeof r.k !== 'string' || !Number.isFinite(r.t)) c.bad++;
+          else c.rows.push(r);
+        }
+        c.size += last + 1;
+      }
+    }
+    this.cache.set(f, c);
+    return c;
+  }
+
+  /** Rows with from ≤ t ≤ to, oldest first; `bad` counts lines that could not be read. Rows are shared: read-only. */
   read(from = 0, to = Infinity) {
     const rows = [];
     let bad = 0;
     const lo = Number.isFinite(from) ? month(Math.max(0, from)) : '0000-00';
     const hi = Number.isFinite(to) ? month(to) : '9999-99';
-    for (const f of this.files()) {
+    const files = this.files();
+    for (const k of this.cache.keys()) if (!files.includes(k)) this.cache.delete(k); // pruned or removed
+    for (const f of files) {
       const [, y, m] = FILE_RE.exec(f);
       if (`${y}-${m}` < lo || `${y}-${m}` > hi) continue;
-      let text;
+      let c;
       try {
-        text = fs.readFileSync(path.join(this.dir, f), 'utf8');
+        c = this.parsed(f);
       } catch {
         bad++;
         continue;
       }
-      for (const line of text.split('\n')) {
-        if (!line.trim()) continue;
-        let r;
-        try {
-          r = JSON.parse(line);
-        } catch {
-          bad++;
-          continue;
-        }
-        if (!r || typeof r !== 'object' || typeof r.k !== 'string' || !Number.isFinite(r.t)) {
-          bad++;
-          continue;
-        }
-        if (r.t >= from && r.t <= to) rows.push(r);
-      }
+      bad += c.bad;
+      for (const r of c.rows) if (r.t >= from && r.t <= to) rows.push(r);
     }
     rows.sort((a, b) => a.t - b.t);
     return { rows, bad };

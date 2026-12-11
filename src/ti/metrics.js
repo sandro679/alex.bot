@@ -23,8 +23,19 @@ export function quantile(xs, q) {
   return v[Math.min(v.length - 1, Math.ceil(q * v.length) - 1)];
 }
 
+const indexes = new WeakMap(); // rows -> Map(wallet -> that wallet's rows), built once per read
+function rowsOf(rows, wallet) {
+  let idx = indexes.get(rows);
+  if (!idx) {
+    idx = new Map();
+    for (const r of rows) (idx.get(r.w) ?? idx.set(r.w, []).get(r.w)).push(r);
+    indexes.set(rows, idx);
+  }
+  return idx.get(wallet) ?? [];
+}
+
 const swapsOf = (rows, wallet, to) =>
-  rows.filter((r) => r.k === 'swap' && r.w === wallet && r.t <= to).map((r) => ({ t: r.t, side: r.side, mint: r.mint, amount: r.amt, sol: r.sol, fee: r.fee, tip: r.tip }));
+  rowsOf(rows, wallet).filter((r) => r.k === 'swap' && r.t <= to).map((r) => ({ t: r.t, side: r.side, mint: r.mint, amount: r.amt, sol: r.sol, fee: r.fee, tip: r.tip }));
 
 /** The trader's coins still held at `to` (bought while watched): what to ask a sell quote for. */
 export function openHoldings(rows, wallet, to = Infinity) {
@@ -106,7 +117,7 @@ export function traderMetrics({ wallet, rows, from, to, quotes = new Map(), bot 
   };
 
   // ---- simulated (the bot's practice copies of this trader)
-  const botRows = rows.filter((r) => r.k === 'bot' && r.w === wallet && inWindow(r.t));
+  const botRows = rowsOf(rows, wallet).filter((r) => r.k === 'bot' && inWindow(r.t));
   const botBuys = botRows.filter((r) => r.side === 'buy');
   const botSells = botRows.filter((r) => r.side === 'sell' && finite(r.pnl));
   const positions = bot?.positions ?? [];

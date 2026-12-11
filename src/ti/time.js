@@ -27,8 +27,24 @@ function fromLocal(localAsUtc, tz) {
   return t;
 }
 
+const SLOT = 15 * 60_000; // every time zone's midnight falls on a 15-minute UTC boundary
+const dayKeys = new Map(); // tz -> Map(slot -> date), so a long ledger doesn't format every row
+
 /** "2026-12-21": the local date. */
 export function dayKey(ms, tz = 'Asia/Tbilisi') {
+  let m = dayKeys.get(tz);
+  if (!m) dayKeys.set(tz, (m = new Map()));
+  const slot = Math.floor(ms / SLOT);
+  let k = m.get(slot);
+  if (k === undefined) {
+    if (m.size > 100_000) m.clear();
+    k = localDate(slot * SLOT, tz);
+    m.set(slot, k);
+  }
+  return k;
+}
+
+function localDate(ms, tz) {
   const p = parts(ms, tz);
   return `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`;
 }
