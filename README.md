@@ -173,7 +173,7 @@ Alex Bot opens like a trading terminal:
 - **Start-up screen:** the glowing robot shows what it switched on (live feed, phone app, scam guard, auto exit, AI).
 - **Top bar:** tabs (Overview · Chat · Wallets · Settings), the live/practice light, how long it has been running, and your bot wallet. On a narrow window it wraps into rows; the ☰ button opens the menu.
 - **Coin ticker:** the coins you hold and recently closed, with their profit.
-- **Overview:** your profit (or equity in live mode) with a profit line, copied / win rate / best trade / max drawdown, the **wallet radar** (each wallet you copy as a blip, closer to the middle when it traded recently), the **agent cards** (Watcher, Guard, Copier, Exit checker, Watchdog), **positions**, **profit by coin** tiles and a live **copy log**.
+- **Overview:** your profit (or equity in live mode) with a profit line (point at it for the closed profit and time of a trade; **1h / 24h / 7d / All**, or drag across it to zoom in; double-click or **Reset zoom** to see all of it), copied / win rate / best trade / max drawdown, the **wallet radar** (each wallet you copy as a blip, closer to the middle when it traded recently), the **agent cards** (Watcher, Guard, Copier, Exit checker, Watchdog), **positions**, **profit by coin** tiles and a live **copy log**.
 - **Chat:** talk to the AI, see trade cards and set things up, as before.
 
 Every number is real: it comes from your own trades (practice or live). Nothing is made up to look good.

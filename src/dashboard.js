@@ -29,6 +29,7 @@ const STATIC = {
   '/money.js': ['money.js', 'text/javascript; charset=utf-8'],
   '/ti-view.js': ['ti-view.js', 'text/javascript; charset=utf-8'],
   '/drafts.js': ['drafts.js', 'text/javascript; charset=utf-8'],
+  '/profit-chart.js': ['profit-chart.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/icon.svg': ['icon.svg', 'image/svg+xml'],
   '/icon-192.png': ['icon-192.png', 'image/png'],

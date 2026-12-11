@@ -7,6 +7,7 @@ import { CHAT_MAX, addToChat, loadChat, chatShown, capSkipLines } from './chat-l
 import { moneyLine, moneyAction } from './money.js';
 import { createDrafts } from './drafts.js';
 import { LEADER_COLUMNS, leaderRow, WEEK_COLUMNS, weekRow, portfolioTable, sol as tiSol } from './ti-view.js';
+import { RANGES, chartModel, pointAt, zoomFromDrag, timeLabel, xOf, yOf } from './profit-chart.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -1457,35 +1458,93 @@ function bigMoney(x, sol) {
   return h('span', { class: 'big' }, `${x < 0 ? '−' : ''}$${Math.floor(a).toLocaleString('en-US')}`, h('small', {}, (a % 1).toFixed(2).slice(1)));
 }
 
-function chartMarkup(curve) {
-  const W = 600;
-  const H = 150;
-  let pts = curve.length ? curve.slice() : [{ t: Date.now() - 3600e3, v: 0 }];
-  const last = pts[pts.length - 1];
-  if (pts.length < 2 || Date.now() - last.t > 60e3) pts.push({ t: Date.now(), v: last.v });
-  const t0 = pts[0].t;
-  const t1 = pts[pts.length - 1].t;
-  const vs = pts.map((p) => p.v);
-  let lo = Math.min(0, ...vs);
-  let hi = Math.max(0, ...vs);
-  if (hi - lo < 1e-9) {
-    hi += 0.01;
-    lo -= 0.01;
-  }
-  const pad = (hi - lo) * 0.14;
-  lo -= pad;
-  hi += pad;
-  const X = (t) => (((t - t0) / Math.max(1, t1 - t0)) * W).toFixed(1);
-  const Y = (v) => (H - ((v - lo) / (hi - lo)) * H).toFixed(1);
-  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${X(p.t)},${Y(p.v)}`).join(' ');
-  const area = `${line} L${W},${H} L0,${H} Z`;
-  const up = last.v >= 0;
-  return {
-    svg: `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="eqfill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffc83d" stop-opacity="0.4"/><stop offset="1" stop-color="#ffc83d" stop-opacity="0"/></linearGradient></defs><line class="zero" x1="0" x2="${W}" y1="${Y(0)}" y2="${Y(0)}"/><path class="area" d="${area}" fill="url(#eqfill)"/><path class="line" d="${line}"/></svg>`,
-    endTop: (Number(Y(pts[pts.length - 1].v)) / H) * 100,
-    from: t0,
-    to: t1,
+function chartMarkup(m) {
+  const line = m.pts.map((p, i) => `${i ? 'L' : 'M'}${xOf(m, p.t).toFixed(1)},${yOf(m, p.v).toFixed(1)}`).join(' ');
+  const area = `${line} L${m.W},${m.H} L0,${m.H} Z`;
+  const zero = yOf(m, 0).toFixed(1);
+  return `<svg viewBox="0 0 ${m.W} ${m.H}" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="eqfill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffc83d" stop-opacity="0.4"/><stop offset="1" stop-color="#ffc83d" stop-opacity="0"/></linearGradient></defs><line class="zero" x1="0" x2="${m.W}" y1="${zero}" y2="${zero}"/><path class="area" d="${area}" fill="url(#eqfill)"/><path class="line" d="${line}"/></svg>`;
+}
+
+// The time shown on the profit line: '1h' | '24h' | '7d' | 'All', or a dragged { from, to }.
+let chartRange = 'All';
+function setChartRange(r) {
+  chartRange = r;
+  renderEquity();
+}
+
+/** Pointing at the line shows the nearest closed trade; dragging across it zooms in; double-click shows all. */
+function chartHover(model) {
+  const dot = h('i', { class: 'hover-dot' });
+  const tip = h('div', { class: 'chart-tip' });
+  const band = h('div', { class: 'sel-band', hidden: true });
+  const hit = h('div', { class: 'chart-hit', title: 'Point at the line to see the closed profit. Drag across it to zoom in; double-click to see all of it.' }, band, dot, tip);
+  const span = model.t1 - model.t0;
+  const clamp = (f) => Math.min(1, Math.max(0, f));
+  const fx = (e) => {
+    const r = hit.getBoundingClientRect();
+    return r.width ? (e.clientX - r.left) / r.width : 0;
   };
+  let start = null;
+  const show = (f) => {
+    const p = pointAt(model, f);
+    dot.style.left = `${(p.fx * 100).toFixed(2)}%`;
+    dot.style.top = `${(p.fy * 100).toFixed(2)}%`;
+    tip.replaceChildren(h('b', { class: fmt.cls(p.v) }, `${fmt.signed(p.v)} SOL`), h('span', {}, timeLabel(p.t, span)));
+    tip.style.left = `${(Math.min(0.86, Math.max(0.14, p.fx)) * 100).toFixed(2)}%`;
+    hit.classList.add('on');
+  };
+  hit.addEventListener('pointerdown', (e) => {
+    start = fx(e);
+    hit.setPointerCapture?.(e.pointerId);
+    show(start);
+  });
+  hit.addEventListener('pointermove', (e) => {
+    const f = fx(e);
+    show(f);
+    if (start == null) return;
+    const [a, b] = [clamp(start), clamp(f)].sort((x, y) => x - y);
+    band.style.left = `${(a * 100).toFixed(2)}%`;
+    band.style.width = `${((b - a) * 100).toFixed(2)}%`;
+    band.hidden = b - a < 0.02;
+  });
+  hit.addEventListener('pointerup', (e) => {
+    const zoom = start == null ? null : zoomFromDrag(model, start, fx(e));
+    start = null;
+    band.hidden = true;
+    if (zoom) setChartRange(zoom);
+  });
+  hit.addEventListener('pointercancel', () => {
+    start = null;
+    band.hidden = true;
+    hit.classList.remove('on');
+  });
+  hit.addEventListener('pointerleave', (e) => {
+    if (start == null && e.pointerType !== 'touch') hit.classList.remove('on');
+  });
+  hit.addEventListener('dblclick', () => setChartRange('All'));
+  return hit;
+}
+
+function renderProfitLine(d) {
+  once('eq-chart', JSON.stringify([S.mode, d.curve, chartRange, minute()]), () => {
+    const model = chartModel(d.curve, { range: chartRange });
+    const span = model.t1 - model.t0;
+    const last = model.pts[model.pts.length - 1];
+    const zoomed = typeof chartRange === 'object';
+    const ranges = h(
+      'div',
+      { class: 'range', role: 'group', 'aria-label': 'Time shown on the profit line' },
+      RANGES.map(([k]) => h('button', { type: 'button', class: chartRange === k ? 'on' : '', 'aria-pressed': chartRange === k ? 'true' : 'false', onclick: () => setChartRange(k) }, k)),
+      zoomed ? h('button', { type: 'button', class: 'reset', onclick: () => setChartRange('All') }, 'Reset zoom') : null,
+    );
+    fill(
+      $('#eq-chart'),
+      svgEl(chartMarkup(model), 'chart'),
+      h('i', { class: 'end-dot', style: `top:calc((100% - 18px) * ${(yOf(model, last.v) / model.H).toFixed(3)})` }),
+      chartHover(model),
+      h('div', { class: 'axis' }, h('span', {}, timeLabel(model.t0, span)), d.curve.length < 2 ? h('span', {}, 'the line grows with every closed trade') : ranges, h('span', {}, timeLabel(model.t1, span))),
+    );
+  });
 }
 
 const ring = (frac, cls) => svgEl(`<svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="14" class="bg"/><circle cx="18" cy="18" r="14" class="fg" stroke-dasharray="${(Math.max(0, Math.min(1, frac)) * 88).toFixed(1)} 88" transform="rotate(-90 18 18)"/></svg>`, `ring ${cls}`);
@@ -1507,6 +1566,7 @@ function renderEquity() {
   const equitySol = (S.wallet.balanceSol ?? 0) + openVal;
   const bigSol = live ? equitySol : total;
   const closed = st.wins + st.losses;
+  renderProfitLine(d);
   once('eq', JSON.stringify([S.mode, bigSol, d.realizedSol, openPnl, open.length, st, S.solPriceUsd, S.today, minute()]), () => {
     fill(
       $('#eq-top'),
@@ -1524,13 +1584,6 @@ function renderEquity() {
         ),
       ),
       h('div', { class: 'eq-right' }, h('span', { class: `mode-pill ${S.mode}` }, live ? 'Live' : 'Practice'), todayChip()),
-    );
-    const c = chartMarkup(d.curve);
-    fill(
-      $('#eq-chart'),
-      svgEl(c.svg, 'chart'),
-      h('i', { class: 'end-dot', style: `top:calc((100% - 18px) * ${(c.endTop / 100).toFixed(3)})` }),
-      h('div', { class: 'axis' }, h('span', {}, hhmm(c.from)), h('span', {}, d.curve.length < 2 ? 'the line grows with every closed trade' : 'closed profit, SOL'), h('span', {}, hhmm(c.to))),
     );
     const winPct = closed ? st.wins / closed : null;
     const stat = (icon, k, v, sub, vcls = '') => h('div', { class: 'eq-stat' }, icon, h('div', {}, h('div', { class: 'k' }, k), h('div', { class: `v ${vcls}` }, v), h('div', { class: 'faint' }, sub)));

@@ -242,7 +242,21 @@ body.dash #me-row, body.dash .roster { display: none; }
 .chart stop:first-child { stop-opacity: 0.2; }
 .chart line.zero { stroke: rgba(255, 255, 255, 0.14); stroke-dasharray: 3 5; vector-effect: non-scaling-stroke; }
 .end-dot { position: absolute; right: -4px; width: 9px; height: 9px; border-radius: 50%; background: #fff; transform: translateY(-50%); box-shadow: 0 0 0 4px rgba(231, 211, 164, 0.28); }
-.axis { display: flex; justify-content: space-between; font: 12px var(--num); color: var(--faint); }
+.axis { display: flex; justify-content: space-between; align-items: center; height: 18px; font: 12px var(--num); color: var(--faint); }
+.chart-hit { position: absolute; left: 0; right: 0; top: 0; height: 158px; cursor: crosshair; touch-action: pan-y; }
+.chart-hit .hover-dot { position: absolute; width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; border-radius: 50%; background: var(--champagne); box-shadow: 0 0 0 4px rgba(231, 211, 164, 0.25); opacity: 0; pointer-events: none; }
+.chart-hit .chart-tip { position: absolute; top: 2px; transform: translateX(-50%); display: grid; gap: 2px; padding: 6px 10px; border-radius: 10px; background: rgba(16, 28, 48, 0.82); border: 1px solid var(--edge); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); font: 11.5px var(--num); color: var(--faint); white-space: nowrap; opacity: 0; pointer-events: none; }
+.chart-tip b { font: 600 13px var(--num); color: var(--text); font-variant-numeric: tabular-nums; }
+.chart-tip b.pos { color: var(--green); }
+.chart-tip b.neg { color: var(--red); }
+.chart-hit.on .hover-dot, .chart-hit.on .chart-tip { opacity: 1; }
+.sel-band { position: absolute; top: 0; bottom: 0; background: rgba(231, 211, 164, 0.12); border-inline: 1px solid rgba(231, 211, 164, 0.45); pointer-events: none; }
+.range { display: flex; gap: 2px; padding: 1px; border-radius: 999px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--edge); }
+.range button { font: 600 11px/12px var(--ui); color: var(--faint); background: none; border: 0; border-radius: 999px; padding: 2px 9px; cursor: pointer; }
+.range button:hover { color: var(--text); }
+.range button.on { background: var(--champagne); color: var(--on-champagne); }
+.range button.reset { color: var(--champagne); }
+.range button:focus-visible { outline: 2px solid var(--champagne); outline-offset: 1px; }
 .eq-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; border-top: 1px solid var(--edge); padding-top: 14px; margin-top: 8px; }
 .eq-stat { display: flex; gap: 10px; align-items: center; }
 .eq-stat .k { color: var(--faint); font: 600 12px/1.2 var(--ui); }

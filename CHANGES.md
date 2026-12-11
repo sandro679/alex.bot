@@ -1184,3 +1184,14 @@ Information only, practice data only. `src/ti/` imports only its own files, `acc
   checks that every route a button calls is served, every menu item opens the screen it names, a
   button without an action is disabled, the Money panel never offers real money while locked, the
   balance check keeps practice on, and typed form values survive a redraw.
+
+## Profit line you can read and zoom (after the release, 11 Dec)
+
+- Pointing at the Overview's profit line (or tapping it on a phone) shows the closed profit and the
+  time of the nearest closed trade, with a dot on the line.
+- **1h / 24h / 7d / All** pick the time shown; dragging across the line zooms into that span;
+  **Reset zoom** or a double-click shows all of it. A shorter span starts at the closed total that
+  stood at its start, not at 0. The times show the day when the line covers more than a day.
+- The line now redraws apart from the numbers above it, so a price update doesn't wipe a hover or a
+  drag. The maths is in `src/ui/profit-chart.js`; `test/profit-chart.test.js` covers it. Checked in
+  the browser against the practice-only demo copy.
