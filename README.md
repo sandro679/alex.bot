@@ -37,7 +37,8 @@ Alex Bot watches wallets you pick, including Fomo traders. When one of them **bu
 - **Optional, start with Windows:** press **Windows + R**, type `shell:startup`, press Enter, and copy the Alex Bot desktop icon into the folder that opens.
 
 ### Updating to a new version
-1. Click **Quit** in the old version and make sure its black window is closed. On a server, stop
+1. Wait a few seconds after your last Telegram command, then click **Quit** in the old version and
+   make sure its black window is closed. On a server, stop
    **and** disable the old service (`sudo systemctl stop alex-bot` and `sudo systemctl disable alex-bot`),
    or it starts again by itself.
 2. Extract the new version into a **new folder**, not over the old one.

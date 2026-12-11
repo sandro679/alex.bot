@@ -1,7 +1,8 @@
 // Release check for v4.8.0 (not part of npm test): a fresh practice install of this copy, and the
 // upgrade test v4.7.0 → v4.8.0 → back to v4.7.0 → v4.8.0 again on one data folder. Practice mode and
 // fake services on this computer only; every copy runs under the no-live tripwire (v4.7.0's classes
-// are armed with armCopy before any of its code runs) and the network guard.
+// are armed with armCopy before any of its code runs) and the network guard, each version in its own
+// process (test/long/release-child.mjs) that ends when it stops.
 //
 //   node test/run.mjs --script test/long/release-check.mjs --v470 <folder> [--fresh-install]
 //
@@ -16,10 +17,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
 import { createApp } from '../../src/app.js';
-import * as index480 from '../../src/index.js';
-import * as config480 from '../../src/config.js';
 import { waitFor, makeTx, tb, randomAddress, tmpDir, quietLog } from '../helpers.js';
 import { createFakeWorld, USDC_MINT } from '../fakeworld.js';
 
@@ -34,6 +34,7 @@ if (!/no-network-guard\.mjs/.test(process.env.NODE_OPTIONS ?? '')) {
 }
 
 const ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
+const CHILD = fileURLToPath(new URL('./release-child.mjs', import.meta.url));
 const TEMP = fs.realpathSync(os.tmpdir());
 const inTemp = (p) => fs.realpathSync(p).toLowerCase().startsWith(TEMP.toLowerCase() + path.sep);
 const argv = process.argv.slice(2);
@@ -111,7 +112,7 @@ async function freshInstall() {
     await call('/api/setup/owner', { id: '4242' });
     await call('/api/setup/helius', { key: 'good-helius-key-123' });
     await call('/api/setup/jupiter', { key: 'jup-key-1' });
-    await call('/api/setup/finish');
+    await call('/api/setup/finish', {});
     await until(world, /Bot started/, 1, 'fresh install: bot started');
     st = await call('/api/state');
     check('fresh install: the bot runs in practice mode with the live lock on, and made its own files', () => {
@@ -138,15 +139,10 @@ async function freshInstall() {
 }
 
 // ---------------------------------------------------------------- 2. upgrade and back
+// Each version runs in its own process (test/long/release-child.mjs) that ends when it stops, as
+// quitting the app does: a stopped copy can't act any more (in one process, v4.7.0's stop leaves its
+// Telegram request open, and it would still handle the next message: two copies at once).
 async function upgradeAndBack() {
-  await T.armCopy(path.join(V470, 'src')); // before any v4.7.0 code runs
-  const index470 = await import(pathToFileURL(path.join(V470, 'src', 'index.js')).href);
-  const config470 = await import(pathToFileURL(path.join(V470, 'src', 'config.js')).href);
-  check('the v4.7.0 copy is armed with the tripwire and is a separate copy', () => {
-    assert.ok(T.armed.has(path.join(V470, 'src')));
-    assert.notEqual(index470.startBot, index480.startBot);
-  });
-
   const world = await createFakeWorld();
   const dataDir = tmpDir();
   const walletFile = path.join(tmpDir(), 'wallet.json');
@@ -157,24 +153,51 @@ async function upgradeAndBack() {
   const stateFile = path.join(dataDir, 'state.json');
   const onDisk = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
   let started = 0;
-  const boot = async (v, label) => {
-    const config = v.config.loadConfig({ env: { ...world.env, DATA_DIR: dataDir, WALLET_FILE: walletFile }, envFile: null });
-    const bot = await v.index.startBot(config, { log: quietLog });
+  let child = null;
+  const ask = (what) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`no ${what} from the bot copy`)), 20_000);
+      const on = (m) => {
+        if (m?.[what] === undefined) return;
+        clearTimeout(t);
+        child.off('message', on);
+        resolve(m[what]);
+      };
+      child.on('message', on);
+    });
+  const boot = async (appRoot, label) => {
+    let stderr = '';
+    child = spawn(process.execPath, [CHILD, JSON.stringify({ appRoot, dataDir, walletFile, env: world.env })], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+    child.stderr.on('data', (d) => (stderr += d));
+    child.exited = new Promise((r) => child.once('exit', (code, signal) => r({ code, signal })));
+    const ready = await Promise.race([ask('ready'), child.exited.then((e) => Promise.reject(new Error(`${label} ended at start: ${JSON.stringify(e)} ${stderr.slice(-800)}`)))]);
+    child.stderrText = () => stderr;
     await until(world, /Bot started/, ++started, `${label}: bot started`);
-    await waitFor(() => [...world.subs.values()].includes(USDC), { what: `${label}: watching the trader`, timeoutMs: 15_000 });
-    return bot;
+    return ready;
   };
-  const v470 = { index: index470, config: config470 };
-  const v480 = { index: index480, config: config480 };
-  const held = (s) => Object.keys(s.positions?.practice ?? {}).sort();
-  const sold = (s, mint) => (s.history ?? []).filter((h) => h.side === 'sell' && h.mint === mint).length;
+  const report = async () => {
+    child.send('report');
+    return ask('report');
+  };
+  // Before each stop, Telegram holds no unconfirmed message: the bot confirms a message by asking for
+  // the next ones right after handling it. v4.7.0 keeps that only in memory (R1): stopped within
+  // milliseconds of its reply, its last command would reach the next start again, which v4.8.0 plans
+  // like a message sent while it was off (Stage D; checked below with a sale waiting at its start).
+  const stop = async (label) => {
+    await waitFor(() => world.updates.length === 0, { what: `${label}: Telegram has no unconfirmed message`, timeoutMs: 15_000 });
+    child.send('stop');
+    const e = await child.exited;
+    assert.equal(e.code, 0, `${label} did not stop cleanly: ${JSON.stringify(e)} ${child.stderrText().slice(-800)}`);
+    child = null;
+  };
+  const held = (r) => Object.keys(r.practice ?? r.positions?.practice ?? {}).sort();
   let buys = 0;
   let sells = 0;
-  let bot = null;
   try {
     // ---- run 1: v4.7.0 from scratch
     world.say(`/add ${TRADER} fomo king`);
-    bot = await boot(v470, 'v4.7.0');
+    const r470 = await boot(V470, 'v4.7.0');
+    check('the v4.7.0 copy runs in its own process, armed with the tripwire before its code loaded', () => assert.equal(r470.armed, true));
     await until(world, /Now copying <b>fomo king<\/b>/, 1, '/add');
     await waitFor(() => [...world.subs.values()].includes(USDC), { what: 'watching', timeoutMs: 15_000 });
     await traderBuys(world, TRADER, USDC, M[0], ++buys);
@@ -182,32 +205,35 @@ async function upgradeAndBack() {
     await traderSells(world, TRADER, USDC, M[0], ++sells);
     world.say('/set buy 0.2');
     await until(world, /SOL spent per copied buy: <b>0.2<\/b>/, 1, '/set buy');
-    await bot.stop();
-    bot = null;
-    const s1 = onDisk();
-    const kept = Object.fromEntries(Object.entries(s1.positions.practice).map(([m, p]) => [m, { amount: String(p.amount), costSol: p.costSol }]));
+    const r1 = await report();
+    await stop('v4.7.0');
     check('v4.7.0 run: one coin held, one sold, buy size 0.2, practice', () => {
-      assert.deepEqual(held(s1), [M[1]]);
-      assert.equal(sold(s1, M[0]), 1);
-      assert.equal(s1.mode, 'practice');
+      assert.deepEqual(held(r1), [M[1]]);
+      assert.deepEqual(r1.sells, [M[0]]);
+      assert.equal(r1.buySol, 0.2);
+      assert.equal(r1.mode, 'practice');
+      assert.deepEqual(held(onDisk()), [M[1]]);
     });
 
-    // ---- run 2: v4.8.0 on v4.7.0's data
-    bot = await boot(v480, 'v4.8.0');
+    // ---- run 2: v4.8.0 on v4.7.0's data. A sale is waiting in Telegram (typed while the bot was off,
+    // or v4.7.0's last command that it didn't confirm): v4.8.0 asks again and never sells by itself.
+    world.say(`/sell ${M[1]}`);
+    await boot(ROOT, 'v4.8.0');
+    await until(world, /You sent this sale while I was off, so I haven't sold anything yet/, 1, 'v4.8.0: the waiting sale is asked again');
+    const r2 = await report();
     check('upgrade: v4.8.0 keeps the copied wallet, coins, sale, buy size and mode', () => {
-      const t = bot.trader;
-      assert.equal(t.state.mode, 'practice');
-      assert.equal(t.state.wallets[TRADER]?.name, 'fomo king');
-      assert.deepEqual(held(t.state), [M[1]]);
-      const p = t.state.positions.practice[M[1]];
-      assert.equal(String(p.amount), kept[M[1]].amount);
-      assert.equal(p.costSol, kept[M[1]].costSol);
-      assert.equal(sold(t.state, M[0]), 1);
-      assert.equal(t.settings().buySol, 0.2);
+      assert.equal(r2.mode, 'practice');
+      assert.equal(r2.wallets[TRADER], 'fomo king');
+      assert.deepEqual(r2.practice, r1.practice);
+      assert.deepEqual(r2.sells, [M[0]]);
+      assert.equal(r2.buySol, 0.2);
+    });
+    check('upgrade: a sale waiting at v4.8.0\'s first start is asked again, not run', () => {
+      assert.ok(r2.practice[M[1]], 'the coin is still held');
+      assert.equal(count(world, /Copied SELL|SOLD/), sells);
     });
     await traderBuys(world, TRADER, USDC, M[2], ++buys);
-    await bot.stop();
-    bot = null;
+    await stop('v4.8.0');
     check('upgrade: v4.8.0 copies a new buy and Trader Intelligence records it under data/ti', () => {
       assert.deepEqual(held(onDisk()), [M[1], M[2]].sort());
       const ti = path.join(dataDir, 'ti');
@@ -218,47 +244,48 @@ async function upgradeAndBack() {
     const s2 = onDisk();
 
     // ---- run 3: back to v4.7.0 on v4.8.0's data
-    bot = await boot(v470, 'back to v4.7.0');
+    await boot(V470, 'back to v4.7.0');
+    const r3 = await report();
     check('back: v4.7.0 starts on v4.8.0\'s data and keeps everything, including the coin bought by v4.8.0', () => {
-      const t = bot.trader;
-      assert.equal(t.state.mode, 'practice');
-      assert.equal(t.state.wallets[TRADER]?.name, 'fomo king');
-      assert.deepEqual(held(t.state), held(s2));
-      for (const m of held(s2)) assert.equal(String(t.state.positions.practice[m].amount), String(s2.positions.practice[m].amount));
-      assert.equal(sold(t.state, M[0]), 1);
-      assert.equal(t.settings().buySol, 0.2);
+      assert.equal(r3.mode, 'practice');
+      assert.equal(r3.wallets[TRADER], 'fomo king');
+      assert.deepEqual(held(r3), held(s2));
+      for (const m of held(s2)) assert.equal(r3.practice[m].amount, String(s2.positions.practice[m].amount));
+      assert.deepEqual(r3.sells, [M[0]]);
+      assert.equal(r3.buySol, 0.2);
     });
     await traderSells(world, TRADER, USDC, M[2], ++sells);
     await traderBuys(world, TRADER, USDC, M[3], ++buys);
-    await bot.stop();
-    bot = null;
+    await stop('back to v4.7.0');
     check('back: v4.7.0 sells the coin v4.8.0 bought and copies a new buy', () => {
       assert.deepEqual(held(onDisk()), [M[1], M[3]].sort());
-      assert.equal(sold(onDisk(), M[2]), 1);
     });
 
     // ---- run 4: v4.8.0 again (upgrading after a rollback)
-    bot = await boot(v480, 'v4.8.0 again');
+    await boot(ROOT, 'v4.8.0 again');
+    const r4 = await report();
     check('upgrade again: v4.8.0 keeps what v4.7.0 did in the meantime', () => {
-      const t = bot.trader;
-      assert.deepEqual(held(t.state), [M[1], M[3]].sort());
-      assert.equal(sold(t.state, M[2]), 1);
-      assert.equal(t.settings().buySol, 0.2);
-      assert.equal(t.state.mode, 'practice');
+      assert.deepEqual(held(r4), [M[1], M[3]].sort());
+      assert.deepEqual(r4.sells, [M[0], M[2]]);
+      assert.equal(r4.buySol, 0.2);
+      assert.equal(r4.mode, 'practice');
     });
     await traderBuys(world, TRADER, USDC, M[4], ++buys);
-    await bot.stop();
-    bot = null;
+    await stop('v4.8.0 again');
     check('upgrade again: copies a buy; no command ran twice and nothing was copied twice in four runs', () => {
       assert.deepEqual(held(onDisk()), [M[1], M[3], M[4]].sort());
       assert.equal(count(world, /Now copying <b>fomo king<\/b>/), 1);
       assert.equal(count(world, /SOL spent per copied buy: <b>0.2<\/b>/), 1);
+      assert.equal(count(world, /You sent this sale while I was off/), 1);
       assert.equal(count(world, /Copied BUY/), buys);
-      assert.equal(count(world, /Copied SELL/), sells);
+      assert.equal(count(world, /Copied SELL|SOLD/), sells);
       assert.equal(onDisk().mode, 'practice');
     });
   } finally {
-    await bot?.stop();
+    if (child && child.exitCode === null) {
+      child.kill('SIGKILL');
+      await child.exited;
+    }
     world.close();
   }
 }

@@ -1141,9 +1141,16 @@ Information only, practice data only. `src/ti/` imports only its own files, `acc
 
 - `test/long/release-check.mjs` (not part of `npm test`): `--fresh-install` installs the package from
   scratch through the setup screen and copies a practice buy; then v4.7.0 (from the tag, in the temp
-  folder) and v4.8.0 take turns on one data folder: v4.7.0 → v4.8.0 → v4.7.0 → v4.8.0, checking that
-  copied wallets, coins, sales, buy size and practice mode are kept, each version copies new trades,
-  nothing is copied or run twice, and Trader Intelligence records under `data/ti`.
+  folder) and v4.8.0 take turns on one data folder: v4.7.0 → v4.8.0 → v4.7.0 → v4.8.0, each in its own
+  process that ends when it stops (`release-child.mjs`), checking that copied wallets, coins, sales, buy
+  size and practice mode are kept, each version copies new trades, nothing is copied or run twice,
+  Trader Intelligence records under `data/ti`, and a sale waiting in Telegram at v4.8.0's first start
+  is asked again, never run.
+- Found while building it: v4.7.0 confirms a Telegram message only when it next asks for messages
+  (R1). Quit within a moment of a reply, that command reaches v4.8.0's first start again, which plans
+  it like a message sent while the bot was off (settings under 2 minutes old applied again, money
+  commands asked again, taps never run). The README's upgrade steps say to wait a few seconds after
+  the last command before quitting v4.7.0.
 - The no-live tripwire can now arm another copy of the bot (`armCopy`): v4.7.0's own trader, store and
   Jupiter classes get the same tripwires before any of its code runs (v4.7.0 has no safety lock). The
   tripwire self-test covers the five routes on another copy.

@@ -152,8 +152,9 @@ the checks can fail.
 # Release check (`release-check.mjs`, v4.8.0)
 
 A fresh practice install of this copy and the upgrade test v4.7.0 → v4.8.0 → v4.7.0 → v4.8.0 on one
-data folder, against the fake services, under the tripwire and the network guard (v4.7.0's classes
-are armed with `armCopy` before any of its code runs). About a minute.
+data folder, against the fake services, under the tripwire and the network guard. Each version runs
+in its own process (`release-child.mjs`) that ends when it stops; v4.7.0's classes are armed with
+`armCopy` before any of its code loads. About a minute.
 
 ```
 git archive --format=tar --prefix=v470/ v4.7.0 | tar -x -C <temp folder>
