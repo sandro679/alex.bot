@@ -27,6 +27,7 @@ const STATIC = {
   '/sell-status.js': ['sell-status.js', 'text/javascript; charset=utf-8'],
   '/chat-log.js': ['chat-log.js', 'text/javascript; charset=utf-8'],
   '/money.js': ['money.js', 'text/javascript; charset=utf-8'],
+  '/ti-view.js': ['ti-view.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/icon.svg': ['icon.svg', 'image/svg+xml'],
   '/icon-192.png': ['icon-192.png', 'image/png'],
@@ -386,6 +387,12 @@ async function route(ctx, method, pathname, body) {
       if (job.status === 'error') return { status: 'error', error: job.error };
       if (job.status === 'done') return { status: 'done', ...job.data };
       return { status: 'running', seconds: Math.round((Date.now() - job.startedAt) / 1000) };
+    }
+    case '/api/ti/leaderboard': {
+      // Trader Intelligence: read-only. Nothing here can change trading.
+      needBot();
+      if (!bot.ti) fail('Trader Intelligence is not running.', 409);
+      return await bot.ti.refresh({ force: !!body.fresh });
     }
     case '/api/wallets/remove':
       needBot();

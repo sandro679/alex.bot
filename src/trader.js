@@ -373,6 +373,8 @@ export class CopyTrader extends EventEmitter {
       // arrival time: the age is then measured from arrival, never from a time after it.
       const bt = typeof tx?.blockTime === 'number' ? tx.blockTime : NaN;
       const tradeAt = Number.isFinite(bt) && bt > 0 ? Math.min(bt * 1000, receivedAt) : receivedAt;
+      // Trader Intelligence (information only) records the trader's own swap. It can't change the copy.
+      if (events.length) this.emitSafe('traderSwap', { owner, signature, tx, events, tradeAt, receivedAt });
       for (const ev of events) {
         ev.tradeAt = tradeAt;
         this.log.info(`${this.walletName(owner)} ${ev.side} ${ev.mint} (${signature.slice(0, 10)}…)`);
@@ -1530,8 +1532,18 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
     );
   }
 
+  /** Tells listeners (Trader Intelligence) about something; a listener's failure never reaches trading. */
+  emitSafe(name, data) {
+    try {
+      this.emit(name, data);
+    } catch (e) {
+      this.log.warn(`${name} listener: ${e.message}`);
+    }
+  }
+
   pushHistory(entry) {
     this.state.history.push({ t: this.now(), ...entry });
+    this.emitSafe('trade', { ...this.state.history.at(-1) });
     if (this.state.history.length > 300) this.state.history.splice(0, this.state.history.length - 300);
   }
 

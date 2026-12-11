@@ -58,7 +58,8 @@ export function txCosts(tx, owner) {
  *   { t, side: 'buy'|'sell', mint, amount (raw units), sol (SOL paid or received for the swap,
  *     tip included as the wallet's SOL change; null = unknown), fee?, tip? }
  * Per coin: held amount, remaining cost basis (with fees and tips) and the same without them (gross),
- * realized results, and each finished trade (bought, then sold down to dust).
+ * realized results, each sale and buy with its time (for results over a period), and each finished
+ * trade (bought, then sold down to dust).
  */
 export function coinBooks(trades) {
   const coins = new Map();
@@ -71,7 +72,7 @@ export function coinBooks(trades) {
     const sol = typeof tr.sol === 'number' && Number.isFinite(tr.sol) ? Math.max(0, tr.sol) : null;
     let c = coins.get(tr.mint);
     if (tr.side === 'buy') {
-      c ??= { mint: tr.mint, buys: 0, sells: 0, held: 0n, costSol: 0, grossCostSol: 0, realizedSol: 0, grossRealizedSol: 0, feesSol: 0, tipsSol: 0, excessSold: 0n, unknown: false, finished: [], cycle: null, firstAt: tr.t, lastAt: tr.t };
+      c ??= { mint: tr.mint, buys: 0, sells: 0, held: 0n, costSol: 0, grossCostSol: 0, realizedSol: 0, grossRealizedSol: 0, feesSol: 0, tipsSol: 0, excessSold: 0n, unknown: false, finished: [], sales: [], buyList: [], cycle: null, firstAt: tr.t, lastAt: tr.t };
       coins.set(tr.mint, c);
       c.buys++;
       c.lastAt = tr.t;
@@ -80,6 +81,7 @@ export function coinBooks(trades) {
       if (sol == null) c.unknown = true;
       const cost = (sol ?? 0) + fee;
       const gross = Math.max(0, (sol ?? 0) - tip);
+      c.buyList.push({ t: tr.t, costSol: cost });
       c.cycle ??= { openedAt: tr.t, bought: 0n, cost: 0, realized: 0 };
       c.cycle.bought += amount;
       c.cycle.cost += cost;
@@ -114,6 +116,7 @@ export function coinBooks(trades) {
     c.realizedSol += result;
     c.grossRealizedSol += grossProceeds - grossBasis;
     c.cycle.realized += result;
+    c.sales.push({ t: tr.t, resultSol: result, grossResultSol: grossProceeds - grossBasis });
     c.costSol -= basis;
     c.grossCostSol -= grossBasis;
     c.held = closing ? 0n : left;

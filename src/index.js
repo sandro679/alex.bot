@@ -21,6 +21,8 @@ import { classifyIdentity, readMarkerFile, appendMarkers, IdentityDiagnostics, h
 import { preserveOriginal } from './preserve.js';
 import { acquireFolderLock, acquireWalletLock } from './instance-lock.js';
 import { pendingReview } from './recovery.js';
+import { TraderIntel } from './ti/service.js';
+import { SOL_MINT } from './parse.js';
 
 /** R1.3: the bot stopped without changing anything (see Store.enterSafeStop). */
 export class SafeStopError extends Error {
@@ -205,6 +207,24 @@ async function startLocked(config, { log, locks }) {
   bot.commands = commands;
   const toolbox = createToolbox({ trader, keypair, stream, commands, dataDir: config.dataDir, getBot: () => bot });
   bot.toolbox = toolbox;
+  // Trader Intelligence (information only, practice data only): it gets read-only views of the bot and
+  // writes only under data/ti/. Rankings never change buy sizes, copied wallets, pauses or the mode.
+  const ti = new TraderIntel({
+    dir: path.join(config.dataDir, 'ti'),
+    tz: trader.timezone,
+    log,
+    getTraders: () => Object.entries(trader.state.wallets).map(([wallet, w]) => ({ wallet, name: w.name, addedAt: w.addedAt })),
+    getBotPositions: (wallet) =>
+      trader
+        .positionsList('practice')
+        .filter((p) => p.source === wallet)
+        .map((p) => ({ mint: p.mint, costSol: p.costSol, valueSol: p.lastValueSol != null && trader.now() - (p.lastValueAt ?? 0) < 10 * 60_000 ? p.lastValueSol : null })),
+    quote: async (mint, amount) => Number(await jupiter.quoteOut(mint, SOL_MINT, amount)) / 1e9,
+    isWatching: () => !!stream.isOpen?.(),
+  });
+  trader.on('traderSwap', (e) => ti.recordSwap(e));
+  trader.on('trade', (e) => ti.recordBot(e));
+  bot.ti = ti;
   /** Turns the chat brain on (or off with no key). Returns the agent. */
   bot.setAi = ({ provider, apiKey, model, baseUrl } = {}) => {
     bot.ai = apiKey ? new AiAgent({ provider, apiKey, model, baseUrl, toolbox, log, historyFile: path.join(config.dataDir, 'ai-history.json') }) : null;
@@ -265,6 +285,7 @@ async function startLocked(config, { log, locks }) {
   stream.setAddresses([...watch.keys()]);
   stream.start();
   trader.start();
+  ti.start();
   const watchdog = new Watchdog({ stream, notify: (text) => tg.send(text).catch(() => {}), reconcile: () => trader.reconcile(), log });
   watchdog.start();
   bot.watchdog = watchdog;
@@ -307,6 +328,7 @@ async function startLocked(config, { log, locks }) {
     watchdog.stop();
     stream.stop();
     trader.stop();
+    ti.stop();
     tg.stop();
     try {
       store.saveNow();

@@ -5,6 +5,7 @@
 import { newRequestId, saveEntry, loadEntry, clearEntry, decide, TEXT as SELL_TEXT, MODES as SELL_MODES } from './sell-status.js';
 import { CHAT_MAX, addToChat, loadChat, chatShown, capSkipLines } from './chat-log.js';
 import { moneyLine } from './money.js';
+import { LEADER_COLUMNS, leaderRow } from './ti-view.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -633,7 +634,7 @@ async function onSubmit(e) {
 
 // ===================================================================== side panel ("the bot's desk")
 
-const PANEL_TITLES = { team: '🤖 Your team', positions: '📊 Positions', results: '💰 Results', wallets: '👛 Wallets', settings: '⚙️ Settings', money: '🔑 Money', pc: '💻 This PC' };
+const PANEL_TITLES = { team: '🤖 Your team', positions: '📊 Positions', results: '💰 Results', wallets: '👛 Wallets', settings: '⚙️ Settings', money: '🔑 Money', pc: '💻 This PC', traders: '🏆 Traders' };
 
 function openPanel(view) {
   const changed = panelView !== view;
@@ -652,7 +653,7 @@ function renderPanel(force = false) {
   if (panel.hidden) return;
   if (!force && panel.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
   $('#panel-title').textContent = PANEL_TITLES[panelView];
-  const views = { team: viewTeam, positions: viewPositions, results: viewResults, wallets: viewWallets, settings: viewSettings, money: viewMoney, pc: viewPc };
+  const views = { team: viewTeam, positions: viewPositions, results: viewResults, wallets: viewWallets, settings: viewSettings, money: viewMoney, pc: viewPc, traders: viewTraders };
   fill($('#panel-body'), views[panelView]());
 }
 
@@ -1086,6 +1087,35 @@ async function showKey() {
   } catch (e) {
     toast(e.message, 'err');
   }
+}
+
+let traders = null; // { loading, data, error, at }
+async function loadTraders(fresh = false) {
+  if (traders?.loading) return;
+  traders = { ...traders, loading: true };
+  try {
+    traders = { data: await api('/api/ti/leaderboard', fresh ? { fresh: true } : {}), at: Date.now() };
+  } catch (e) {
+    traders = { error: e.message, at: Date.now() };
+  }
+  if (panelView === 'traders') renderPanel(true);
+}
+
+/** Trader Intelligence: the leaderboard of copied wallets (information only). */
+function viewTraders() {
+  if (!traders || (!traders.loading && Date.now() - traders.at > 10 * 60_000)) loadTraders();
+  const d = traders?.data;
+  const head = h('div', { class: 'row-name', style: 'margin:0 0 10px' }, h('b', {}, d ? `Last ${d.window?.days ?? 30} days` : 'Leaderboard'), btn(traders?.loading ? 'Working…' : 'Refresh', 'ghost sm', () => loadTraders(true), traders?.loading ? { disabled: true } : {}));
+  if (!d) return [head, h('div', { class: 'sub' }, traders?.error ? `Could not load: ${traders.error}` : 'Working out the rankings…')];
+  return [
+    head,
+    h('div', { class: 'tip' }, h('div', { class: 'sub' }, d.note)),
+    d.ranked.length
+      ? h('div', { class: 'ti-wrap' }, h('table', { class: 'ti-table' }, h('thead', {}, h('tr', {}, LEADER_COLUMNS.map((c) => h('th', {}, c)))), h('tbody', {}, d.ranked.map((r) => h('tr', { class: r.provisional ? 'prov' : '' }, leaderRow(r).map((v) => h('td', {}, v)))))))
+      : h('div', { class: 'sub' }, 'No trader has a finished trade in this window yet.'),
+    d.notRanked?.length ? [h('div', { class: 'row-name', style: 'margin:14px 0 6px' }, h('b', {}, 'Not ranked')), d.notRanked.map((n) => h('div', { class: 'sub' }, `${n.name ?? n.wallet}: ${n.reason}`))] : [],
+    d.unreadableLines || d.droppedRows ? h('div', { class: 'sub faint' }, `Data warnings: ${d.unreadableLines ?? 0} unreadable line(s), ${d.droppedRows ?? 0} dropped row(s).`) : [],
+  ];
 }
 
 function viewPc() {

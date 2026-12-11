@@ -263,6 +263,13 @@ body.dash #me-row, body.dash .roster { display: none; }
 .pipe i:nth-child(3) { animation-delay: 2.4s; }
 @keyframes flow { to { left: 100%; } }
 
+/* trader intelligence leaderboard */
+.ti-wrap { overflow-x: auto; }
+.ti-table { width: 100%; border-collapse: collapse; font-size: 12px; white-space: nowrap; }
+.ti-table th { text-align: left; color: var(--faint); font: 700 10px/1.2 "Segoe UI", sans-serif; letter-spacing: 0.08em; text-transform: uppercase; padding: 0 8px 6px 0; }
+.ti-table td { padding: 6px 8px 6px 0; border-top: 1px solid rgba(255, 255, 255, 0.06); }
+.ti-table tr.prov td { opacity: 0.75; }
+
 /* positions table */
 .tr { display: grid; grid-template-columns: 1.15fr 70px 0.9fr 1.3fr 0.75fr; gap: 8px; align-items: center; padding: 7px 0; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 13px; }
 .tr.th { border-top: 0; padding-top: 0; color: var(--faint); font: 700 10px/1.2 "Segoe UI", sans-serif; letter-spacing: 0.12em; text-transform: uppercase; }
