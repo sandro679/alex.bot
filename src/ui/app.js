@@ -4,6 +4,7 @@
 
 import { newRequestId, saveEntry, loadEntry, clearEntry, decide, TEXT as SELL_TEXT, MODES as SELL_MODES } from './sell-status.js';
 import { CHAT_MAX, addToChat, loadChat, chatShown, capSkipLines } from './chat-log.js';
+import { moneyLine } from './money.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -920,6 +921,7 @@ function reportView() {
     { class: 'card report' },
     head,
     h('div', { class: 'grade-row' }, h('span', { class: `grade ${GRADE_CLS[c.grade] ?? 'g-x'}` }, c.grade), h('div', { class: 'grow' }, h('b', {}, c.verdict), facts.length ? h('div', { class: 'faint' }, facts.join(' · ')) : null)),
+    c.money ? h('div', { class: 'sub' }, moneyLine(c.money), c.confidence ? h('span', { class: 'faint' }, ` · confidence ${c.confidence}`) : null) : null,
     h('ul', { class: 'reasons' }, c.reasons.map((r) => h('li', { class: r.kind }, h('i', {}, icon[r.kind] ?? '•'), r.text))),
     d.trips?.length
       ? h('div', { class: 'trips' }, d.trips.map((x) => h('div', { class: 'trip' }, h('span', {}, String(x.token ?? '').startsWith('$') ? x.token : fmt.short(x.token)), h('span', { class: `mono ${fmt.cls(x.result_pct)}` }, `${x.result_pct >= 0 ? '+' : ''}${x.result_pct}%`), h('span', { class: 'faint' }, x.hold_min != null ? (x.hold_min < 90 ? `held ${x.hold_min} min` : `held ${Math.round(x.hold_min / 60)} h`) : ''))))

@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { SETTINGS, parseSetting, VERSION } from './config.js';
 import { isAddress } from './base58.js';
 import { esc, short, fmtSol, fmtSigned, pct, ago, chartLink, accountLink, tokenName, modeLabel } from './format.js';
+import { moneyLine } from './ui/money.js';
 import { MODES } from './trader.js';
 import { teamText } from './team.js';
 import { tripView, vsSummary, vsSentence } from './vs.js';
@@ -111,6 +112,8 @@ export function reportCardText(address, r) {
     `${GRADE_ICON[c.grade] ?? '⚪'} Grade <b>${c.grade}</b>: ${esc(c.verdict)}`,
     ...c.reasons.map((x) => `${icon[x.kind] ?? '•'} ${esc(x.text)}`),
     facts.length ? `\n${facts.join(' · ')}` : '',
+    c.money ? esc(moneyLine(c.money)) : '',
+    c.confidence ? `Confidence: ${c.confidence}` : '',
     `<i>Rough: based only on their recent Solana trades. Past results don't promise future ones.</i>`,
   ]
     .filter(Boolean)

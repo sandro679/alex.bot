@@ -12,6 +12,7 @@ import { MODES } from './trader.js';
 import { teamStatus } from './team.js';
 import { tripView, vsSummary } from './vs.js';
 import { decide, Approvals } from './policy.js';
+import { coinBooks, valueBooks, confidence, txCosts } from './accounting.js';
 
 const round = (n, d = 4) => (n == null || !Number.isFinite(n) ? null : Math.round(n * 10 ** d) / 10 ** d);
 const obj = (properties = {}, required = []) => ({ type: 'object', properties, required });
@@ -100,6 +101,8 @@ export function roundTrips(events, solPriceUsd) {
   const won = list.filter((x) => x.result_pct > 0).length;
   return { list, won, lost: list.filter((x) => x.result_pct < 0).length, totalSol: r4(list.reduce((s, x) => s + x.profit_sol, 0)), unmatchedSells };
 }
+
+const GRADES = 'ABCDF';
 
 /**
  * Wallet report card: turns a wallet check into a simple grade (A–F) with the reasons, so a
@@ -210,16 +213,48 @@ export function gradeWallet(r, now = Date.now()) {
     info('Their buys are tiny; the bot skips buys under your minimum');
   }
   if ((r.could_not_read ?? 0) > 10) info(`Couldn't read ${r.could_not_read} transactions, so the grade may be off`);
+  // Step 3: coins still held count too. Realized, still held (unrealized) and net stay apart, a coin
+  // without a price is "unavailable" (never 0), and the grade is capped: no A from realized results alone.
+  const m = r.accounting ?? null;
+  let cap = null; // the best grade allowed
+  const capAt = (g) => {
+    if (cap == null || GRADES.indexOf(g) > GRADES.indexOf(cap)) cap = g;
+  };
+  if (m) {
+    const sol = (x) => `${Math.round(Math.abs(x) * 1e4) / 1e4}`;
+    const coins = (k) => `${k} coin${k === 1 ? '' : 's'}`;
+    if (m.unrealized_sol != null && m.realized_sol > 0 && m.net_sol < 0) {
+      score -= 15;
+      capAt('C');
+      bad(`Coins still held are down ${sol(m.unrealized_sol)} SOL, so they are down ${sol(m.net_sol)} SOL overall (up ${sol(m.realized_sol)} SOL on what they sold)`);
+    } else if (m.unrealized_sol != null && m.open_positions) {
+      info(`Coins still held: ${m.unrealized_sol < 0 ? 'down' : 'up'} ${sol(m.unrealized_sol)} SOL on ${coins(m.open_positions - (m.unavailable ?? 0))}`);
+    }
+    if (m.unavailable > 0) {
+      const text = `${coins(m.unavailable)} still held ${m.unavailable === 1 ? 'has' : 'have'} no price (unavailable): ${100 - (m.priced_pct ?? 0)}% of what they hold`;
+      if ((m.priced_pct ?? 0) < 80) {
+        capAt('C');
+        bad(text);
+      } else {
+        capAt('B');
+        info(text);
+      }
+    }
+    if (m.confidence === 'low') capAt('C');
+    else if (m.confidence === 'medium') capAt('B');
+  }
+  const extra = m ? { confidence: m.confidence, money: m } : {};
   if (n < 3 && !reasons.some((x) => x.kind === 'bad')) {
     // Too few finished trades to judge and no real warning: say so instead of a low grade that
     // reads like "don't copy" (lack of data is not a minus).
     info(n ? 'Check again in a few days, when more of their trades have finished' : 'They may hold coins for days. Check again later, and use their profile stats meanwhile');
     const what = n ? `only ${n} finished trade${n === 1 ? '' : 's'}` : 'no finished trades';
-    return { grade: '?', score: null, verdict: `Can't grade yet: ${what} in the last ${r.looked_back_hours ?? '?'} h.`, reasons, finished: n, win_rate: null, avg_result_pct: null, median_hold_min: medianHold, total_sol: r.round_trips_total_sol ?? 0 };
+    return { grade: '?', score: null, verdict: `Can't grade yet: ${what} in the last ${r.looked_back_hours ?? '?'} h.`, reasons, finished: n, win_rate: null, avg_result_pct: null, median_hold_min: medianHold, total_sol: r.round_trips_total_sol ?? 0, ...extra };
   }
   score = Math.max(0, Math.min(100, score));
   let grade = score >= 80 ? 'A' : score >= 65 ? 'B' : score >= 50 ? 'C' : score >= 35 ? 'D' : 'F';
   if ((n < 3 || oneCoin) && (grade === 'A' || grade === 'B')) grade = 'C';
+  if (cap && GRADES.indexOf(grade) < GRADES.indexOf(cap)) grade = cap;
   const verdict =
     grade === 'A' || grade === 'B'
       ? 'Looks worth trying. Copy it in practice mode first and watch its scorecard.'
@@ -228,7 +263,7 @@ export function gradeWallet(r, now = Date.now()) {
           ? 'Mixed: their profit depends on rare big winners. Practice mode only, with a small size.'
           : 'Mixed. Practice mode only, with a small size.'
         : 'Not recommended to copy.';
-  return { grade, score, verdict, reasons, finished: n, win_rate: winRate == null ? null : Math.round(winRate * 100), avg_result_pct: avgResult == null ? null : Math.round(avgResult), median_result_pct: medianResult == null ? null : Math.round(medianResult), one_coin: oneCoin || undefined, median_hold_min: medianHold, total_sol: r.round_trips_total_sol ?? 0 };
+  return { grade, score, verdict, reasons, finished: n, win_rate: winRate == null ? null : Math.round(winRate * 100), avg_result_pct: avgResult == null ? null : Math.round(avgResult), median_result_pct: medianResult == null ? null : Math.round(medianResult), one_coin: oneCoin || undefined, median_hold_min: medianHold, total_sol: r.round_trips_total_sol ?? 0, ...extra };
 }
 
 /** Runs fn over items, at most `limit` at a time, keeping the order. */
@@ -466,6 +501,7 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
       });
       const trades = [];
       const raw = []; // the detected events with their time, for the round-trip maths
+      const booked = []; // Step 3: the same trades with amounts, fees and tips, for the accounting module
       let unreadable = 0;
       let readError = null;
       let notTrades = 0;
@@ -492,6 +528,8 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
           kinds[kind] = (kinds[kind] ?? 0) + 1;
           if (d.paidBy === 'FOMO' && !feeOnly) fomoNoTrade++;
         }
+        const costs = events.length ? txCosts(tx, a) : null;
+        events.forEach((ev, i) => booked.push({ t: s.blockTime ?? 0, side: ev.side, mint: ev.mint, amount: ev.amount, sol: ev.sizeSol, fee: i ? 0 : costs.fee, tip: i ? 0 : costs.tip }));
         for (const ev of events) {
           raw.push({ t: s.blockTime ?? 0, ev });
           trades.push({ when: s.blockTime ? new Date(s.blockTime * 1000).toISOString() : null, side: ev.side, mint: ev.mint, size_sol: round(ev.sizeSol, 3), sold_share_pct: ev.side === 'sell' ? Math.round(ev.fraction * 100) : undefined });
@@ -505,7 +543,21 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
       const oldest = sigs.reduce((m, s) => (s.blockTime && s.blockTime < m ? s.blockTime : m), Infinity);
       const buys = trades.filter((x) => x.side === 'buy');
       const trips = roundTrips(raw, t.solPriceUsd);
-      for (const r of trips.list) r.token = names[r.mint] ? `$${names[r.mint]}` : r.mint;
+      for (const r of trips.list) r.token = names[r.mint] ? `${names[r.mint]}` : r.mint;
+      // Step 3: coins still held are valued with a sell quote for the amount bought in this window (at
+      // most 8, the largest first); no quote = unavailable. Quotes only: nothing is ever bought or sold.
+      const books = coinBooks(booked);
+      const open = [...books.coins.values()].filter((c) => !c.unknown && c.held > 0n).sort((x, y) => y.costSol - x.costSol);
+      const quotes = new Map(
+        await mapLimit(open.slice(0, 8), 2, async (c) => {
+          try {
+            return [c.mint, Number(await t.jupiter.quoteOut(c.mint, SOL_MINT, c.held)) / 1e9];
+          } catch {
+            return [c.mint, null];
+          }
+        }),
+      );
+      const money = valueBooks(books, quotes);
       // A detailed report on disk, so a puzzling result can be sent to whoever helps with the bot.
       let reportFile = null;
       if (dataDir) {
@@ -541,6 +593,21 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
         round_trips_lost: trips.lost,
         round_trips_total_sol: trips.totalSol,
         sells_without_buy_in_window: trips.unmatchedSells,
+        // Step 3 (average cost, the trader's own fees and tips included): realized, still held and net apart.
+        accounting: {
+          realized_sol: round(money.realizedSol, 9),
+          unrealized_sol: money.unrealizedSol == null ? null : round(money.unrealizedSol, 9),
+          net_sol: round(money.netSol, 9),
+          net_complete: money.netComplete,
+          open_positions: money.openPositions,
+          unavailable: money.unpricedCount,
+          priced_pct: Math.round(money.pricedShare * 100),
+          finished: money.finished,
+          confidence: confidence({ finished: money.finished, pricedShare: money.pricedShare, unreadable }),
+          fees_sol: round(money.feesSol, 9),
+          tips_sol: round(money.tipsSol, 9),
+          unknown_coins: money.unknownCoins || undefined,
+        },
         already_copied: !!t.state.wallets[a],
         recent: trades.slice(0, 15),
         note:
@@ -554,7 +621,8 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
           'If there are no trades, say how far back you looked (looked_back_hours). Fomo traders may also trade on Base, BNB Chain or Monad, which this bot cannot copy. ' +
           'round_trips show how the trader did on coins they bought AND sold in this window (result_pct per coin); use them to judge the trader, but say they are rough and only cover this window. ' +
           'Very frequent tiny trades usually mean a bot that is hard to copy. ' +
-          'report_card is a simple A–F grade with the reasons (good / bad / info); lead with the grade and verdict, then the reasons, and say it is rough and only covers this window.',
+          'report_card is a simple A–F grade with the reasons (good / bad / info); lead with the grade and verdict, then the reasons, and say it is rough and only covers this window. ' +
+          'accounting keeps realized (sold), unrealized (coins still held, valued by a sell quote) and net apart; unrealized_sol null or unavailable > 0 means some held coins have no price: say "unavailable", never 0. Mention the confidence.',
       };
       result.report_card = gradeWallet(result, t.now());
       return result;
