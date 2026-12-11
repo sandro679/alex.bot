@@ -7,12 +7,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Ledger, coverage, BEAT_MS } from './ledger.js';
-import { traderMetrics, openHoldings } from './metrics.js';
+import { traderMetrics, openHoldings, median } from './metrics.js';
 import { leaderboard } from './rank.js';
 import { dayKey, weekStart, weekKey } from './time.js';
 import { writeSnapshot, readSnapshot, listWeeks, recentSnapshots, weeklyConsistency, LATE_MS } from './weekly.js';
 import { buildXlsx } from './xlsx.js';
 import { exportSheets } from './export.js';
+import { AlertBook, RULES } from './alerts.js';
+import { portfolio, correlations } from './portfolio.js';
 import { txCosts } from '../accounting.js';
 
 const DAY = 86_400_000;
@@ -22,10 +24,11 @@ const QUOTE_TTL_MS = 10 * 60_000;
 const KEEP_EXPORTS = 12;
 const EXPORT_RE = /^alex-bot-ti-\d{4}-W\d{2}\.xlsx$/;
 const MAX_QUOTES = 40; // sell quotes per refresh, the largest held coins first (the rest: unavailable)
+export const PORTFOLIO_NOTE = 'Practice portfolio: the bot\'s own practice copies of all copied wallets together. Information only: it never changes copying, buy sizes or the mode.';
 export const NOTE = 'Information only: rankings and alerts never change buy sizes, copied wallets or the mode, and never enable live trading. Observed = the trader\'s own trades on chain. Simulated = the bot\'s practice copies of that trader. They are never added together.';
 
 export class TraderIntel {
-  constructor({ dir, now = () => Date.now(), tz = 'Asia/Tbilisi', log = console, getTraders = () => [], getBotPositions = () => [], quote = null, isWatching = () => true, notify = null }) {
+  constructor({ dir, now = () => Date.now(), tz = 'Asia/Tbilisi', log = console, getTraders = () => [], getBotPositions = () => [], quote = null, isWatching = () => true, notify = null, notifyAlerts = null }) {
     this.dir = dir;
     this.now = now;
     this.tz = tz;
@@ -35,6 +38,9 @@ export class TraderIntel {
     this.quote = quote;
     this.isWatching = isWatching;
     this.notify = notify; // (snapshot) => void: the weekly summary, sent through the existing outbox
+    this.notifyAlerts = notifyAlerts; // ({ alerts, more }) => void: new alerts, through the same outbox
+    this.alerts = new AlertBook(path.join(dir, 'alerts.json'), { now, log });
+    this.startedAt = now();
     this.ledger = new Ledger(dir, { now, log });
     this.quoteCache = new Map(); // `${mint}:${amount}` -> { at, sol }
     this.last = null;
@@ -83,7 +89,7 @@ export class TraderIntel {
     const safe = (fn) => () => Promise.resolve().then(fn).catch((e) => this.log.warn?.(`Trader Intelligence: ${e.message}`));
     this.beat();
     this.timers.push(setInterval(() => this.beat(), BEAT_MS));
-    this.timers.push(setInterval(safe(() => this.refresh({ force: true })), 30 * 60_000));
+    this.timers.push(setInterval(safe(async () => (await this.refresh({ force: true }), await this.checkAlerts())), 30 * 60_000));
     this.timers.push(setInterval(safe(() => this.ledger.prune()), DAY));
     this.timers.push(setInterval(safe(() => this.weekly()), 10 * 60_000));
     safe(() => this.weekly())();
@@ -262,6 +268,7 @@ export class TraderIntel {
       ranks = new Map(leaderboard(month).ranked.map((r) => [r.wallet, r]));
     }
     const prevBy = new Map((prev?.traders ?? []).map((t) => [t.wallet, t]));
+    const raised = this.alerts.list({ from, to });
     const diff = (a, b) => (Number.isFinite(a) && Number.isFinite(b) ? a - b : null);
     const traders = week.map((m) => {
       const r = ranks.get(m.wallet);
@@ -284,6 +291,7 @@ export class TraderIntel {
         rankChange: r && Number.isFinite(p?.rank) ? p.rank - r.rank : null,
         vsLastWeek: { netSol: diff(net, p?.observed?.netSol) },
         vs4WeekAvg: { avgSol: avg, weeks: past.length, diffSol: diff(net, avg) },
+        alerts: raised.filter((a) => a.w === m.wallet).map(({ t, rule, label, values }) => ({ t, rule, label, values })),
       };
     });
     traders.sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || String(a.wallet).localeCompare(String(b.wallet)));
@@ -296,6 +304,8 @@ export class TraderIntel {
         at: now,
         late,
         traders,
+        botAlerts: raised.filter((a) => a.w == null).map(({ t, rule, label, values }) => ({ t, rule, label, values })),
+        portfolio: portfolio({ rows, positions: this.botPositions(!late), from, to, tz: this.tz }),
         uEnd: Object.fromEntries(week.map((m) => [m.wallet, { obs: m.observed.unrealizedSol, sim: m.simulated.unrealizedSol }])),
         unreadableLines: bad,
         note: NOTE,
@@ -317,7 +327,8 @@ export class TraderIntel {
     const names = new Map(this.getTraders().map((t) => [t.wallet, t.name ?? '']));
     const weeks = listWeeks(this.dir).map((key) => ({ key, ...readSnapshot(this.dir, key) }));
     const { rows } = this.ledger.read(now - WINDOW_DAYS * DAY, now);
-    const data = buildXlsx(exportSheets({ view, traders: this.lastTraders ?? [], weeks, rows, names, tz: this.tz }));
+    const alerts = this.alerts.list({ from: now - 90 * DAY });
+    const data = buildXlsx(exportSheets({ view, traders: this.lastTraders ?? [], weeks, rows, names, tz: this.tz, portfolio: await this.portfolioView(), alerts }));
     const name = `alex-bot-ti-${weekKey(now, this.tz)}.xlsx`;
     const dir = path.join(this.dir, 'exports');
     try {
@@ -333,6 +344,84 @@ export class TraderIntel {
     return { name, data };
   }
 
+  // ------------------------------------------------------------ alerts and the portfolio
+
+  /** The bot's open practice positions across all copied wallets (values dropped when not priced). */
+  botPositions(priced = true) {
+    return this.getTraders().flatMap((t) => this.getBotPositions(t.wallet).map((p) => ({ ...p, w: t.wallet, valueSol: priced ? p.valueSol : null })));
+  }
+
+  /**
+   * Checks the alert rules against the latest figures. New alerts are recorded and (10 an hour)
+   * handed to notifyAlerts. Information only: nothing here can change copying. Returns the new ones.
+   */
+  async checkAlerts() {
+    const view = await this.refresh();
+    const now = this.now();
+    const { rows } = this.ledger.read(now - 100 * DAY, now);
+    const lastWeek = readSnapshot(this.dir, weekKey(weekStart(now, this.tz) - 1, this.tz))?.snap;
+    const ranks = new Map(view.ranked.map((r) => [r.wallet, r.rank]));
+    const names = new Map(this.getTraders().map((t) => [t.wallet, t.name ?? null]));
+    const measures = [];
+    for (const t of this.lastTraders ?? []) {
+      if (t.risk.provisional || !(t.coverage >= 0.8)) continue; // too little data: no alerts
+      const w = t.wallet;
+      const was = lastWeek?.traders?.find((x) => x.wallet === w)?.rank;
+      const rank = ranks.get(w);
+      measures.push({ w, rule: 'rankDrop', value: Number.isFinite(was) && Number.isFinite(rank) ? rank - was : null, detail: `rank ${was} → ${rank}` });
+      measures.push({ w, rule: 'drawdown', value: t.risk.currentDrawdownPct });
+      const lag = t.simulated.copyLagMedianSec;
+      const cur = traderMetrics({ wallet: w, rows, from: now - 14 * DAY, to: now, tz: this.tz, copyLagSec: lag });
+      const prev = traderMetrics({ wallet: w, rows, from: now - 28 * DAY, to: now - 14 * DAY, tz: this.tz, copyLagSec: lag });
+      const enough = cur.observed.finished >= 5 && prev.observed.finished >= 5;
+      measures.push({ w, rule: 'winRate', value: enough ? (prev.observed.winRate - cur.observed.winRate) * 100 : null });
+      const fast = [cur.risk.tooFastShare, prev.risk.tooFastShare];
+      measures.push({ w, rule: 'copyability', value: enough && fast.every(Number.isFinite) ? (fast[0] - fast[1]) * 100 : null });
+      measures.push({ w, rule: 'costDrag', value: costDragRatio(rows, w, now, this.tz) });
+      const last = t.activity.lastTradeAt;
+      measures.push({ w, rule: 'inactive', value: Number.isFinite(last) ? (now - last) / DAY : null });
+      measures.push({ w, rule: 'unpriced', value: t.observed.openCostSol > 0 ? (1 - t.observed.pricedShare) * 100 : 0 });
+    }
+    // Data gap: the whole bot, once it has been running for an hour.
+    const lastBeat = rows.findLast((r) => r.k === 'beat')?.t ?? this.startedAt;
+    measures.push({ w: null, rule: 'dataGap', value: now - this.startedAt >= 60 * 60_000 ? (now - Math.max(lastBeat, this.startedAt)) / 60_000 : null });
+    const fired = this.alerts.update(measures).fired.map((a) => ({ ...a, name: a.w == null ? null : names.get(a.w) ?? null }));
+    if (fired.length && this.notifyAlerts) {
+      const { send, more } = this.alerts.budget(fired);
+      try {
+        this.notifyAlerts({ alerts: send, more });
+      } catch (e) {
+        this.log.warn?.(`Trader Intelligence: could not send alerts (${e.message})`);
+      }
+    }
+    return fired;
+  }
+
+  /** Alerts for the dashboard: the active ones, the latest 50, and the rules (read-only thresholds). */
+  alertsView() {
+    const names = new Map(this.getTraders().map((t) => [t.wallet, t.name ?? null]));
+    const named = (a) => ({ ...a, name: a.w == null ? null : names.get(a.w) ?? null });
+    const all = this.alerts.list();
+    return { active: all.filter((a) => a.cleared == null).map(named), recent: all.slice(0, 50).map(named), rules: RULES.map(({ id, label, fires, clears }) => ({ id, label, fires, clears })), note: NOTE };
+  }
+
+  /** The practice portfolio this week and over the last 4 weeks. */
+  async portfolioView() {
+    const now = this.now();
+    const { rows } = this.ledger.read(now - 28 * DAY, now);
+    const positions = this.botPositions();
+    const snaps = recentSnapshots(this.dir);
+    const names = Object.fromEntries(this.getTraders().map((t) => [t.wallet, t.name ?? null]));
+    return {
+      week: portfolio({ rows, positions, from: weekStart(now, this.tz), to: now, tz: this.tz }),
+      month: portfolio({ rows, positions, from: now - 28 * DAY, to: now, tz: this.tz }),
+      diversification: correlations(snaps),
+      incompleteWeeks: snaps.slice(-4).filter((x) => x.late || x.traders?.some((t) => !t.complete)).map((x) => x.week),
+      names,
+      note: PORTFOLIO_NOTE,
+    };
+  }
+
   /** The saved weeks and one of them (the latest by default), for the dashboard. */
   weekView(key = null) {
     const weeks = listWeeks(this.dir);
@@ -340,6 +429,23 @@ export class TraderIntel {
     const r = k && weeks.includes(k) ? readSnapshot(this.dir, k) : null;
     return { weeks, week: r?.snap ?? null, corrupt: !!r?.corrupt, note: NOTE };
   }
+}
+
+/** The last 7 days' cost drag against the median of the daily cost drag over 30 days (null: too little data). */
+function costDragRatio(rows, w, now, tz) {
+  const swaps = rows.filter((r) => r.k === 'swap' && r.w === w && r.t > now - 30 * DAY && Number.isFinite(r.sol));
+  const cost = (r) => (r.fee ?? 0) + (r.tip ?? 0);
+  const days = new Map();
+  for (const r of swaps) {
+    const d = days.get(dayKey(r.t, tz)) ?? days.set(dayKey(r.t, tz), { cost: 0, vol: 0 }).get(dayKey(r.t, tz));
+    d.cost += cost(r);
+    d.vol += r.sol;
+  }
+  const daily = [...days.values()].filter((d) => d.vol > 0).map((d) => d.cost / d.vol);
+  const recent = swaps.filter((r) => r.t > now - 7 * DAY);
+  const vol = recent.reduce((n, r) => n + r.sol, 0);
+  const med = daily.length >= 5 ? median(daily) : null;
+  return med > 0 && vol > 0 ? recent.reduce((n, r) => n + cost(r), 0) / vol / med : null;
 }
 
 /** Consistency from the weekly snapshots once there are 4 complete weeks (else: positive days). */

@@ -92,6 +92,10 @@ export function weeklyText(snap) {
   if (snap.late) out.push('⚠️ The bot was off at the cut-off, so coins still held are unavailable and no ranks were frozen.');
   const incomplete = list.filter((t) => !t.complete).length;
   if (incomplete) out.push(`⚠️ Incomplete for ${incomplete} trader${incomplete === 1 ? '' : 's'}: the bot wasn't watching the whole week. Nothing is filled in.`);
+  const alerts = list.reduce((n, t) => n + (t.alerts?.length ?? 0), 0) + (snap.botAlerts?.length ?? 0);
+  if (alerts) out.push(`⚠️ ${alerts} alert${alerts === 1 ? '' : 's'} this week (details on the dashboard).`);
+  const p = snap.portfolio;
+  if (p) out.push(`Practice portfolio: realized ${sol(p.realizedSol)} · still held ${sol(p.unrealizedSol)} · net ${netText({ netSol: p.netSol, netComplete: p.netComplete })}`);
   if (!list.length) out.push('', 'No copied traders this week.');
   else {
     out.push('', '<b>Top 5</b>', ...top.map((t, i) => line(t, i)));
@@ -99,4 +103,32 @@ export function weeklyText(snap) {
   }
   out.push('', 'Rankings never change buy sizes, copied wallets or the mode. Details: dashboard → 🏆 Traders.');
   return out.join('\n');
+}
+
+/** New alerts for Telegram (HTML, no buttons). { alerts: [{ name, w, label, rule, values }], more } */
+export function alertsText({ alerts = [], more = 0 }) {
+  const who = (a) => (a.w == null && a.name == null ? 'the bot' : esc(a.name ?? shortWallet(a.w)));
+  const out = ['⚠️ <b>Trader alerts</b> · information only', ...alerts.map((a) => `• ${who(a)} — ${esc(a.label ?? a.rule)}: ${esc(a.values ?? '')}`)];
+  if (more) out.push(`${more} more on the dashboard.`);
+  out.push('Alerts never change copying, buy sizes or the mode. Details: dashboard → 🏆 Traders → Alerts.');
+  return out.join('\n');
+}
+
+/** The portfolio as [figure, this week, last 4 weeks] text rows, for the dashboard. */
+export function portfolioTable({ week, month }) {
+  const row = (label, get) => [label, get(week), get(month)];
+  return [
+    row('Realized (practice)', (p) => sol(p.realizedSol)),
+    row('Still held now (practice)', (p) => sol(p.unrealizedSol)),
+    row('Net (practice)', (p) => netText({ netSol: p.netSol, netComplete: p.netComplete })),
+    row('SOL deployed', (p) => sol(p.deployedSol, { signed: false })),
+    row('Buys / sells', (p) => `${p.buys} / ${p.sells}`),
+    row('Max drawdown', (p) => sol(p.maxDrawdownSol, { signed: false })),
+    row('Current drawdown', (p) => sol(p.currentDrawdownSol, { signed: false })),
+    row('Worst day', (p) => (p.worstDaySol == null ? '—' : sol(p.worstDaySol))),
+    row('Held cost now', (p) => sol(p.openCostSol, { signed: false })),
+    row('Priced share of held cost', (p) => pct(p.pricedShare, { share: true })),
+    row('Largest coin (share of held cost)', (p) => (p.largestCoinShare == null ? '—' : pct(p.largestCoinShare, { share: true }))),
+    row('Coins held through 2+ traders', (p) => String(p.overlap.length)),
+  ];
 }

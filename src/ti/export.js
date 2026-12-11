@@ -77,13 +77,41 @@ export function exportSheets({ view, traders, weeks, rows, names, tz, portfolio 
     rows: traders.map((t) => [t.name ?? '', t.wallet, t.observed.grossNetSol, t.observed.netSol, t.observed.costDragSol, t.observed.costDragPct, t.observed.feesSol, t.observed.tipsSol, t.simulated.entryGapMedianPct, t.simulated.entryGapP90Pct, t.simulated.copyLagMedianSec, t.simulated.copyLagP90Sec]),
   };
 
-  const overview = { name: 'Portfolio Overview', columns: portfolio?.columns ?? [col('Figure'), col('Value')], rows: portfolio?.rows ?? [] };
+  const overview = { name: 'Portfolio Overview', columns: [col('Figure'), col('This week'), col('Last 4 weeks')], rows: portfolio ? portfolioRows(portfolio, name) : [] };
 
   const alertSheet = {
     name: 'Alerts',
     columns: [col('Time (UTC)'), col(`Time (${tz})`), col('Trader'), col('Wallet'), col('Rule'), col('Values'), col('Cleared?')],
-    rows: alerts.map((a) => [timeText(a.t, 'UTC'), timeText(a.t, tz), name(a.w), a.w, a.rule, a.values, a.cleared ? timeText(a.cleared, tz) : 'no']),
+    rows: alerts.map((a) => [timeText(a.t, 'UTC'), timeText(a.t, tz), a.w == null ? 'the whole bot' : name(a.w), a.w ?? '', a.label ?? a.rule, a.values, a.cleared ? timeText(a.cleared, tz) : 'no']),
   };
 
   return [leaderboard, weekly, history, risk, fees, overview, alertSheet];
+}
+
+/** The Portfolio Overview rows: one figure per row, this week and the last 4 weeks. */
+function portfolioRows({ week, month, diversification, incompleteWeeks }, name) {
+  const row = (label, t, get) => [label, { v: get(week), t }, { v: get(month), t }];
+  const wallets = [...new Set([...week.byTrader, ...month.byTrader].map((x) => x.w))];
+  const contribution = (p, w) => p.byTrader.find((x) => x.w === w)?.realizedSol ?? 0;
+  const div = diversification.tooEarly ? `too early (needs ${diversification.minWeeks} complete weeks)` : diversification.pairs.slice(0, 3).map((p) => `${name(p.a) || p.a} / ${name(p.b) || p.b}: ${Math.round(p.r * 100) / 100}`).join('; ');
+  return [
+    row('Realized, practice (SOL)', 'sol', (p) => p.realizedSol),
+    row('Still held now, practice (SOL)', 'sol', (p) => p.unrealizedSol),
+    row('Net, practice (SOL)', 'sol', (p) => p.netSol),
+    row('Net complete?', 'text', (p) => p.netComplete),
+    row('SOL deployed, practice', 'sol', (p) => p.deployedSol),
+    row('Buys', 'int', (p) => p.buys),
+    row('Sells', 'int', (p) => p.sells),
+    row('Max drawdown (SOL)', 'sol', (p) => p.maxDrawdownSol),
+    row('Current drawdown (SOL)', 'sol', (p) => p.currentDrawdownSol),
+    row('Worst day (SOL)', 'sol', (p) => p.worstDaySol),
+    row('Held cost now (SOL)', 'sol', (p) => p.openCostSol),
+    row('Priced share of held cost (%)', 'pct', (p) => pct100(p.pricedShare)),
+    row('Largest coin (% of held cost)', 'pct', (p) => pct100(p.largestCoinShare)),
+    row('Coins held through 2+ traders', 'int', (p) => p.overlap.length),
+    ['Fees and tips, practice', 'included in the practice results (not itemized)', 'included in the practice results (not itemized)'],
+    ['Incomplete weeks (last 4)', incompleteWeeks.length ? incompleteWeeks.join(', ') : 'none', ''],
+    ['Diversification (weekly results)', div, ''],
+    ...wallets.map((w) => row(`Contribution: ${name(w) || w} (SOL)`, 'sol', (p) => contribution(p, w))),
+  ];
 }

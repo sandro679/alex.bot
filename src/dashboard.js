@@ -395,6 +395,17 @@ async function route(ctx, method, pathname, body) {
       const x = await bot.ti.exportXlsx();
       return { download: { name: x.name, type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', data: x.data } };
     }
+    case '/api/ti/alerts': {
+      // Trader Intelligence: alerts and their (read-only) thresholds. Nothing here changes copying.
+      needBot();
+      if (!bot.ti) fail('Trader Intelligence is not running.', 409);
+      return bot.ti.alertsView();
+    }
+    case '/api/ti/portfolio': {
+      needBot();
+      if (!bot.ti) fail('Trader Intelligence is not running.', 409);
+      return await bot.ti.portfolioView();
+    }
     case '/api/ti/week': {
       // Trader Intelligence: the saved weekly snapshots, read-only.
       needBot();

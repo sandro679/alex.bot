@@ -27,6 +27,7 @@ function colName(i) {
 }
 
 function cell(ref, v, type) {
+  if (v && typeof v === 'object' && 'v' in v) ({ v, t: type } = v); // a cell with its own type
   if (typeof v === 'boolean') v = v ? 'yes' : 'no';
   if (typeof v === 'number' && Number.isFinite(v) && type && type !== 'text') {
     const s = STYLE[type];

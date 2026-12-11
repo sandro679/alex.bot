@@ -5,7 +5,7 @@
 import { newRequestId, saveEntry, loadEntry, clearEntry, decide, TEXT as SELL_TEXT, MODES as SELL_MODES } from './sell-status.js';
 import { CHAT_MAX, addToChat, loadChat, chatShown, capSkipLines } from './chat-log.js';
 import { moneyLine } from './money.js';
-import { LEADER_COLUMNS, leaderRow, WEEK_COLUMNS, weekRow } from './ti-view.js';
+import { LEADER_COLUMNS, leaderRow, WEEK_COLUMNS, weekRow, portfolioTable, sol as tiSol } from './ti-view.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -1091,7 +1091,51 @@ async function showKey() {
   }
 }
 
-let tiTab = 'leaderboard'; // or 'week'
+let tiTab = 'leaderboard'; // 'week', 'portfolio' or 'alerts'
+let tiMore = {}; // portfolio / alerts: { loading, data, error }
+async function loadTiMore(kind) {
+  tiMore[kind] = { loading: true };
+  try {
+    tiMore[kind] = { data: await api(`/api/ti/${kind}`, {}) };
+  } catch (e) {
+    tiMore[kind] = { error: e.message };
+  }
+  if (panelView === 'traders' && tiTab === kind) renderPanel(true);
+}
+const tiTable = (head, rows) => h('div', { class: 'ti-wrap' }, h('table', { class: 'ti-table' }, h('thead', {}, h('tr', {}, head.map((c) => h('th', {}, c)))), h('tbody', {}, rows.map((r) => h('tr', {}, r.map((v) => h('td', {}, v)))))));
+const tiWho = (a, names = {}) => (a.w == null ? 'the bot' : a.name ?? names[a.w] ?? `${a.w.slice(0, 4)}…${a.w.slice(-4)}`);
+
+function viewPortfolio() {
+  const st = tiMore.portfolio;
+  if (!st) loadTiMore('portfolio');
+  const d = st?.data;
+  if (!d) return h('div', { class: 'sub' }, st?.error ? `Could not load: ${st.error}` : 'Adding up the practice portfolio…');
+  const contrib = d.month.byTrader.map((t) => [tiWho(t, d.names), tiSol(d.week.byTrader.find((x) => x.w === t.w)?.realizedSol ?? 0), tiSol(t.realizedSol)]);
+  return [
+    h('div', { class: 'tip' }, h('div', { class: 'sub' }, d.note)),
+    tiTable(['Figure', 'This week', 'Last 4 weeks'], portfolioTable(d)),
+    contrib.length ? [h('div', { class: 'row-name', style: 'margin:14px 0 6px' }, h('b', {}, 'Contribution (realized, practice)')), tiTable(['Trader', 'This week', 'Last 4 weeks'], contrib)] : [],
+    h('div', { class: 'sub', style: 'margin-top:10px' }, d.diversification.tooEarly ? `Diversification: too early (needs ${d.diversification.minWeeks} complete weeks of results).` : `Most alike weekly results: ${d.diversification.pairs.slice(0, 3).map((p) => `${tiWho({ w: p.a }, d.names)} / ${tiWho({ w: p.b }, d.names)} ${Math.round(p.r * 100) / 100}`).join(' · ')}`),
+    d.incompleteWeeks.length ? h('div', { class: 'sub' }, `Incomplete weeks: ${d.incompleteWeeks.join(', ')}`) : [],
+  ];
+}
+
+function viewAlerts() {
+  const st = tiMore.alerts;
+  if (!st) loadTiMore('alerts');
+  const d = st?.data;
+  if (!d) return h('div', { class: 'sub' }, st?.error ? `Could not load: ${st.error}` : 'Loading alerts…');
+  const when = (t) => new Date(t).toLocaleString();
+  return [
+    h('div', { class: 'tip' }, h('div', { class: 'sub' }, d.note)),
+    h('div', { class: 'row-name', style: 'margin:0 0 6px' }, h('b', {}, d.active.length ? `Active (${d.active.length})` : 'No active alerts')),
+    d.active.map((a) => h('div', { class: 'sub' }, `⚠️ ${tiWho(a)} — ${a.label}: ${a.values} · since ${when(a.t)}`)),
+    d.recent.some((a) => a.cleared != null) ? [h('div', { class: 'row-name', style: 'margin:14px 0 6px' }, h('b', {}, 'Recently cleared')), d.recent.filter((a) => a.cleared != null).map((a) => h('div', { class: 'sub faint' }, `${tiWho(a)} — ${a.label}: ${when(a.t)} → cleared ${when(a.cleared)}`))] : [],
+    h('div', { class: 'row-name', style: 'margin:14px 0 6px' }, h('b', {}, 'Rules (default thresholds, read-only)')),
+    tiTable(['Rule', 'Fires when', 'Clears when'], d.rules.map((r) => [r.label, r.fires, r.clears])),
+    h('div', { class: 'sub faint' }, 'At most one alert per trader and rule a day, and ten an hour on Telegram. Provisional traders raise none.'),
+  ];
+}
 let tiWeek = null; // { loading, data, error, at }
 async function loadWeek(key = null) {
   tiWeek = { ...tiWeek, loading: true };
@@ -1157,8 +1201,9 @@ async function loadTraders(fresh = false) {
 
 /** Trader Intelligence: the leaderboard of copied wallets (information only). */
 function viewTraders() {
-  const tabs = h('div', { class: 'btns', style: 'margin:0 0 10px' }, btn('Leaderboard', tiTab === 'leaderboard' ? 'sm' : 'ghost sm', () => ((tiTab = 'leaderboard'), renderPanel(true))), btn('Weekly report', tiTab === 'week' ? 'sm' : 'ghost sm', () => ((tiTab = 'week'), (tiWeek = null), renderPanel(true))), btn('⬇ Excel', 'ghost sm', downloadExcel));
-  return [tabs, tiTab === 'week' ? viewWeek() : viewLeaderboard()];
+  const tabs = h('div', { class: 'btns', style: 'margin:0 0 10px' }, btn('Leaderboard', tiTab === 'leaderboard' ? 'sm' : 'ghost sm', () => ((tiTab = 'leaderboard'), renderPanel(true))), btn('Weekly report', tiTab === 'week' ? 'sm' : 'ghost sm', () => ((tiTab = 'week'), (tiWeek = null), renderPanel(true))), btn('Portfolio', tiTab === 'portfolio' ? 'sm' : 'ghost sm', () => ((tiTab = 'portfolio'), (tiMore.portfolio = null), renderPanel(true))), btn('Alerts', tiTab === 'alerts' ? 'sm' : 'ghost sm', () => ((tiTab = 'alerts'), (tiMore.alerts = null), renderPanel(true))), btn('⬇ Excel', 'ghost sm', downloadExcel));
+  const views = { week: viewWeek, portfolio: viewPortfolio, alerts: viewAlerts };
+  return [tabs, (views[tiTab] ?? viewLeaderboard)()];
 }
 
 function viewLeaderboard() {
