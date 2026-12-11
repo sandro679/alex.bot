@@ -1,4 +1,11 @@
-# Alex Bot v4.8.0: changes since v4.7.0
+# Alex Bot v4.8.1: changes since v4.7.0
+
+## v4.8.1 (11 Dec 2026)
+
+- The Overview's profit line can be read and zoomed: point at it (or tap it) for the closed profit
+  and time of a trade; **1h / 24h / 7d / All**; drag across it to zoom in; **Reset zoom** or a
+  double-click shows all of it. Details under "Profit line you can read and zoom" below.
+- Nothing else changed: still practice only, with the live lock on.
 
 ## v4.8.0 in short (practice-only release)
 

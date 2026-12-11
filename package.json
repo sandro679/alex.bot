@@ -1,6 +1,6 @@
 {
   "name": "alex-bot",
-  "version": "4.8.0",
+  "version": "4.8.1",
   "description": "Solana copy-trading bot you control from Telegram. Copies the buys and sells of wallets you choose (including Fomo traders).",
   "type": "module",
   "private": true,
