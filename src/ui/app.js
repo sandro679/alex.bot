@@ -64,6 +64,8 @@ async function api(path, body) {
     }
     throw new Error("Couldn't reach Alex Bot's engine (the connection dropped). Is the black Alex Bot window still open? Try again.");
   }
+  const disposition = res.headers.get('Content-Disposition') ?? '';
+  if (res.ok && disposition.startsWith('attachment')) return { file: await res.blob(), name: /filename="([^"]+)"/.exec(disposition)?.[1] ?? 'download' }; // a file (the Excel export)
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     if (sellAll) {
@@ -1120,6 +1122,27 @@ function viewWeek() {
   ];
 }
 
+/** The Excel workbook from the engine, saved by the browser (a copy stays in data/ti/exports). */
+async function downloadExcel(e) {
+  const b = e.currentTarget;
+  b.disabled = true;
+  try {
+    const { file, name } = await api('/api/ti/export', {});
+    if (!file) throw new Error('The engine did not send the Excel file.');
+    const url = URL.createObjectURL(file);
+    const a = h('a', { href: url, download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    toast(`Saved ${name} (a copy is kept in data/ti/exports).`);
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    b.disabled = false;
+  }
+}
+
 let traders = null; // { loading, data, error, at }
 async function loadTraders(fresh = false) {
   if (traders?.loading) return;
@@ -1134,7 +1157,7 @@ async function loadTraders(fresh = false) {
 
 /** Trader Intelligence: the leaderboard of copied wallets (information only). */
 function viewTraders() {
-  const tabs = h('div', { class: 'btns', style: 'margin:0 0 10px' }, btn('Leaderboard', tiTab === 'leaderboard' ? 'sm' : 'ghost sm', () => ((tiTab = 'leaderboard'), renderPanel(true))), btn('Weekly report', tiTab === 'week' ? 'sm' : 'ghost sm', () => ((tiTab = 'week'), (tiWeek = null), renderPanel(true))));
+  const tabs = h('div', { class: 'btns', style: 'margin:0 0 10px' }, btn('Leaderboard', tiTab === 'leaderboard' ? 'sm' : 'ghost sm', () => ((tiTab = 'leaderboard'), renderPanel(true))), btn('Weekly report', tiTab === 'week' ? 'sm' : 'ghost sm', () => ((tiTab = 'week'), (tiWeek = null), renderPanel(true))), btn('⬇ Excel', 'ghost sm', downloadExcel));
   return [tabs, tiTab === 'week' ? viewWeek() : viewLeaderboard()];
 }
 

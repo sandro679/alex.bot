@@ -388,6 +388,13 @@ async function route(ctx, method, pathname, body) {
       if (job.status === 'done') return { status: 'done', ...job.data };
       return { status: 'running', seconds: Math.round((Date.now() - job.startedAt) / 1000) };
     }
+    case '/api/ti/export': {
+      // Trader Intelligence: the Excel workbook (also saved under data/ti/exports). Read-only.
+      needBot();
+      if (!bot.ti) fail('Trader Intelligence is not running.', 409);
+      const x = await bot.ti.exportXlsx();
+      return { download: { name: x.name, type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', data: x.data } };
+    }
     case '/api/ti/week': {
       // Trader Intelligence: the saved weekly snapshots, read-only.
       needBot();
@@ -713,6 +720,10 @@ export function createDashboardServer(ctx) {
         if (req.headers['x-alex-bot'] !== '1') return send(403, { error: 'Forbidden' });
         const body = req.method === 'POST' ? await readJson(req) : {};
         const result = await route(ctx, req.method, url.pathname, body);
+        if (Buffer.isBuffer(result?.download?.data)) {
+          res.writeHead(200, { 'Content-Type': result.download.type, 'Content-Disposition': `attachment; filename="${result.download.name}"`, ...SECURITY_HEADERS });
+          return res.end(result.download.data);
+        }
         return send(200, result ?? { ok: true });
       }
       const file = STATIC[url.pathname];

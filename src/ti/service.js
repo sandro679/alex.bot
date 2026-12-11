@@ -11,12 +11,16 @@ import { traderMetrics, openHoldings } from './metrics.js';
 import { leaderboard } from './rank.js';
 import { dayKey, weekStart, weekKey } from './time.js';
 import { writeSnapshot, readSnapshot, listWeeks, recentSnapshots, weeklyConsistency, LATE_MS } from './weekly.js';
+import { buildXlsx } from './xlsx.js';
+import { exportSheets } from './export.js';
 import { txCosts } from '../accounting.js';
 
 const DAY = 86_400_000;
 export const WINDOW_DAYS = 30;
 const REFRESH_MS = 10 * 60_000; // a view younger than this is served as is
 const QUOTE_TTL_MS = 10 * 60_000;
+const KEEP_EXPORTS = 12;
+const EXPORT_RE = /^alex-bot-ti-\d{4}-W\d{2}\.xlsx$/;
 const MAX_QUOTES = 40; // sell quotes per refresh, the largest held coins first (the rest: unavailable)
 export const NOTE = 'Information only: rankings and alerts never change buy sizes, copied wallets or the mode, and never enable live trading. Observed = the trader\'s own trades on chain. Simulated = the bot\'s practice copies of that trader. They are never added together.';
 
@@ -221,6 +225,7 @@ export class TraderIntel {
         this.log.warn?.(`Trader Intelligence: could not save today's ranks (${e.message})`);
       }
     }
+    this.lastTraders = traders;
     this.last = { at: to, window: { from, to, days: WINDOW_DAYS }, ranked: lb.ranked, notRanked: lb.notRanked, unreadableLines: bad, droppedRows: this.ledger.dropped, note: NOTE };
     return this.last;
   }
@@ -303,6 +308,29 @@ export class TraderIntel {
       this.log.warn?.(`Trader Intelligence: could not send the weekly summary (${e.message})`);
     }
     return body;
+  }
+
+  /** The seven-sheet workbook: saved as data/ti/exports/alex-bot-ti-YYYY-Www.xlsx (the last 12 kept) and returned. */
+  async exportXlsx() {
+    const view = await this.refresh();
+    const now = this.now();
+    const names = new Map(this.getTraders().map((t) => [t.wallet, t.name ?? '']));
+    const weeks = listWeeks(this.dir).map((key) => ({ key, ...readSnapshot(this.dir, key) }));
+    const { rows } = this.ledger.read(now - WINDOW_DAYS * DAY, now);
+    const data = buildXlsx(exportSheets({ view, traders: this.lastTraders ?? [], weeks, rows, names, tz: this.tz }));
+    const name = `alex-bot-ti-${weekKey(now, this.tz)}.xlsx`;
+    const dir = path.join(this.dir, 'exports');
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = path.join(dir, `${name}.${process.pid}.tmp`);
+      fs.writeFileSync(tmp, data);
+      fs.renameSync(tmp, path.join(dir, name));
+      const all = fs.readdirSync(dir).filter((x) => EXPORT_RE.test(x)).sort();
+      for (const old of all.slice(0, -KEEP_EXPORTS)) fs.rmSync(path.join(dir, old), { force: true });
+    } catch (e) {
+      this.log.warn?.(`Trader Intelligence: could not save the export (${e.message})`);
+    }
+    return { name, data };
   }
 
   /** The saved weeks and one of them (the latest by default), for the dashboard. */
