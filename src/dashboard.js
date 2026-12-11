@@ -388,6 +388,13 @@ async function route(ctx, method, pathname, body) {
       if (job.status === 'done') return { status: 'done', ...job.data };
       return { status: 'running', seconds: Math.round((Date.now() - job.startedAt) / 1000) };
     }
+    case '/api/ti/week': {
+      // Trader Intelligence: the saved weekly snapshots, read-only.
+      needBot();
+      if (!bot.ti) fail('Trader Intelligence is not running.', 409);
+      if (body.key != null && !/^\d{4}-W\d{2}$/.test(String(body.key))) fail('That is not a week (YYYY-Www).', 400);
+      return bot.ti.weekView(body.key ?? null);
+    }
     case '/api/ti/leaderboard': {
       // Trader Intelligence: read-only. Nothing here can change trading.
       needBot();

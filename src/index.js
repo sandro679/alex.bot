@@ -22,6 +22,7 @@ import { preserveOriginal } from './preserve.js';
 import { acquireFolderLock, acquireWalletLock } from './instance-lock.js';
 import { pendingReview } from './recovery.js';
 import { TraderIntel } from './ti/service.js';
+import { weeklyText } from './ui/ti-view.js';
 import { SOL_MINT } from './parse.js';
 
 /** R1.3: the bot stopped without changing anything (see Store.enterSafeStop). */
@@ -221,6 +222,7 @@ async function startLocked(config, { log, locks }) {
         .map((p) => ({ mint: p.mint, costSol: p.costSol, valueSol: p.lastValueSol != null && trader.now() - (p.lastValueAt ?? 0) < 10 * 60_000 ? p.lastValueSol : null })),
     quote: async (mint, amount) => Number(await jupiter.quoteOut(mint, SOL_MINT, amount)) / 1e9,
     isWatching: () => !!stream.isOpen?.(),
+    notify: (snap) => tg.queueNotice({ text: weeklyText(snap) }), // the weekly summary: text only, no buttons
   });
   trader.on('traderSwap', (e) => ti.recordSwap(e));
   trader.on('trade', (e) => ti.recordBot(e));

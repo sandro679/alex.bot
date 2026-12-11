@@ -9,7 +9,8 @@ import path from 'node:path';
 import { Ledger, coverage, BEAT_MS } from './ledger.js';
 import { traderMetrics, openHoldings } from './metrics.js';
 import { leaderboard } from './rank.js';
-import { dayKey } from './time.js';
+import { dayKey, weekStart, weekKey } from './time.js';
+import { writeSnapshot, readSnapshot, listWeeks, recentSnapshots, weeklyConsistency, LATE_MS } from './weekly.js';
 import { txCosts } from '../accounting.js';
 
 const DAY = 86_400_000;
@@ -20,7 +21,7 @@ const MAX_QUOTES = 40; // sell quotes per refresh, the largest held coins first 
 export const NOTE = 'Information only: rankings and alerts never change buy sizes, copied wallets or the mode, and never enable live trading. Observed = the trader\'s own trades on chain. Simulated = the bot\'s practice copies of that trader. They are never added together.';
 
 export class TraderIntel {
-  constructor({ dir, now = () => Date.now(), tz = 'Asia/Tbilisi', log = console, getTraders = () => [], getBotPositions = () => [], quote = null, isWatching = () => true }) {
+  constructor({ dir, now = () => Date.now(), tz = 'Asia/Tbilisi', log = console, getTraders = () => [], getBotPositions = () => [], quote = null, isWatching = () => true, notify = null }) {
     this.dir = dir;
     this.now = now;
     this.tz = tz;
@@ -29,6 +30,7 @@ export class TraderIntel {
     this.getBotPositions = getBotPositions;
     this.quote = quote;
     this.isWatching = isWatching;
+    this.notify = notify; // (snapshot) => void: the weekly summary, sent through the existing outbox
     this.ledger = new Ledger(dir, { now, log });
     this.quoteCache = new Map(); // `${mint}:${amount}` -> { at, sol }
     this.last = null;
@@ -79,6 +81,8 @@ export class TraderIntel {
     this.timers.push(setInterval(() => this.beat(), BEAT_MS));
     this.timers.push(setInterval(safe(() => this.refresh({ force: true })), 30 * 60_000));
     this.timers.push(setInterval(safe(() => this.ledger.prune()), DAY));
+    this.timers.push(setInterval(safe(() => this.weekly()), 10 * 60_000));
+    safe(() => this.weekly())();
     for (const t of this.timers) t.unref?.();
   }
 
@@ -147,7 +151,7 @@ export class TraderIntel {
    * Unrealized at the start of the period comes from the daily record of that day, when watching
    * began before it; otherwise the period's net is marked incomplete.
    */
-  async metricsFor({ from, to, rows, records }) {
+  async metricsFor({ from, to, rows, records, priced = true }) {
     const beats = rows.filter((r) => r.k === 'beat').map((r) => r.t);
     const firstBeat = beats.length ? beats[0] : to;
     const startRec = [...records].reverse().find((r) => r.day <= dayKey(from, this.tz));
@@ -155,7 +159,7 @@ export class TraderIntel {
     const all = [...this.getTraders()].sort((a, b) => String(a.wallet).localeCompare(String(b.wallet)));
     // The largest held coins across all traders get the quotes first.
     const held = all.flatMap((t) => openHoldings(rows, t.wallet, to).map((h) => ({ ...h, wallet: t.wallet }))).sort((a, b) => b.costSol - a.costSol);
-    const quotes = await this.valueHoldings(held);
+    const quotes = priced ? await this.valueHoldings(held) : new Map(); // not priced: unavailable, never today's price
     for (const t of all) {
       const trackingStart = Math.max(firstBeat, Number.isFinite(t.addedAt) ? t.addedAt : 0);
       const started = trackingStart >= from; // nothing was held before watching began
@@ -166,15 +170,15 @@ export class TraderIntel {
         from,
         to,
         quotes,
-        bot: { positions: this.getBotPositions(t.wallet) },
+        bot: { positions: this.getBotPositions(t.wallet).map((p) => (priced ? p : { ...p, valueSol: null })) },
         tz: this.tz,
         trackingStart,
         uStart: started ? 0 : u?.obs ?? 0,
         simUStart: started ? 0 : u?.sim ?? 0,
-        startKnown: started || u != null,
+        startKnown: started || Number.isFinite(u?.obs),
       });
       const cov = coverage(beats, Math.max(from, trackingStart), to);
-      out.push({ ...m, name: t.name ?? null, coverage: cov.share, gaps: cov.gaps });
+      out.push({ ...m, name: t.name ?? null, trackingStart, coverage: cov.share, gaps: cov.gaps });
     }
     return out;
   }
@@ -194,7 +198,7 @@ export class TraderIntel {
     const from = to - WINDOW_DAYS * DAY;
     const { rows, bad } = this.ledger.read(from - 70 * DAY, to); // the whole kept ledger: older buys give the cost of later sales
     const records = this.rankRecords();
-    const traders = await this.metricsFor({ from, to, rows, records });
+    const traders = withConsistency(await this.metricsFor({ from, to, rows, records }), recentSnapshots(this.dir));
     const lb = leaderboard(traders);
     const today = dayKey(to, this.tz);
     // Rank change: against the latest record at least 6 days old (last week).
@@ -224,4 +228,96 @@ export class TraderIntel {
   view() {
     return this.last;
   }
+
+  // ------------------------------------------------------------ weekly snapshots
+
+  /**
+   * Freezes last week (Monday 00:00 local to the next Monday 00:00) into data/ti/weeks, once, after
+   * the cut-off. Taken late (over an hour after the cut-off) it has no prices and no frozen rank:
+   * today's prices are not last week's. A week the bot never watched gets no snapshot.
+   * Returns the new snapshot (also handed to notify) or null.
+   */
+  async weekly() {
+    const now = this.now();
+    const to = weekStart(now, this.tz);
+    const from = weekStart(to - 1, this.tz);
+    const key = weekKey(from, this.tz);
+    if (listWeeks(this.dir).includes(key)) return null;
+    const { rows, bad } = this.ledger.read(to - 100 * DAY, to - 1);
+    if (!rows.some((r) => r.k === 'beat' && r.t >= from)) return null;
+    const late = now - to > LATE_MS;
+    const snaps = recentSnapshots(this.dir).filter((x) => x.from >= from - 28 * DAY);
+    const prev = snaps.at(-1)?.week === weekKey(from - 1, this.tz) ? snaps.at(-1) : null;
+    // Unrealized at the start: last week's own end values when they were priced at the cut-off.
+    const records = prev && !prev.late ? [{ day: dayKey(from, this.tz), u: prev.uEnd }] : this.rankRecords();
+    const week = (await this.metricsFor({ from, to, rows, records, priced: !late })).filter((m) => m.trackingStart < to);
+    let ranks = new Map();
+    if (!late) {
+      const month = withConsistency(await this.metricsFor({ from: to - WINDOW_DAYS * DAY, to, rows, records: this.rankRecords() }), snaps);
+      ranks = new Map(leaderboard(month).ranked.map((r) => [r.wallet, r]));
+    }
+    const prevBy = new Map((prev?.traders ?? []).map((t) => [t.wallet, t]));
+    const diff = (a, b) => (Number.isFinite(a) && Number.isFinite(b) ? a - b : null);
+    const traders = week.map((m) => {
+      const r = ranks.get(m.wallet);
+      const p = prevBy.get(m.wallet);
+      const net = m.observed.netSol;
+      const past = snaps.map((x) => x.traders?.find((t) => t.wallet === m.wallet)?.observed?.netSol).filter(Number.isFinite);
+      const avg = past.length ? past.reduce((a, b) => a + b, 0) / past.length : null;
+      const o = m.observed;
+      return {
+        wallet: m.wallet,
+        name: m.name,
+        complete: m.gaps.length === 0 && m.trackingStart <= from,
+        coverage: m.coverage,
+        observed: { netSol: o.netSol, netComplete: o.netComplete, realizedSol: o.realizedSol, unrealizedSol: o.unrealizedSol, grossNetSol: o.grossNetSol, costDragSol: o.costDragSol, costDragPct: o.costDragPct, feesSol: o.feesSol, tipsSol: o.tipsSol, finished: o.finished, wins: o.wins, winRate: o.winRate, best: o.best, worst: o.worst, openPositions: o.openPositions, unavailable: o.unavailable },
+        simulated: { netSol: m.simulated.netSol, netComplete: m.simulated.netComplete, realizedSol: m.simulated.realizedSol, unrealizedSol: m.simulated.unrealizedSol, buys: m.simulated.buys, sales: m.simulated.sales, entryGapMedianPct: m.simulated.entryGapMedianPct, copyLagMedianSec: m.simulated.copyLagMedianSec },
+        risk: { maxDrawdownSol: m.risk.maxDrawdownSol, maxDrawdownPct: m.risk.maxDrawdownPct, worstDaySol: m.risk.worstDaySol },
+        trades: m.activity.trades,
+        rank: r?.rank ?? null,
+        score: r?.score ?? null,
+        rankChange: r && Number.isFinite(p?.rank) ? p.rank - r.rank : null,
+        vsLastWeek: { netSol: diff(net, p?.observed?.netSol) },
+        vs4WeekAvg: { avgSol: avg, weeks: past.length, diffSol: diff(net, avg) },
+      };
+    });
+    traders.sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || String(a.wallet).localeCompare(String(b.wallet)));
+    const body = JSON.parse(
+      JSON.stringify({
+        week: key,
+        from,
+        to,
+        tz: this.tz,
+        at: now,
+        late,
+        traders,
+        uEnd: Object.fromEntries(week.map((m) => [m.wallet, { obs: m.observed.unrealizedSol, sim: m.simulated.unrealizedSol }])),
+        unreadableLines: bad,
+        note: NOTE,
+      }),
+    );
+    if (!writeSnapshot(this.dir, key, body).written) return null;
+    try {
+      this.notify?.(body);
+    } catch (e) {
+      this.log.warn?.(`Trader Intelligence: could not send the weekly summary (${e.message})`);
+    }
+    return body;
+  }
+
+  /** The saved weeks and one of them (the latest by default), for the dashboard. */
+  weekView(key = null) {
+    const weeks = listWeeks(this.dir);
+    const k = key ?? weeks.at(-1) ?? null;
+    const r = k && weeks.includes(k) ? readSnapshot(this.dir, k) : null;
+    return { weeks, week: r?.snap ?? null, corrupt: !!r?.corrupt, note: NOTE };
+  }
+}
+
+/** Consistency from the weekly snapshots once there are 4 complete weeks (else: positive days). */
+function withConsistency(traders, snaps) {
+  return traders.map((t) => {
+    const c = weeklyConsistency(snaps, t.wallet);
+    return c == null ? t : { ...t, consistency: c };
+  });
 }

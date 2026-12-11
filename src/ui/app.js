@@ -5,7 +5,7 @@
 import { newRequestId, saveEntry, loadEntry, clearEntry, decide, TEXT as SELL_TEXT, MODES as SELL_MODES } from './sell-status.js';
 import { CHAT_MAX, addToChat, loadChat, chatShown, capSkipLines } from './chat-log.js';
 import { moneyLine } from './money.js';
-import { LEADER_COLUMNS, leaderRow } from './ti-view.js';
+import { LEADER_COLUMNS, leaderRow, WEEK_COLUMNS, weekRow } from './ti-view.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -1089,6 +1089,37 @@ async function showKey() {
   }
 }
 
+let tiTab = 'leaderboard'; // or 'week'
+let tiWeek = null; // { loading, data, error, at }
+async function loadWeek(key = null) {
+  tiWeek = { ...tiWeek, loading: true };
+  try {
+    tiWeek = { data: await api('/api/ti/week', key ? { key } : {}), at: Date.now() };
+  } catch (e) {
+    tiWeek = { error: e.message, at: Date.now() };
+  }
+  if (panelView === 'traders') renderPanel(true);
+}
+
+function viewWeek() {
+  if (!tiWeek) loadWeek();
+  const d = tiWeek?.data;
+  if (!d) return h('div', { class: 'sub' }, tiWeek?.error ? `Could not load: ${tiWeek.error}` : 'Loading the weekly reports…');
+  if (d.corrupt) return h('div', { class: 'sub' }, 'This week\'s saved report is damaged. It was kept as it is (a copy was set aside) and is not shown.');
+  const w = d.week;
+  if (!w) return h('div', { class: 'sub' }, 'No weekly report yet. The first one is saved after Monday 00:00 (Tbilisi time) once the bot has watched a week.');
+  const i = d.weeks.indexOf(w.week);
+  const nav = h('div', { class: 'btns', style: 'margin:0 0 8px' }, btn('◀ Older', 'ghost sm', () => loadWeek(d.weeks[i - 1]), i > 0 ? {} : { disabled: true }), h('b', {}, ` ${w.week} `), btn('Newer ▶', 'ghost sm', () => loadWeek(d.weeks[i + 1]), i < d.weeks.length - 1 ? {} : { disabled: true }));
+  return [
+    nav,
+    w.late ? h('div', { class: 'sub' }, '⚠️ The bot was off at the cut-off, so coins still held are unavailable and no ranks were frozen.') : [],
+    w.traders.some((t) => !t.complete) ? h('div', { class: 'sub' }, '⚠️ Incomplete weeks are marked: the bot was not watching the whole week. Nothing is filled in.') : [],
+    w.traders.length
+      ? h('div', { class: 'ti-wrap' }, h('table', { class: 'ti-table' }, h('thead', {}, h('tr', {}, WEEK_COLUMNS.map((c) => h('th', {}, c)))), h('tbody', {}, w.traders.map((t) => h('tr', { class: t.complete ? '' : 'prov' }, weekRow(t).map((v) => h('td', {}, v)))))))
+      : h('div', { class: 'sub' }, 'No copied traders that week.'),
+  ];
+}
+
 let traders = null; // { loading, data, error, at }
 async function loadTraders(fresh = false) {
   if (traders?.loading) return;
@@ -1103,6 +1134,11 @@ async function loadTraders(fresh = false) {
 
 /** Trader Intelligence: the leaderboard of copied wallets (information only). */
 function viewTraders() {
+  const tabs = h('div', { class: 'btns', style: 'margin:0 0 10px' }, btn('Leaderboard', tiTab === 'leaderboard' ? 'sm' : 'ghost sm', () => ((tiTab = 'leaderboard'), renderPanel(true))), btn('Weekly report', tiTab === 'week' ? 'sm' : 'ghost sm', () => ((tiTab = 'week'), (tiWeek = null), renderPanel(true))));
+  return [tabs, tiTab === 'week' ? viewWeek() : viewLeaderboard()];
+}
+
+function viewLeaderboard() {
   if (!traders || (!traders.loading && Date.now() - traders.at > 10 * 60_000)) loadTraders();
   const d = traders?.data;
   const head = h('div', { class: 'row-name', style: 'margin:0 0 10px' }, h('b', {}, d ? `Last ${d.window?.days ?? 30} days` : 'Leaderboard'), btn(traders?.loading ? 'Working…' : 'Refresh', 'ghost sm', () => loadTraders(true), traders?.loading ? { disabled: true } : {}));
