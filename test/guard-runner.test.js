@@ -14,6 +14,9 @@ import { LIVE_LOCK } from '../src/wallet-identity.js';
 import './helpers.js';
 
 const FX = path.join('test', 'fixtures', 'guard');
+// The nested run's summary line: TAP ("# pass 1", Node 22 when not on a terminal) or spec ("ℹ pass 1", Node 26).
+const PASS_1 = /^(?:#|ℹ) pass 1$/m;
+const ANY_PASS = /^(?:#|ℹ) pass /m;
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'alexbot-guard-runner-'));
 
 /** Runs test/run.mjs as `npm test` would, outside this run's own guard and tripwire. */
@@ -38,7 +41,7 @@ test('G1: a clean run passes and reports the guard', () => {
 
 test('G2: a test that catches its own blocked connection still fails the run', () => {
   const r = runner([path.join(FX, 'outside-caught.mjs')]);
-  assert.match(r.out, /# pass 1/, 'the test itself passed');
+  assert.match(r.out, PASS_1, 'the test itself passed');
   assert.notEqual(r.code, 0);
   assert.match(r.out, /GUARD FAILED: 1 blocked outside connection/);
   assert.match(r.out, /outside connection blocked: 203\.0\.113\.9:9/);
@@ -134,10 +137,10 @@ test('G13: proxy settings are refused or removed, so no request can leave throug
   const refused = runner([path.join(FX, 'clean.mjs')], { NODE_OPTIONS: '--use-env-proxy' });
   assert.equal(refused.code, 4);
   assert.match(refused.out, /--use-env-proxy/);
-  assert.doesNotMatch(refused.out, /# pass/, 'no test ran');
+  assert.doesNotMatch(refused.out, ANY_PASS, 'no test ran');
   const env = runner([path.join(FX, 'proxy-env.mjs')], { HTTPS_PROXY: 'http://127.0.0.1:9', HTTP_PROXY: 'http://127.0.0.1:9', https_proxy: 'http://127.0.0.1:9', NODE_USE_ENV_PROXY: '1' });
   assert.equal(env.code, 0, env.out);
-  assert.match(env.out, /# pass 1/);
+  assert.match(env.out, PASS_1);
 });
 
 test('G11: the runner itself starts the self-test first and refuses to run tests when it fails', () => {
