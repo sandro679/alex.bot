@@ -1154,3 +1154,33 @@ Information only, practice data only. `src/ti/` imports only its own files, `acc
 - The no-live tripwire can now arm another copy of the bot (`armCopy`): v4.7.0's own trader, store and
   Jupiter classes get the same tripwires before any of its code runs (v4.7.0 has no safety lock). The
   tripwire self-test covers the five routes on another copy.
+
+## Release package: exact committed bytes
+
+- The first Windows run on the release-candidate zip failed 5 tests: the zip held CRLF files, because
+  `git archive` follows `core.autocrlf`, which Git for Windows turns on system-wide.
+  `tools/security/make-backup.mjs` now archives with `core.autocrlf=false`, and a security test checks
+  that the files in the zip are byte for byte the committed ones while `core.autocrlf` is on.
+
+## Dashboard redesign and button check (approved 11 Dec)
+
+- New look, same screens and the same element ids: dark harbour-blue glass panels with a lit top
+  edge, champagne for the main buttons, Bahnschrift for money and numbers, sentence-case labels, line
+  icons in the menu and the round top-bar buttons (with names for screen readers). Blur only on what
+  floats (pop-ups, messages, and the side panels when they cover the page). The top bar keeps one line
+  down to 1024 px and wraps into three rows on a phone. Reduced motion is respected.
+- Names match: the top tab "Rules" is now "Settings" and the menu item "Smart wallets" is "Wallets",
+  as their panels are titled; the mode badge reads "Practice".
+- Money panel: with the safety lock on (always, in this version) it shows a disabled
+  "🔒 Real money is locked" with the reason, instead of offering "Switch to real money…".
+- Report card: an unknown look-back period reads "No recent Solana trades" / "so far" instead of
+  "the last ? hours".
+- Fixed: "Check first" redrew the Wallets panel and emptied the copy form, so the next "Copy" failed;
+  and typed but unsaved settings could vanish when an update from the bot redrew the panel. Typing in
+  both forms now stays until it is copied or saved, or another panel is opened (`src/ui/drafts.js`).
+- Every button and tab was clicked in the browser against a practice-only copy
+  (`test/long/dashboard-demo.mjs`: fake services, live lock on). Not clicked on purpose: revealing the
+  bot wallet's key, and the outside links (Solscan, DEX Screener). `test/dashboard-buttons.test.js`
+  checks that every route a button calls is served, every menu item opens the screen it names, a
+  button without an action is disabled, the Money panel never offers real money while locked, the
+  balance check keeps practice on, and typed form values survive a redraw.

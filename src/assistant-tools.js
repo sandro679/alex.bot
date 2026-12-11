@@ -117,7 +117,7 @@ export function gradeWallet(r, now = Date.now()) {
   const info = (t) => reasons.push({ kind: 'info', text: t });
   if (!r.trades_found) {
     bad('No Solana buys or sells seen');
-    return { grade: '?', score: null, verdict: `No Solana trades in the last ${r.looked_back_hours ?? '?'} hours, so there is nothing to copy. They may trade on another chain, or not at the moment.`, reasons, finished: 0 };
+    return { grade: '?', score: null, verdict: `No ${r.looked_back_hours != null ? `Solana trades in the last ${r.looked_back_hours} hours` : 'recent Solana trades'}, so there is nothing to copy. They may trade on another chain, or not at the moment.`, reasons, finished: 0 };
   }
   let score = 50;
   const won = r.round_trips_won ?? 0;
@@ -249,7 +249,7 @@ export function gradeWallet(r, now = Date.now()) {
     // reads like "don't copy" (lack of data is not a minus).
     info(n ? 'Check again in a few days, when more of their trades have finished' : 'They may hold coins for days. Check again later, and use their profile stats meanwhile');
     const what = n ? `only ${n} finished trade${n === 1 ? '' : 's'}` : 'no finished trades';
-    return { grade: '?', score: null, verdict: `Can't grade yet: ${what} in the last ${r.looked_back_hours ?? '?'} h.`, reasons, finished: n, win_rate: null, avg_result_pct: null, median_hold_min: medianHold, total_sol: r.round_trips_total_sol ?? 0, ...extra };
+    return { grade: '?', score: null, verdict: `Can't grade yet: ${what} ${r.looked_back_hours != null ? `in the last ${r.looked_back_hours} h` : 'so far'}.`, reasons, finished: n, win_rate: null, avg_result_pct: null, median_hold_min: medianHold, total_sol: r.round_trips_total_sol ?? 0, ...extra };
   }
   score = Math.max(0, Math.min(100, score));
   let grade = score >= 80 ? 'A' : score >= 65 ? 'B' : score >= 50 ? 'C' : score >= 35 ? 'D' : 'F';

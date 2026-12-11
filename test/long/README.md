@@ -165,3 +165,16 @@ The v4.7.0 copy must be inside the temp folder (never the installed one). `--fre
 copy to be a fresh extract of the package inside the temp folder: the setup writes `.env`,
 `bot-wallet.json` and `data\` into it. Prints a `CHECK ok:` line per check and a `DONE` line; exits 1
 on the first failed check.
+
+# Dashboard demo copy (`dashboard-demo.mjs`, v4.8.0)
+
+A practice-only copy of the whole app with fake services, for clicking through the dashboard in a
+browser: three copied wallets, three closed and three open practice positions, live lock on. Refuses
+to run without the tripwire; the data folder is a new temp folder.
+
+```
+node test/run.mjs --script test/long/dashboard-demo.mjs [--minutes 60]
+```
+
+Prints `DEMO ready (practice only, live lock on): <url>` and ends after the minutes, on Ctrl+C, or when
+Quit is pressed in the dashboard.

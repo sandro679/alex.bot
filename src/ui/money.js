@@ -16,3 +16,12 @@ export function moneyLine(m) {
   parts.push(`net ${s(m.net_sol)} SOL${m.net_complete ? '' : ' (incomplete)'}`);
   return parts.join(' · ');
 }
+
+/**
+ * v4.8.0: what the Money panel offers. Back to practice is always allowed; real money only when the
+ * safety lock is known to be off (it is on in this version, so the panel shows it locked).
+ */
+export function moneyAction({ mode, liveLock } = {}) {
+  if (mode === 'live') return 'back-to-practice';
+  return liveLock === false ? 'go-live' : 'locked';
+}

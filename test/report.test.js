@@ -31,6 +31,11 @@ test('report card: no Solana trades means "?" and a plain explanation; few finis
   const none = gradeWallet(base({ trades_found: 0, looked_back_hours: 50 }), NOW);
   assert.equal(none.grade, '?');
   assert.match(none.verdict, /No Solana trades in the last 50 hours/);
+  // No transactions at all: how far back is unknown, and the card never shows "the last ? hours".
+  const empty = gradeWallet(base({ trades_found: 0, looked_back_hours: null }), NOW);
+  assert.equal(empty.verdict, 'No recent Solana trades, so there is nothing to copy. They may trade on another chain, or not at the moment.');
+  const few0 = gradeWallet(base({ looked_back_hours: null, round_trips_won: 2, round_trips_lost: 0, round_trips_total_sol: 2, round_trips: [trip(300, 600), trip(200, 400)] }), NOW);
+  assert.equal(few0.verdict, "Can't grade yet: only 2 finished trades so far.");
   const few = gradeWallet(base({ round_trips_won: 2, round_trips_lost: 0, round_trips_total_sol: 2, round_trips: [trip(300, 600), trip(200, 400)] }), NOW);
   assert.equal(few.grade, '?');
   assert.equal(few.verdict, "Can't grade yet: only 2 finished trades in the last 30 h.");

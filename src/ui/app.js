@@ -4,7 +4,8 @@
 
 import { newRequestId, saveEntry, loadEntry, clearEntry, decide, TEXT as SELL_TEXT, MODES as SELL_MODES } from './sell-status.js';
 import { CHAT_MAX, addToChat, loadChat, chatShown, capSkipLines } from './chat-log.js';
-import { moneyLine } from './money.js';
+import { moneyLine, moneyAction } from './money.js';
+import { createDrafts } from './drafts.js';
 import { LEADER_COLUMNS, leaderRow, WEEK_COLUMNS, weekRow, portfolioTable, sol as tiSol } from './ti-view.js';
 
 const $ = (sel) => document.querySelector(sel);
@@ -237,6 +238,7 @@ let setupBusy = false;
 let lastTradeAt = 0;
 let firstDash = true;
 let settingsDirty = false;
+const drafts = createDrafts(); // typing in the wallet and settings forms survives a redraw
 let posTab = null;
 let lastSig = '';
 
@@ -636,12 +638,13 @@ async function onSubmit(e) {
 
 // ===================================================================== side panel ("the bot's desk")
 
-const PANEL_TITLES = { team: '🤖 Your team', positions: '📊 Positions', results: '💰 Results', wallets: '👛 Wallets', settings: '⚙️ Settings', money: '🔑 Money', pc: '💻 This PC', traders: '🏆 Traders' };
+const PANEL_TITLES = { team: 'Team', positions: 'Positions', results: 'Results', wallets: 'Wallets', settings: 'Settings', money: 'Money', pc: 'This PC', traders: 'Traders' };
 
 function openPanel(view) {
   const changed = panelView !== view;
   panelView = view;
   settingsDirty = false;
+  if (changed) drafts.clear();
   $('#side').classList.remove('open');
   renderPanel(true);
   if (changed) $('#panel-body').scrollTop = 0;
@@ -962,9 +965,9 @@ async function resumeWallet(button, w) {
 }
 
 function viewWallets() {
-  const check = h('input', { class: 'field', type: 'text', placeholder: 'Any wallet address', autocomplete: 'off', spellcheck: 'false' });
-  const address = h('input', { class: 'field', type: 'text', placeholder: 'Wallet address to copy', autocomplete: 'off', spellcheck: 'false' });
-  const name = h('input', { class: 'field', type: 'text', placeholder: 'Name (optional)', maxlength: '30', autocomplete: 'off' });
+  const check = drafts.field(h('input', { class: 'field', type: 'text', placeholder: 'Any wallet address', autocomplete: 'off', spellcheck: 'false' }), 'wal:check');
+  const address = drafts.field(h('input', { class: 'field', type: 'text', placeholder: 'Wallet address to copy', autocomplete: 'off', spellcheck: 'false' }), 'wal:address');
+  const name = drafts.field(h('input', { class: 'field', type: 'text', placeholder: 'Name (optional)', maxlength: '30', autocomplete: 'off' }), 'wal:name');
   return [
     h('div', { class: 'set-title' }, '🔍 Check a trader before copying'),
     h('div', { class: 'set-hint', style: 'margin-bottom:8px' }, 'Grades their recent trades A–F: win rate, average result, how long they hold.'),
@@ -973,7 +976,11 @@ function viewWallets() {
     h('div', { class: 'set-title', style: 'margin-top:16px' }, '＋ Copy a wallet'),
     h('div', { class: 'form', style: 'margin-top:8px' }, address, h('div', { class: 'btns', style: 'margin:0' }, name, btn('Check first', 'ghost', () => runReport(address.value)), btn('Copy', 'primary', async (e) => {
       const r = await act(e.target, () => api('/api/wallets/add', { address: address.value.trim(), name: name.value.trim() }), 'Now copying this wallet');
-      if (r) push({ type: 'event', text: `Started copying ${name.value.trim() || fmt.short(address.value.trim())}` });
+      if (r) {
+        drafts.clear('wal:address');
+        drafts.clear('wal:name');
+        push({ type: 'event', text: `Started copying ${name.value.trim() || fmt.short(address.value.trim())}` });
+      }
     }))),
     h('div', { style: 'margin-top:14px' }),
     S.wallets.length
@@ -1011,12 +1018,10 @@ const SETTING_GROUPS = [
 function viewSettings() {
   const row = (s) => {
     if (s.toggle) {
-      const box = h('input', { type: 'checkbox', class: 'switch', 'data-name': s.name, 'data-toggle': '1', onchange: () => (settingsDirty = true) });
-      box.checked = !!Number(s.value);
+      const box = drafts.field(h('input', { type: 'checkbox', class: 'switch', 'data-name': s.name, 'data-toggle': '1', onchange: () => (settingsDirty = true) }), `set:${s.name}`, !!Number(s.value));
       return h('label', { class: 'setting' }, h('span', { class: 'grow' }, h('b', {}, s.short ?? s.label), s.hint ? h('span', { class: 'set-hint' }, s.hint) : null), box);
     }
-    const i = h('input', { class: 'field', type: 'number', step: s.int ? '1' : 'any', min: s.min, max: s.max, 'data-name': s.name, oninput: () => (settingsDirty = true) });
-    i.value = s.value;
+    const i = drafts.field(h('input', { class: 'field', type: 'number', step: s.int ? '1' : 'any', min: s.min, max: s.max, 'data-name': s.name, oninput: () => (settingsDirty = true) }), `set:${s.name}`, s.value);
     return h('label', { class: 'setting' }, h('span', { class: 'grow' }, h('b', {}, s.short ?? s.label), s.hint ? h('span', { class: 'set-hint' }, s.hint) : null), i);
   };
   const known = new Set(SETTING_GROUPS.map((g) => g[0]));
@@ -1027,13 +1032,18 @@ function viewSettings() {
     groups.map(([title, sub, list]) => (list.length ? h('div', { class: 'set-group' }, h('div', { class: 'set-title' }, title), sub ? h('div', { class: 'set-hint' }, sub) : null, h('div', { class: 'form' }, list.map(row))) : null)),
     h('div', { class: 'btns', style: 'margin-top:14px' }, btn('Save settings', 'primary', async (e) => {
       const values = Object.fromEntries([...document.querySelectorAll('#panel-body input[data-name]')].map((i) => [i.dataset.name, i.dataset.toggle ? (i.checked ? '1' : '0') : i.value]));
-      if (await act(e.target, () => api('/api/settings', { values }), 'Settings saved')) settingsDirty = false;
+      if (await act(e.target, () => api('/api/settings', { values }), 'Settings saved')) {
+        settingsDirty = false;
+        drafts.clear('set:');
+      }
     })),
   ];
 }
 
+const LIVE_LOCKED = 'This version is practice only: live trading is locked, so the bot never trades with real money.';
 function viewMoney() {
   const live = S.mode === 'live';
+  const action = moneyAction({ mode: S.mode, liveLock: S.safety?.liveLock });
   return [
     h('div', { class: 'stat' }, h('div', {}, h('div', { class: 'k' }, 'Mode'), h('div', { class: 'v' }, live ? '💰 Live' : '🧪 Practice')), h('div', {}, h('div', { class: 'k' }, 'Bot wallet'), h('div', { class: 'v' }, S.wallet.balanceSol != null ? `${fmt.sol(S.wallet.balanceSol)} SOL` : '–'))),
     h('div', { class: 'sub' }, 'Bot wallet address (send SOL here from Phantom or an exchange):'),
@@ -1044,7 +1054,13 @@ function viewMoney() {
       btn('Copy address', 'ghost sm', () => navigator.clipboard.writeText(S.wallet.address).then(() => toast('Address copied'))),
       link(`https://solscan.io/account/${S.wallet.address}`, 'Solscan'),
     ),
-    h('div', { class: 'btns', style: 'margin-top:16px' }, live ? btn('🧪 Back to practice', '', (e) => act(e.target, () => api('/api/mode', { mode: 'practice' }), 'Back to practice mode')) : btn('💰 Switch to real money…', 'primary', goLive), btn('🔑 Open in Phantom…', 'ghost', showKey)),
+    h(
+      'div',
+      { class: 'btns', style: 'margin-top:16px' },
+      action === 'back-to-practice' ? btn('🧪 Back to practice', '', (e) => act(e.target, () => api('/api/mode', { mode: 'practice' }), 'Back to practice mode')) : action === 'go-live' ? btn('💰 Switch to real money…', 'primary', goLive) : btn('🔒 Real money is locked', 'ghost', null, { disabled: true, title: LIVE_LOCKED }),
+      btn('🔑 Open in Phantom…', 'ghost', showKey),
+    ),
+    action === 'locked' ? h('p', { class: 'sub' }, LIVE_LOCKED) : null,
   ];
 }
 
@@ -1507,7 +1523,7 @@ function renderEquity() {
           live ? h('span', { class: 'faint' }, `${fmt.sol(equitySol)} SOL in the bot`) : h('span', { class: 'faint' }, 'pretend money, real prices'),
         ),
       ),
-      h('div', { class: 'eq-right' }, h('span', { class: `mode-pill ${S.mode}` }, live ? '● LIVE' : '🧪 Practice'), todayChip()),
+      h('div', { class: 'eq-right' }, h('span', { class: `mode-pill ${S.mode}` }, live ? 'Live' : 'Practice'), todayChip()),
     );
     const c = chartMarkup(d.curve);
     fill(
@@ -1880,12 +1896,22 @@ function renderHead() {
       if (open) acts.push(btn(`Sell all (${open})`, 'danger sm', (e) => sellEverything(e.target)));
     }
     acts.push(btn(S.paused ? '▶ Resume' : '⏸ Pause', S.paused ? 'primary sm' : 'sm', (e) => act(e.target, () => api('/api/pause', { paused: !S.paused }), S.paused ? 'Copying buys again' : 'Paused: no new buys')));
-    acts.push(h('button', { type: 'button', class: 'icon-btn', title: soundOn ? 'Sounds and pop-ups are on (click to turn off)' : 'Sounds and pop-ups are off (click to turn on)', onclick: toggleSound }, soundOn ? '🔔' : '🔕'));
-    acts.push(h('button', { type: 'button', class: 'icon-btn', title: 'Show / hide the side panel', onclick: () => (panelView ? ((panelView = null), renderPanel()) : openPanel('team')) }, '▤'));
+    const soundTitle = soundOn ? 'Sounds and pop-ups are on (click to turn off)' : 'Sounds and pop-ups are off (click to turn on)';
+    acts.push(h('button', { type: 'button', class: 'icon-btn', title: soundTitle, 'aria-label': soundTitle, onclick: toggleSound }, lineIcon(soundOn ? ICONS.bell : ICONS.bellOff)));
+    acts.push(h('button', { type: 'button', class: 'icon-btn', title: 'Show / hide the side panel', 'aria-label': 'Show / hide the side panel', onclick: () => (panelView ? ((panelView = null), renderPanel()) : openPanel('team')) }, lineIcon(ICONS.panel)));
   }
-  acts.push(h('button', { type: 'button', class: 'icon-btn', title: 'Quit Alex Bot', onclick: quitApp }, '⏻'));
+  acts.push(h('button', { type: 'button', class: 'icon-btn', title: 'Quit Alex Bot', 'aria-label': 'Quit Alex Bot', onclick: quitApp }, lineIcon(ICONS.power)));
   fill($('#head-actions'), acts);
 }
+
+/** A line icon (stroke drawn in the page's colours) for the round icon buttons. */
+const lineIcon = (d) => svgEl(`<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`, 'ic-wrap');
+const ICONS = {
+  bell: '<path d="M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.5H5z"/><path d="M10 20.5a2 2 0 0 0 4 0"/>',
+  bellOff: '<path d="M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.5H5z"/><path d="M10 20.5a2 2 0 0 0 4 0"/><path d="M4 4l16 16"/>',
+  panel: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/>',
+  power: '<path d="M12 3.5v8"/><path d="M7.2 6.7a7 7 0 1 0 9.6 0"/>',
+};
 
 /** A small "+0.012 · 3/4" badge: closed profit and wins/closed trades from copying this wallet. */
 function scoreBadge(sc) {

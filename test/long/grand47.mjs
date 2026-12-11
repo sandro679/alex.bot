@@ -1063,7 +1063,7 @@ const UI_ACTIONS = [
   ...['positions', 'results', 'wallets', 'settings', 'team', 'money'].map((v) => `document.querySelector('#side-nav [data-view="${v}"]').click()`),
   `document.querySelector('#panel-close')?.click()`,
   `document.querySelector('#panel-body') && (document.querySelector('#panel-body').scrollTop = 99999)`,
-  `[...document.querySelectorAll('#head-actions button')].find((b) => /🔔|🔕/.test(b.textContent))?.click()`,
+  `[...document.querySelectorAll('#head-actions button')].find((b) => /Sounds and pop-ups/.test(b.title))?.click()`,
   `(() => { const b = [...document.querySelectorAll('#head-actions button')].find((x) => /Sell all/.test(x.textContent)); if (!b) return; b.click(); setTimeout(() => [...document.querySelectorAll('#modal-box button')].find((x) => x.textContent === 'Cancel')?.click(), 600); })()`,
   `(() => { document.querySelector('#tabs [data-tab="chat"]').click(); const i = document.querySelector('#input'); i.value = ['how am I doing', 'is my team working', 'what do I hold', 'which wallet is best', 'results'][Math.floor(Math.random() * 5)]; document.querySelector('#composer').requestSubmit(); })()`,
   `(() => { document.querySelector('#side-nav [data-view="wallets"]').click(); setTimeout(() => { const i = document.querySelector('#panel-body input.field'); if (!i) return; i.value = ${JSON.stringify(traders.map((x) => x.a))}[Math.floor(Math.random() * 6)]; [...document.querySelectorAll('#panel-body button')].find((b) => b.textContent === 'Check')?.click(); }, 500); })()`,

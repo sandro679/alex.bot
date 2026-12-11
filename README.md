@@ -148,7 +148,7 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 - **🔔 Sounds and Windows pop-ups** when a trade is copied or sold. Click the bell to turn them on or off. Windows asks once if pop-ups are allowed.
 - **Mini price charts:** the last hour of each open coin, in Positions and on the Overview. Click a coin to open its chart.
 
-**Off until you turn them on in Rules** (so your practice results stay comparable):
+**Off until you turn them on in Settings** (so your practice results stay comparable):
 - **Pause a wallet after N losses in a row** (`autopause`): stops copying that wallet's buys and tells you. Its sells are still copied. Turn it back on in Wallets or with `/resume NAME`.
 - **Sell half at +%** (`ladder`): take-profit ladder. Sells half once a coin is up that much, and the rest rides with the trailing stop.
 - **Smart buy size** (`smartsize`): after 5 closed trades, 1.5× on wallets that win 60%+ and are up, 0.5× on weak ones.
@@ -171,9 +171,9 @@ The look is now black glass with gold, so gold means the brand and green or red 
 Alex Bot opens like a trading terminal:
 
 - **Start-up screen:** the glowing robot shows what it switched on (live feed, phone app, scam guard, auto exit, AI).
-- **Top bar:** tabs (Overview · Chat · Wallets · Rules), the live/practice light, how long it has been running, and your bot wallet.
+- **Top bar:** tabs (Overview · Chat · Wallets · Settings), the live/practice light, how long it has been running, and your bot wallet. On a narrow window it wraps into rows; the ☰ button opens the menu.
 - **Coin ticker:** the coins you hold and recently closed, with their profit.
-- **Overview:** your profit (or equity in live mode) with a glowing profit line, copied / win rate / best trade / max drawdown, the **wallet radar** (each wallet you copy as a blip, closer to the middle when it traded recently), the **agent cards** (Watcher, Guard, Copier, Exit checker, Watchdog), **positions**, **profit by coin** tiles and a live **copy log**.
+- **Overview:** your profit (or equity in live mode) with a profit line, copied / win rate / best trade / max drawdown, the **wallet radar** (each wallet you copy as a blip, closer to the middle when it traded recently), the **agent cards** (Watcher, Guard, Copier, Exit checker, Watchdog), **positions**, **profit by coin** tiles and a live **copy log**.
 - **Chat:** talk to the AI, see trade cards and set things up, as before.
 
 Every number is real: it comes from your own trades (practice or live). Nothing is made up to look good.
@@ -205,7 +205,7 @@ Like Grok Bot's team of agents, Alex Bot has **9 workers that run at the same ti
 
 ## Going live (real money)
 
-**Not available in v4.8.0:** the safety lock (below) refuses live mode, so these steps don't switch to real money. Don't fund the bot wallet for now.
+**Not available in v4.8.0:** the safety lock (below) refuses live mode, so these steps don't switch to real money, and the Money panel shows **🔒 Real money is locked** instead of the button in step 3. Don't fund the bot wallet for now.
 
 1. Watch practice mode for 1–2 weeks. Is the profit positive?
 2. **Fund the bot wallet:** in the app, go to **Money** → **Copy address**, and send a small amount of SOL there from Phantom or an exchange.
