@@ -1043,3 +1043,29 @@ Only `test/long/grand47.mjs` and `test/long/README.md` change; no bot code.
   and load.
 - **Tests:** new `test/skip-display.test.js` (12). The existing summary test (`trader.test.js`, which
   adds skips straight to the list) passes unchanged. Mutation checks 12/12.
+
+## Step 5: network guard inside `npm test` (approved 11 Dec)
+
+- `npm test` (`test/run.mjs`) now loads the network guard into every test process itself, like the
+  no-live tripwire; `--script` runs (the long tests) get it too, so no `NODE_OPTIONS`/`GUARD_LOG` is
+  needed any more. After the run the guard's log is checked: a blocked outside connection, a
+  `bot-wallet.json` or `.env` opened outside the temp folder, an unreadable or invalid log, or fewer
+  guarded processes than test files fails the run, even when every test passed. Prints `GUARD OK …`.
+  An outer `GUARD_LOG` (Windows runner) still receives the records.
+- **Self-test before every run** (`test/guard-selftest.mjs`, `guard-probe.mjs`, `guard-probe-spy.mjs`):
+  a probe process with a spy loaded under the guard tries outside connections five ways (`net` by
+  address and by name, `http`, `https`, `fetch`), one local connection and two key-file opens at
+  paths that don't exist. Tests don't start unless the guard stopped and recorded every outside
+  attempt, the spy saw none (so nothing could leave the computer even with a broken guard), the local
+  connection worked and the tripwire loaded.
+- Proxy settings (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, lower case too, `NODE_USE_ENV_PROXY`) are
+  removed for the tests and the probe, and `NODE_OPTIONS` with `--use-env-proxy` is refused: a local
+  proxy would count as local and forward requests outside (found in the independent review).
+- Tests: `test/guard-runner.test.js` (14) with fixtures in `test/fixtures/guard/`. Mutation checks
+  11/11. Not covered: the "fewer guarded processes than test files" check (as with the tripwire's
+  count, one missing process can hide behind the runner's own).
+- Known guard gaps found in the review, older than Step 5 and left for v4.9.0: callback `fs.readFile`,
+  `fs.open`, `createReadStream` and `fs.promises.open` aren't watched; direct `dns.*`, UDP and a custom
+  `lookup` returning an outside address aren't covered. No test or bot code uses these on key files or
+  outside addresses today.
+- Not changed: the guard's rules, the tripwire, the bot, the security tests.
