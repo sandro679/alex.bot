@@ -224,6 +224,19 @@ test('backups: written outside the project, scanned, and equal to the tracked fi
   assert.deepEqual(scanBundle(r.bundle).hits, []);
 });
 
+test('backups: the zip holds the exact committed bytes, whatever core.autocrlf says (Git for Windows sets it)', NEEDS_GIT_UNZIP, () => {
+  const dir = cloneWithHook();
+  git(dir, 'config', 'core.autocrlf', 'true'); // as Git for Windows' system settings do
+  const out = tmp('sec-backups-');
+  const r = makeBackup({ repo: dir, outDir: out, stamp: 'eol' });
+  assert.equal(r.ok, true, r.hits.join('; '));
+  for (const f of ['package.json', 'src/trader.js', 'README.md', 'Start Alex Bot.bat']) {
+    const inZip = execFileSync('unzip', ['-p', r.zip, `alex-bot/${f}`]);
+    const committed = execFileSync('git', ['-C', dir, 'show', `HEAD:${f}`]);
+    assert.ok(inZip.equals(committed), `${f} in the zip differs from the commit (line endings converted)`);
+  }
+});
+
 test('backups: refused inside the project folder', () => {
   assert.throws(() => makeBackup({ repo: REPO, outDir: path.join(REPO, 'backups'), stamp: 'x' }), /inside the project folder/);
   fs.rmSync(path.join(REPO, 'backups'), { recursive: true, force: true });

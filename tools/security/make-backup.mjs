@@ -20,7 +20,8 @@ export function makeBackup({ repo, outDir = '/mnt/user-data/outputs/backups', re
   const label = ref.replace(/[^A-Za-z0-9._-]/g, '_');
   const zip = path.join(out, `alex-bot-${label}-${stamp}.zip`);
   const bundle = path.join(out, `alex-bot-${label}-${stamp}.bundle`);
-  execFileSync('git', ['-C', root, 'archive', '--format=zip', '--prefix=alex-bot/', '-o', zip, ref]);
+  // core.autocrlf=false: the zip holds the exact committed bytes (Git for Windows turns autocrlf on system-wide).
+  execFileSync('git', ['-c', 'core.autocrlf=false', '-C', root, 'archive', '--format=zip', '--prefix=alex-bot/', '-o', zip, ref]);
   execFileSync('git', ['-C', root, 'bundle', 'create', '-q', bundle, '--all']);
   const z = scanZip(zip);
   const b = scanBundle(bundle);
