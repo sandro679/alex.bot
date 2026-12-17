@@ -997,7 +997,14 @@ function viewWallets() {
               h('div', { class: 'sub' }, link(`https://solscan.io/account/${w.address}`, fmt.short(w.address)), w.open ? ` · ${w.open} open` : ''),
               h('div', { class: 'sub' }, scoreLine(w.score)),
               h('div', { class: 'sub' }, `${w.size ? fmt.sol(w.size.sol) : w.buySol ?? normalBuy()} SOL per copied buy (${w.size?.why ?? (w.buySol ? 'its own size' : 'normal size')}) · `, h('a', { href: '#', onclick: (e) => (e.preventDefault(), changeSize(w)) }, 'change'), ' · ', h('a', { href: '#', onclick: (e) => (e.preventDefault(), runReport(w.address)) }, 'report card'), ' · ', h('a', { href: '#', onclick: (e) => (e.preventDefault(), renameWallet(w)) }, 'rename')),
-              w.paused ? h('div', { class: 'paused-note' }, h('span', {}, '⏸ Paused: it lost too many times in a row, so I stopped copying its buys. Its sells are still copied.'), btn('Copy again', 'primary sm', (e) => resumeWallet(e.target, w))) : null,
+              w.paused
+                ? h(
+                    'div',
+                    { class: 'paused-note' },
+                    h('span', {}, w.pausedWhy === 'rug' ? `🧯 Paused by the rug shield${w.rugWhy ? `: ${w.rugWhy}` : ''}. Its buys are not copied; its sells still are.` : '⏸ Paused: it lost too many times in a row, so I stopped copying its buys. Its sells are still copied.'),
+                    btn('Copy again', 'primary sm', (e) => resumeWallet(e.target, w)),
+                  )
+                : null,
               w.losing && !w.paused ? h('div', { class: 'sub neg' }, '⚠️ Copying this wallet keeps losing. Think about removing it.') : null,
             ),
             btn('Remove', 'ghost sm', async (e) => {
@@ -1014,6 +1021,7 @@ const SETTING_GROUPS = [
   ['buy', '🟢 Buying', 'How much the bot spends when it copies.'],
   ['protect', '🛡 Protection', 'Stops the most common ways copy-bots lose money.'],
   ['sell', '🔴 Selling', 'The bot always copies the trader\'s sells. These are extra exits.'],
+  ['rug', '🧯 Rug shield', "Checks the trader's own buy before copying it, limits what one trader can hold, and stops copying a trader at its first rug."],
 ];
 
 function viewSettings() {
@@ -1831,7 +1839,7 @@ function renderSideExtras() {
   if (!done) return fill($('#side-agents'));
   const st = S.stats[S.mode];
   const team = S.team ?? [];
-  const PROTECT = ['safety', 'chase', 'sl', 'tp', 'trail', 'maxloss', 'ladder', 'autopause', 'maxcoin'];
+  const PROTECT = ['safety', 'chase', 'sl', 'tp', 'trail', 'maxloss', 'ladder', 'autopause', 'maxcoin', 'rugshield', 'wash', 'tradermax', 'crash', 'rugpause', 'awake'];
   const protections = PROTECT.filter((n) => Number(settingVal(n)) > 0).length;
   const set = (id, text, cls = '') => {
     const el = $(`#${id}`);
@@ -2150,9 +2158,88 @@ function renderSafety() {
   );
 }
 
+// v4.9.0: while the setting "Keep the screen on" is on, this window holds a screen wake lock (a browser
+// standard; no extra program), so Windows does not put the PC to sleep and stop the bot. The browser
+// holds it only while this window can be seen: minimized or covered, the PC may sleep again.
+const wake = { lock: null, state: 'off', busy: false };
+async function syncWakeLock() {
+  const want = !!S?.rug?.keepAwake?.wanted;
+  if (wake.busy) return;
+  wake.busy = true;
+  try {
+    if (!navigator.wakeLock) wake.state = 'unsupported';
+    else if (!want) {
+      const l = wake.lock;
+      wake.lock = null;
+      if (l && !l.released) await l.release().catch(() => {});
+      wake.state = 'off';
+    } else if (wake.lock && !wake.lock.released) wake.state = 'on';
+    else if (document.visibilityState !== 'visible') wake.state = 'hidden';
+    else {
+      try {
+        const l = await navigator.wakeLock.request('screen');
+        wake.lock = l;
+        wake.state = 'on';
+        l.addEventListener('release', () => {
+          if (wake.lock === l) wake.lock = null;
+          wake.state = document.visibilityState === 'visible' ? 'off' : 'hidden';
+          renderRugShield();
+        });
+      } catch {
+        wake.state = 'refused';
+      }
+    }
+  } finally {
+    wake.busy = false;
+  }
+}
+document.addEventListener('visibilitychange', () => syncWakeLock().then(renderRugShield, () => {}));
+
+/** v4.9.0: the Rug shield card on the Overview: what is on, what it blocked today, who is paused, screen kept on. */
+function renderRugShield() {
+  const ov = document.querySelector('#overview');
+  if (!ov || !S?.rug) return;
+  let el = document.querySelector('#rug-banner');
+  if (!el) {
+    el = h('div', { id: 'rug-banner', class: 'glass rug-banner' });
+    const safety = document.querySelector('#safety-banner');
+    if (safety) safety.after(el);
+    else ov.prepend(el);
+  }
+  const r = S.rug;
+  const c = r.checks;
+  const on = [];
+  if (c.wash) on.push(`wash trades over ${c.wash}%`);
+  if (c.topUp) on.push(`top-ups over ${c.topUp}×`);
+  if (c.insiderBag) on.push(`insider bags over ${c.insiderBag}% of supply`);
+  if (c.minPool) on.push(`pools under ${c.minPool} SOL`);
+  if (c.poolShare) on.push(`over ${c.poolShare}% of a pool`);
+  if (c.rugcheck) on.push('RugCheck danger');
+  const limits = [];
+  if (c.traderMaxOpen) limits.push(`${c.traderMaxOpen} coins`);
+  if (c.traderMaxSol) limits.push(`${c.traderMaxSol} SOL`);
+  const kinds = { wash: 'wash trade', bag: 'top-up/bag', pool: 'thin pool', rugcheck: 'RugCheck', exposure: 'per-trader limit', review: 'unreadable' };
+  const blocked = Object.entries(r.blockedToday ?? {}).map(([k, n]) => `${n}× ${kinds[k] ?? k}`).join(', ');
+  const awake = { on: '☕ screen kept on while this window is open', hidden: '⚠️ window minimized or covered: the PC may sleep', refused: '⚠️ the browser refused to keep the screen on', unsupported: '💤 this window cannot keep the screen on', off: '💤 the PC may sleep (keep screen on is off)' }[wake.state] ?? '';
+  const gap = r.sleepGap ? ` · last sleep: ${Math.round(r.sleepGap.ms / 60000)} min, until ${new Date(r.sleepGap.to).toLocaleTimeString()}` : '';
+  const sig = JSON.stringify([r, S.mode, wake.state]);
+  if (el.dataset.sig === sig) return;
+  el.dataset.sig = sig;
+  fill(
+    el,
+    h('div', { class: 'rug-head' }, h('b', {}, `🧯 Rug shield ${r.on ? 'ON' : 'OFF'}`), h('span', { class: 'faint' }, ` · ${awake}${gap}`), btn('Settings', 'ghost sm', () => openPanel('settings'))),
+    h('div', { class: 'sub' }, r.on ? `Skips: ${on.length ? on.join(' · ') : 'no buy checks on'}` : 'The buy checks are off.', limits.length ? ` · per trader at most ${limits.join(' / ')}` : '', c.crashExit ? ` · crash exit at −${c.crashExit}%` : '', c.pauseAfterLoss ? ` · pause a trader after a −${c.pauseAfterLoss}% coin${c.sellOthers ? ' and sell its other coins' : ''}` : ''),
+    h('div', { class: 'sub' }, r.blockedTotal ? `Blocked today: ${blocked}` : 'Blocked today: nothing yet'),
+    r.paused?.length ? h('div', { class: 'sub neg' }, `Paused for a rug: ${r.paused.map((p) => `${p.name}${p.why ? ` (${p.why})` : ''}`).join(' · ')}. Turn one back on in Wallets.`) : null,
+    r.sleepGap ? h('div', { class: 'sub' }, 'Sure fix for sleep: Windows Settings → System → Power → "When plugged in, put my device to sleep after": Never.') : null,
+  );
+}
+
 function renderAll() {
   renderHead();
   renderSafety();
+  renderRugShield();
+  syncWakeLock().then(renderRugShield, () => {});
   renderTopStatus();
   renderSide();
   renderSideExtras();

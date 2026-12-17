@@ -1,4 +1,65 @@
-# Alex Bot v4.8.1: changes since v4.7.0
+# Alex Bot v4.9.0: changes since v4.7.0
+
+## v4.9.0 (18 Dec 2026): Rug shield
+
+What happened: on 17-18 Dec one copied trader (wallet6) won 7 of its first 9 practice trades (+0.996
+SOL), then two of its coins (TENEO, FOLIO) were rugged and the copies sold at -96% (-0.4827 and
+-0.4796 SOL); its total came back to +0.0336 SOL. Reading its transactions showed why: every buy it
+made was a **wash trade** (inside the same transaction another wallet sold it the same coins, so the
+price hardly moved but copy bots saw "a good trader buying"), it already held 15M+ tokens before each
+late buy, and the group dumped three bags in one transaction. The computer had also been asleep from
+15:12 to 23:40 that day, so for 8.5 hours no exit rule ran (that is why two coins were sold at -97%
+and two at +170%).
+
+The rug shield (on by default; every number is a setting, group "🧯 Rug shield"):
+
+- **Wash-trade check:** skips a buy when other real wallets (not pools) sold more than 25% of what the
+  trader got, in the trader's own transaction. Pools and other program accounts are told apart from
+  wallets exactly as Solana does (the ed25519 curve check, tested against real token accounts).
+- **Top-up check:** skips a buy when the trader already held more than 10x what it is buying now.
+- **Per-trader limits:** at most 3 open coins and 1.5 SOL from one trader at a time.
+- **Crash exit:** sells at once when a coin falls 40% or more between two price checks.
+- **Circuit breaker:** a crash exit, or a coin closed at -60% or worse, pauses that trader at once and
+  sells its other open coins (turn "sell its other coins" off to keep them). Resume it in Wallets or
+  with `/resume NAME`.
+- **RugCheck (optional outside opinion):** only RugCheck's "danger" risks block; a slow (2.5 s) or failed
+  answer never blocks. Note: RugCheck rated TENEO and FOLIO "warn" only, so it would not have caught them;
+  the on-chain checks above did.
+- **Sleep:** after a gap of 3 minutes or more the bot says how long the computer was asleep and checks
+  every open coin at once. While the app window is open (not minimized), it keeps the screen on with the
+  browser's standard wake lock so Windows doesn't sleep. The sure fix is Windows sleep "Never" when
+  plugged in. (No PowerShell or system calls: the antivirus rule of this app stays.)
+- **Off by default, available:** a share-of-all-tokens bag limit, a minimum pool size and a maximum
+  share of the pool (the replay found no signal in them).
+- **Where you see it:** a Rug shield card on the Overview (what is on, what it blocked today, who is
+  paused), a "🧯 Rug shield: PASSED (…)" line on every copied buy, skip reasons that start with
+  "🧯 rug shield:", and "rug shield" as its own group in the evening summary.
+
+**Replay on the bot's real practice log** (152 copied buys, 22 Nov - 18 Dec 2026; 149 closed: 53 wins,
+-1.6820 SOL). A skipped trade simply didn't happen; a kept trade ends as it really ended:
+
+| Rules | Kept | Result (SOL) | Losses of 60%+ avoided | The two rugs |
+|---|---|---|---|---|
+| v4.8.1 (none) | 149 | -1.6820 | 0 of 6 | both taken |
+| wash check only | 138 | -1.7156 | 4 | both skipped |
+| top-up check only (10x) | 101 | -0.0339 | 3 | both skipped |
+| per-trader limits only | 144 | -2.0462 | 1 | FOLIO skipped |
+| circuit breaker only | 122 | -0.5415 | 2 | both skipped |
+| **v4.9.0 defaults** | **78** | **-1.0537** | **5 of 6** | **both skipped** |
+
+The wash check also skips wallet6's 9 earlier trades (+0.996 SOL), whose big wins and losses came from
+the 8.5 hours of sleep, and its 3 coins still open on 18 Dec (1.5 SOL). The replay cannot show the crash
+exit or the sleep notice (no price paths were recorded). `node tools/replay/rug-replay.mjs` prints the
+table; `test/rug-replay.test.js` pins it; the data (trader addresses replaced) is
+`test/fixtures/rug-replay-2026-12.json`.
+
+- **Tests:** new `test/rug-guard.test.js` (15: every check on its own and on the real rug transactions),
+  `test/rug-shield.test.js` (9: through the copy engine), `test/rugcheck.test.js` (3),
+  `test/rug-replay.test.js` (6). The speed test lifts the per-trader limits (its one trader buys 30 coins).
+  Whole suite on 18 Dec 2026: 667 tests, 666 pass, 0 fail, 1 skipped; tripwire: 0 forbidden calls in 373
+  processes; network guard: 0 outside connections in 80 processes; copy time median 200 ms (v4.8.1: 209 ms).
+  Security tests: 8 pass, 0 fail, 9 skipped (they need Linux).
+- Still practice only, with the live lock on.
 
 ## v4.8.1 (11 Dec 2026)
 

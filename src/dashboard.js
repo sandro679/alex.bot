@@ -198,6 +198,48 @@ function lastTrade(t, address) {
   return null;
 }
 
+/**
+ * v4.9.0: the Rug shield as the dashboard shows it (read-only): which checks are on, what they blocked
+ * today, traders paused for a rug, whether the app window should keep the screen on, and the last sleep.
+ */
+export function rugView(bot) {
+  const t = bot.trader;
+  const s = t.settings();
+  const today = t.today();
+  const blocked = {};
+  let blockedTotal = 0;
+  for (const k of t.state.skips ?? []) {
+    if (k?.mode !== t.mode || typeof k.kind !== 'string' || !k.kind.startsWith('rug-') || t.dayOf(k.t) !== today) continue;
+    const kind = k.kind.slice(4);
+    blocked[kind] = (blocked[kind] ?? 0) + 1;
+    blockedTotal++;
+  }
+  const n = (v) => Number(v ?? 0);
+  return {
+    on: n(s.rugGuard) !== 0,
+    checks: {
+      wash: n(s.rugGuard) && n(s.washMaxPct) > 0 ? n(s.washMaxPct) : 0,
+      topUp: n(s.rugGuard) && n(s.bagMaxX) > 0 ? n(s.bagMaxX) : 0,
+      insiderBag: n(s.rugGuard) && n(s.bagMaxSupplyPct) > 0 ? n(s.bagMaxSupplyPct) : 0,
+      minPool: n(s.rugGuard) && n(s.minPoolSol) > 0 ? n(s.minPoolSol) : 0,
+      poolShare: n(s.rugGuard) && n(s.maxPoolSharePct) > 0 ? n(s.maxPoolSharePct) : 0,
+      traderMaxOpen: n(s.traderMaxOpen),
+      traderMaxSol: n(s.traderMaxSol),
+      crashExit: n(s.crashExitPct),
+      pauseAfterLoss: n(s.rugPauseLossPct),
+      sellOthers: n(s.rugSellOthers) !== 0,
+      rugcheck: n(s.rugGuard) !== 0 && n(s.rugcheck) !== 0 && !!t.rugcheck,
+    },
+    blockedToday: blocked,
+    blockedTotal,
+    paused: Object.entries(t.state.wallets)
+      .filter(([, w]) => w.paused && w.pausedWhy === 'rug')
+      .map(([address, w]) => ({ address, name: w.name, at: w.rugAt ?? w.pausedAt ?? null, why: w.rugWhy ?? null })),
+    keepAwake: { wanted: n(s.keepAwake) !== 0 },
+    sleepGap: t.sleepGap ?? null,
+  };
+}
+
 export function botView(bot, ctx) {
   const t = bot.trader;
   const s = t.settings();
@@ -224,6 +266,8 @@ export function botView(bot, ctx) {
       losing: losing.has(address),
       buySol: w.buySol ?? null,
       paused: !!w.paused,
+      pausedWhy: w.pausedWhy ?? null, // v4.9.0: 'rug' = paused by the rug shield
+      rugWhy: w.rugWhy ?? null,
       size: t.buySizeFor(t.mode, address),
       open: MODES.reduce((n, m) => n + t.positionsList(m).filter((p) => p.source === address).length, 0),
     })),
@@ -241,6 +285,7 @@ export function botView(bot, ctx) {
     today: t.todayReport(),
     // R1.2: read-only. Never says a startup notice was delivered unless Telegram confirmed it.
     startupNotice: startupNoticeStatus(bot.store?.data?.telegram),
+    rug: rugView(bot), // v4.9.0 Rug shield (read-only)
     safety: safetyStatus(t.state), // R1.3: read-only (the lock, holds, markers, blocked exits, quarantine)
     // R2/R3: saving problems and a stop of all trading (another program changed state.json, or a
     // restored state waits for your review).

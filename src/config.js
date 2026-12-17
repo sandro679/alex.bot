@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import util from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { RUG_DEFAULTS } from './rug-guard.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -36,6 +37,20 @@ export const SETTINGS = {
   autopause: { key: 'autoPauseLosses', label: 'Stop copying a wallet after this many losses in a row (0 = off)', group: 'protect', short: 'Pause a wallet after N losses in a row', hint: "Stops copying buys from a wallet that keeps losing (its sells are still copied). You can turn it back on in Wallets. 0 = off.", min: 0, max: 50, int: true },
   ladder: { key: 'ladderPct', label: 'Take-profit ladder: sell half once a coin is up this % (0 = off)', group: 'sell', short: 'Sell half at +%', hint: 'Locks in a win: sells half once a coin is up this much, and lets the rest ride (with the trailing stop if it is on). 0 = off.', min: 0, max: 100000 },
   trail: { key: 'trailingStopPct', label: 'Trailing stop %: once a coin is up 20%+, sell if it falls this much from its peak (0 = off)', group: 'sell', short: 'Trailing stop %', hint: 'Once a coin is up 20%+, sell if it drops this much from its best price. 0 = off.', min: 0, max: 95 },
+  // v4.9.0 Rug shield (src/rug-guard.js). Defaults: RUG_DEFAULTS, chosen from the replay of 149 logged trades.
+  rugshield: { key: 'rugGuard', label: "Rug shield: check the trader's own buy before copying (wash trades, hidden bags) (1 = on, 0 = off)", group: 'rug', short: 'Rug shield checks', hint: "Reads the trader's own buy before copying it. Off = none of the buy checks below run.", min: 0, max: 1, int: true, toggle: true },
+  wash: { key: 'washMaxPct', label: 'Wash-trade block: skip if other wallets sold more than this % of what the trader got, in the same transaction (0 = off)', group: 'rug', short: 'Block wash trades over %', hint: "A fake buy: another wallet sells the same coin to the trader inside the same transaction. Every buy of the wallet that rugged you looked like this; none of the other 136 logged trades did. 0 = off.", min: 0, max: 100 },
+  bagx: { key: 'bagMaxX', label: 'Skip small top-ups: skip if the trader already held more than this many times what it is buying now (0 = off)', group: 'rug', short: 'Skip top-ups over ×', hint: 'A trader adding a little to a big bag is late in its trade (and can dump the bag on you). In the replay these copies won 25% of the time. 0 = off.', min: 0, max: 100000 },
+  bagsupply: { key: 'bagMaxSupplyPct', label: 'Insider bag: skip if the trader already held more than this % of all tokens before buying (0 = off)', group: 'rug', short: 'Skip insider bags over % of supply', hint: 'Off by default: in the replay it skipped as many winners as losers.', min: 0, max: 100 },
+  minpool: { key: 'minPoolSol', label: 'Thin pool: skip if the pool the trader bought from holds less SOL than this (0 = off)', group: 'rug', short: 'Min pool SOL', hint: 'Off by default: in the replay it did not separate rugs from winners.', min: 0, max: 100000 },
+  poolshare: { key: 'maxPoolSharePct', label: "Thin pool: skip if our buy would be more than this % of the pool's SOL (0 = off)", group: 'rug', short: "Max % of the pool's SOL", hint: 'Off by default.', min: 0, max: 100 },
+  tradermax: { key: 'traderMaxOpen', label: 'At most this many open coins copied from one trader (0 = off)', group: 'rug', short: 'Max open coins per trader', hint: 'One trader (or one group of wallets) can never fill your book. 0 = off.', min: 0, max: 100, int: true },
+  tradersol: { key: 'traderMaxSol', label: 'At most this much SOL open in coins copied from one trader (0 = off)', group: 'rug', short: 'Max SOL per trader', hint: 'Caps what one trader can lose you at once. 0 = off.', min: 0, max: 10000 },
+  crash: { key: 'crashExitPct', label: 'Crash exit: sell at once if a coin fell this % since the last price check, and treat it as a rug (0 = off)', group: 'rug', short: 'Crash exit %', hint: 'Sells at once, pauses the trader and (if on) sells its other coins. 0 = off.', min: 0, max: 99 },
+  rugpause: { key: 'rugPauseLossPct', label: "Circuit breaker: pause a trader as soon as one of its coins closes at this % loss or worse (0 = off)", group: 'rug', short: 'Pause trader after a loss of %', hint: 'One rug is enough: its next buys are not copied until you turn it back on in Wallets. 0 = off.', min: 0, max: 100 },
+  rugsellall: { key: 'rugSellOthers', label: "Circuit breaker: when a trader is paused for a rug, also sell its other open coins (1 = on, 0 = off)", group: 'rug', short: "Sell the trader's other coins on a rug", hint: 'A group that rugs one coin usually rugs the others next.', min: 0, max: 1, int: true, toggle: true },
+  rugcheck: { key: 'rugcheck', label: "RugCheck: also ask api.rugcheck.xyz and skip coins with a 'danger' rug risk (1 = on, 0 = off)", group: 'rug', short: 'Ask RugCheck too', hint: 'An extra outside check. A slow or failed answer never blocks a copy. It rated both coins that rugged you as low risk, so it is not the main check.', min: 0, max: 1, int: true, toggle: true },
+  awake: { key: 'keepAwake', label: 'Keep the screen on (so the PC stays awake) while the Alex Bot window is open (1 = on, 0 = off)', group: 'rug', short: 'Keep the screen on', hint: 'On 17 Dec the PC slept for 8.5 hours with 4 coins open: nothing watched them. Works while the app window is open and not minimized; the sure fix is Windows sleep "Never" when plugged in.', min: 0, max: 1, int: true, toggle: true },
 };
 
 /** Checks a /set value. Returns { key, value, def } or { error }. */
@@ -112,6 +127,20 @@ export function loadConfig({ env = process.env, envFile = path.join(ROOT, '.env'
       maxCoinSol: num('MAX_COIN_SOL', 0),
       autoPauseLosses: num('AUTO_PAUSE_LOSSES', 0),
       ladderPct: num('LADDER_PCT', 0),
+      // v4.9.0 Rug shield (RUG_* in .env override the defaults; the app's Settings override both).
+      rugGuard: num('RUG_GUARD', RUG_DEFAULTS.rugGuard),
+      washMaxPct: num('RUG_WASH_MAX_PCT', RUG_DEFAULTS.washMaxPct),
+      bagMaxX: num('RUG_BAG_MAX_X', RUG_DEFAULTS.bagMaxX),
+      bagMaxSupplyPct: num('RUG_BAG_MAX_SUPPLY_PCT', RUG_DEFAULTS.bagMaxSupplyPct),
+      minPoolSol: num('RUG_MIN_POOL_SOL', RUG_DEFAULTS.minPoolSol),
+      maxPoolSharePct: num('RUG_MAX_POOL_SHARE_PCT', RUG_DEFAULTS.maxPoolSharePct),
+      traderMaxOpen: num('RUG_TRADER_MAX_OPEN', RUG_DEFAULTS.traderMaxOpen),
+      traderMaxSol: num('RUG_TRADER_MAX_SOL', RUG_DEFAULTS.traderMaxSol),
+      crashExitPct: num('RUG_CRASH_EXIT_PCT', RUG_DEFAULTS.crashExitPct),
+      rugPauseLossPct: num('RUG_PAUSE_LOSS_PCT', RUG_DEFAULTS.rugPauseLossPct),
+      rugSellOthers: num('RUG_SELL_OTHERS', RUG_DEFAULTS.rugSellOthers),
+      rugcheck: num('RUGCHECK', RUG_DEFAULTS.rugcheck),
+      keepAwake: num('KEEP_AWAKE', RUG_DEFAULTS.keepAwake),
     },
   };
 }

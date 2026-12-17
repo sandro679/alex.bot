@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { ROOT, VERSION, loadConfig, validateConfig } from './config.js';
 import { startBot, makeLogger } from './index.js';
+import { RugCheck } from './rugcheck.js';
 import { SetupWizard } from './setup.js';
 import { updateEnvFile } from './envfile.js';
 import { createDashboardServer } from './dashboard.js';
@@ -61,7 +62,7 @@ export async function createApp({
     ctx.starting = true;
     ctx.startError = null;
     try {
-      ctx.bot = await startBot(config, { log });
+      ctx.bot = await startBot(config, { log, rugcheck: new RugCheck({ log }) });
     } catch (e) {
       ctx.startError = e.message;
       if (e.safeStop) {

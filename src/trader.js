@@ -11,6 +11,7 @@ import { hardLimitsFrom } from './policy.js';
 import { stopOf, exitDecision, newOfferId, RESUME_OFFER_MS, MANUAL_CONFIRM_MS } from './emergency.js';
 import { judgeMint, judgeSellBack, describeChecks, VERDICT_LABEL, SAFE_CACHE_MS, BLOCKED_CACHE_MS, RETRY_WAIT_MS } from './scam-filter.js';
 import { LIVE_LOCK, liveLocked, liveSwitchRefusal, recordBlockedExit, blockedExitAlert, alertButton } from './wallet-identity.js';
+import { readTraderBuy, judgeTraderBuy, judgeRugCheck, exposureBlock, crashed, isRugLoss } from './rug-guard.js';
 
 const LAMPORTS_PER_SOL = 1e9;
 export const MODES = ['live', 'practice'];
@@ -26,7 +27,11 @@ const USD_PAID_MIN = 0.5; // dollars; smaller changes are rounding/fees, as in p
 // time the bot would buy (a late copy buys at a different price). Sells are never skipped for age:
 // skipping an exit would leave the bot holding a coin the trader already left.
 export const MAX_COPY_AGE_MS = 120_000;
+// v4.9.0: a gap this long between two ticks of the clock check means the computer slept (or the bot froze).
+export const SLEEP_GAP_MS = 3 * 60_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** A coin's name as plain text (no HTML), for reasons that are escaped later. */
+const plainName = (pos) => (pos?.symbol ? `$${pos.symbol}` : short(pos?.mint ?? ''));
 const minBig = (a, b) => (a < b ? a : b);
 
 /**
@@ -77,7 +82,7 @@ function addTraderSell(t, ev, now) {
 }
 
 export class CopyTrader extends EventEmitter {
-  constructor({ store, rpc, jupiter, keypair = null, notify = async () => {}, log = console, defaults, timezone = 'Asia/Tbilisi', now = () => Date.now(), summaryHour = 21, hardLimits = {} }) {
+  constructor({ store, rpc, jupiter, keypair = null, notify = async () => {}, log = console, defaults, timezone = 'Asia/Tbilisi', now = () => Date.now(), summaryHour = 21, hardLimits = {}, rugcheck = null }) {
     super();
     // Step 1: hard limits per buy, per coin and per day. From .env only (defaults otherwise), checked and
     // frozen here; nothing at runtime can change them, and every buy below stays under them.
@@ -109,6 +114,11 @@ export class CopyTrader extends EventEmitter {
     this.walletActivity = {};
     this.inFlight = new Map(); // "mode:mint" -> running trade
     this.reservedBuys = new Map(); // "mode:mint" -> SOL reserved by a buy still running (daily limit)
+    this.reservedOwner = new Map(); // "mode:mint" -> the trader whose buy that is (v4.9.0 exposure per trader)
+    this.rugcheck = rugcheck; // v4.9.0: optional outside opinion (src/rugcheck.js); null = not asked
+    this.rugBreaking = new Set(); // traders whose circuit breaker is running (never twice at once)
+    this.supplyCache = new Map(); // mint -> raw total supply (for the insider-bag check, when it is on)
+    this.sleepGap = null; // v4.9.0: the last time the computer slept with the bot running { from, to, ms }
     this.solPriceUsd = null;
     this.solPriceAt = null; // when solPriceUsd was last refreshed (step 4b)
     this.solBalance = null; // lamports in the bot wallet
@@ -155,6 +165,8 @@ export class CopyTrader extends EventEmitter {
     this.timers.push(setInterval(safe(this.reconcile, 'reconcile'), 3 * 60_000));
     this.timers.push(setInterval(safe(this.refreshWatchAccounts, 'watch accounts'), 30 * 60_000));
     this.timers.push(setInterval(safe(this.maybeSendSummary, 'daily summary'), 60_000));
+    this.lastClockAt = this.now();
+    this.timers.push(setInterval(safe(this.watchClock, 'clock'), 30_000));
     this.timers.push(setTimeout(safe(this.reconcile, 'reconcile'), 20_000));
   }
 
@@ -294,6 +306,9 @@ export class CopyTrader extends EventEmitter {
     if (!w) throw new Error('Wallet not found');
     delete w.paused;
     delete w.pausedAt;
+    delete w.pausedWhy;
+    delete w.rugAt;
+    delete w.rugWhy;
     for (const m of MODES) if (this.state.walletStats?.[m]?.[address]) this.state.walletStats[m][address].streak = 0;
     this.store.save();
   }
@@ -377,6 +392,15 @@ export class CopyTrader extends EventEmitter {
       if (events.length) this.emitSafe('traderSwap', { owner, signature, tx, events, tradeAt, receivedAt });
       for (const ev of events) {
         ev.tradeAt = tradeAt;
+        // v4.9.0 rug shield: what the trader's own buy transaction shows (wash trade, its bag before, the pool).
+        // null = it couldn't be read (the rug checks then refuse the copy); never set = no transaction (tests).
+        if (ev.side === 'buy') {
+          try {
+            ev.traderRead = readTraderBuy(tx, owner, ev.mint);
+          } catch {
+            ev.traderRead = null;
+          }
+        }
         this.log.info(`${this.walletName(owner)} ${ev.side} ${ev.mint} (${signature.slice(0, 10)}…)`);
         try {
           if (ev.side === 'buy') await this.copyBuy(owner, ev, signature, receivedAt);
@@ -410,7 +434,7 @@ export class CopyTrader extends EventEmitter {
     this.noteTraderBuy(owner, ev);
     if (this.emergencyStop()) return this.log.info('Emergency stop: not copying buys');
     if (this.state.paused) return this.log.info('Paused: not copying buys');
-    if (this.state.wallets[owner]?.paused) return this.log.info(`${this.walletName(owner)} is paused (too many losses in a row): not copying their buys`);
+    if (this.state.wallets[owner]?.paused) return this.log.info(`${this.walletName(owner)} is paused (${this.state.wallets[owner].pausedWhy === 'rug' ? 'by the rug shield' : 'too many losses in a row'}): not copying their buys`);
     // Another copy of Alex Bot is running (same Telegram bot): don't buy everything twice.
     if (this.blockedReason) return this.log.warn(`Not copying buys: ${this.blockedReason}`);
     // R2: no new buys while saving fails (sells and exits continue), or after another program changed
@@ -455,6 +479,16 @@ export class CopyTrader extends EventEmitter {
         `⏭ Skipped a buy by <b>${who}</b>: the bot already has ${s.maxOpenPositions} open positions (your max). New buys are skipped until one is sold. I won't repeat this for 3 hours.\nChange it with <code>/set maxpos 10</code>`,
       );
     }
+    // v4.9.0 rug shield: at most N coins and M SOL open from one trader (counting its buys still running).
+    const ownerPending = pending.filter(([k]) => this.reservedOwner.get(k) === owner).map(([, sol]) => ({ source: owner, costSol: sol }));
+    const exposure = exposureBlock([...Object.values(book), ...ownerPending], owner, s.buySol, s);
+    if (exposure) {
+      this.recordSkip(mode, owner, ev, signature, `rug shield: ${exposure}`, 'rug-exposure');
+      return this.notifyOnce(
+        `rugexp:${mode}:${owner}:${Math.floor(this.now() / 3_600_000)}`,
+        `⏭ Skipped a buy by <b>${who}</b>: 🧯 rug shield: ${esc(exposure)}. One trader can't fill your book, so one rug can't take everything. I won't repeat this for an hour.\nChange it with <code>/set tradermax 5</code> or <code>/set tradersol 2</code>`,
+      );
+    }
     const daily = this.daily();
     if (s.dailyLossLimitSol > 0 && -daily.pnl[mode] >= s.dailyLossLimitSol - 1e-9) {
       this.recordSkip(mode, owner, ev, signature, `daily loss limit reached: today's closed trades lost ${fmtSol(-daily.pnl[mode])} SOL (your limit is ${fmtSol(s.dailyLossLimitSol)})`, 'daily-loss');
@@ -495,6 +529,7 @@ export class CopyTrader extends EventEmitter {
       ).catch(() => {});
     }
     this.reservedBuys.set(key, s.buySol);
+    this.reservedOwner.set(key, owner);
     const run = this.doBuy(mode, owner, ev, signature, receivedAt, s);
     this.inFlight.set(key, run);
     try {
@@ -502,6 +537,7 @@ export class CopyTrader extends EventEmitter {
     } finally {
       this.inFlight.delete(key);
       this.reservedBuys.delete(key);
+      this.reservedOwner.delete(key);
     }
   }
 
@@ -536,6 +572,9 @@ export class CopyTrader extends EventEmitter {
     const traderPrice = ev.sizeSol > 0 && ev.amount > 0n ? ev.sizeSol / Number(ev.amount) : null; // SOL per raw unit
     const estTokens = traderPrice ? BigInt(Math.floor(s.buySol / traderPrice)) : 0n;
     const riskP = safety ? this.tokenRisk(ev.mint) : Promise.resolve(null);
+    // v4.9.0 rug shield: RugCheck is asked at once (in parallel); its answer is waited for below, at most ~2.5 s.
+    const rugOn = Number(s.rugGuard ?? 1) !== 0;
+    const rugCheckP = rugOn && Number(s.rugcheck ?? 0) !== 0 && this.rugcheck ? this.rugcheck.summary(ev.mint).catch(() => null) : null;
     let sellBackP = safety && estTokens > 0n ? this.sellBackQuote(ev.mint, estTokens) : null;
     sellBackP?.catch(() => {}); // it may never be awaited (an early skip): never an unhandled rejection
 
@@ -570,6 +609,21 @@ export class CopyTrader extends EventEmitter {
     if (s.maxChasePct > 0 && gap != null && gap > s.maxChasePct / 100) {
       return this.skipBuy(mode, owner, ev, signature, `the price is already ${pct(gap)} higher than what they paid (your limit is +${s.maxChasePct}%)`, { gap });
     }
+    // 1b. v4.9.0 rug shield: the trader's own buy (wash trade, a top-up on a big bag, a thin pool), then RugCheck.
+    let rugRecord = null;
+    if (rugOn) {
+      if (ev.traderRead !== undefined) {
+        const supply = Number(s.bagMaxSupplyPct ?? 0) > 0 ? await this.tokenSupply(ev.mint) : null;
+        const v = judgeTraderBuy(ev.traderRead, { buySol: s.buySol, supply, s });
+        if (v.verdict !== 'passed') return this.skipBuy(mode, owner, ev, signature, `🧯 rug shield: ${VERDICT_LABEL[v.verdict]}: ${v.reason}`, { kind: `rug-${v.kind ?? 'review'}`, rug: { verdict: v.verdict, checks: v.checks } });
+        rugRecord = { verdict: 'passed', checks: v.checks };
+      } else rugRecord = { verdict: 'passed', checks: { trade: 'not available' } };
+      if (rugCheckP) {
+        const rc = judgeRugCheck(await rugCheckP);
+        if (rc.verdict === 'blocked') return this.skipBuy(mode, owner, ev, signature, `🧯 rug shield: BLOCKED: ${rc.reason}`, { kind: 'rug-rugcheck', rug: { verdict: 'blocked', checks: { ...rugRecord.checks, ...rc.checks } } });
+        rugRecord.checks = { ...rugRecord.checks, ...rc.checks };
+      }
+    }
     // 2. Scam filter (Step 2, fails closed): who controls the token, and can we get out again? Only
     // PASSED is copied; BLOCKED and NEEDS REVIEW are refused with their reason.
     let safetyRecord;
@@ -586,6 +640,7 @@ export class CopyTrader extends EventEmitter {
       if (sell.verdict !== 'passed') return this.skipBuy(mode, owner, ev, signature, `scam filter: ${VERDICT_LABEL[sell.verdict]}: ${sell.reason}`, { safety: { verdict: sell.verdict, checks } });
       safetyRecord = { verdict: 'passed', checks, at: this.now() };
     } else safetyRecord = { verdict: 'off', reason: 'scam filter off (your setting)', at: this.now() };
+    if (rugRecord) safetyRecord.rug = rugRecord;
 
     // Step 4c, second check: the quote and the safety checks above take time; the age counts up to the buy itself.
     // 4e: a stop that started while this buy was being prepared drops it before anything is bought.
@@ -640,8 +695,11 @@ export class CopyTrader extends EventEmitter {
         `Bot ${mode === 'live' ? 'spent' : 'would spend'} ${fmtSol(costSol)} SOL → ${fmtToken(pos.amount, pos.decimals)} tokens`,
         `Done ${lagSec.toFixed(1)}s after their trade showed up${priceNote}`,
         safetyRecord.verdict === 'passed' ? `Scam filter: PASSED (${esc(describeChecks(safetyRecord.checks))})` : `⚠️ ${esc(safetyRecord.reason)}`,
+        safetyRecord.rug ? `🧯 Rug shield: PASSED (${esc(describeChecks(safetyRecord.rug.checks))})` : null,
         links.join(' · '),
-      ].join('\n'),
+      ]
+        .filter((x) => x != null)
+        .join('\n'),
       { replyMarkup: { inline_keyboard: [[{ text: '🔴 Sell now', callback_data: `s?:${mode === 'live' ? 'l' : 'p'}:a:${ev.mint}` }]] } },
     );
   }
@@ -1065,7 +1123,14 @@ export class CopyTrader extends EventEmitter {
         links.join(' · '),
       ].join('\n'),
     );
-    if (closing) await this.maybePauseWallet(mode, pos.source);
+    if (closing) {
+      await this.maybePauseWallet(mode, pos.source);
+      // v4.9.0 circuit breaker: one coin closed at a rug-size loss pauses its trader at once.
+      const cost = pos.boughtSol ?? pos.costSol;
+      if (isRugLoss(pos.realizedSol ?? pnl, cost, this.settings())) {
+        await this.rugBreaker(mode, pos.source, `${plainName(pos)} closed at ${pct(cost > 0 ? (pos.realizedSol ?? pnl) / cost : 0)}`, pos.mint);
+      }
+    }
     return { solOut, pnl, closed: closing };
   }
 
@@ -1209,7 +1274,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
 
   async checkExits() {
     const s = this.settings();
-    if ((!s.stopLossPct && !s.takeProfitPct && !s.trailingStopPct && !s.ladderPct) || this.checkingExits) return;
+    if ((!s.stopLossPct && !s.takeProfitPct && !s.trailingStopPct && !s.ladderPct && !Number(s.crashExitPct)) || this.checkingExits) return;
     if (this.emergencyStop()) return; // 4e: no automatic exit during an emergency stop
     this.checkingExits = true;
     this.lastExitCheckAt = this.now();
@@ -1217,8 +1282,17 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
       for (const mode of MODES) {
         for (const pos of this.positionsList(mode)) {
           if (this.inFlight.has(`${mode}:${pos.mint}`) || this.sellBackoff(pos)) continue;
+          const prevValue = pos.lastValueSol ?? null; // v4.9.0: the value at the previous check, for the crash exit
           const value = await this.positionValue(pos).catch(() => null);
           if (value == null || !(pos.costSol > 0)) continue;
+          // v4.9.0 crash exit: a sudden fall (a rug, or one that happened while the computer slept) sells at
+          // once and trips the trader's circuit breaker, whatever the stop-loss says.
+          const crash = crashed(pos, value, prevValue, s);
+          if (crash) {
+            await this.sellPosition(mode, pos.mint, 1, `🧯 rug shield: crash exit (${crash.why}; now ${pct(crash.fromCost)})`, { auto: true, kind: 'crash' });
+            await this.rugBreaker(mode, pos.source, `${plainName(pos)} ${crash.why}`, pos.mint);
+            continue;
+          }
           // The rule (shared with the emergency stop's resume summary): emergency.js exitDecision.
           const d = exitDecision(pos, value, s, { trailArm: TRAIL_ARM });
           if (!d) continue;
@@ -1243,6 +1317,86 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
     } finally {
       this.checkingExits = false;
     }
+  }
+
+  /**
+   * v4.9.0 circuit breaker: `owner` just had a rug (a crash exit, or a coin closed at a rug-size loss).
+   * Pauses its buys at once (saved before anything else), tells you, and if "sell the trader's other coins"
+   * is on, sells every other open coin copied from it. Never runs twice at once for one trader, so the
+   * sales it makes (which may close at a loss too) can't start it again.
+   */
+  async rugBreaker(mode, owner, why, exceptMint = null) {
+    const s = this.settings();
+    if (!(Number(s.rugPauseLossPct ?? 0) > 0) && !(Number(s.crashExitPct ?? 0) > 0)) return;
+    const w = this.state.wallets[owner];
+    if (!w || this.rugBreaking.has(owner)) return;
+    this.rugBreaking.add(owner);
+    try {
+      const wasRugPaused = w.paused && w.pausedWhy === 'rug';
+      if (!w.paused) w.pausedAt = this.now();
+      w.paused = true;
+      w.pausedWhy = 'rug';
+      w.rugAt = this.now();
+      w.rugWhy = String(why).slice(0, 160);
+      this.store.save();
+      const others = Number(s.rugSellOthers ?? 0) ? this.positionsList(mode).filter((p) => p.source === owner && p.mint !== exceptMint) : [];
+      if (!wasRugPaused || others.length) {
+        this.log.warn(`Rug shield: paused ${w.name} (${why})${others.length ? `; selling its ${others.length} other coin(s)` : ''}`);
+        await this.notify(
+          [
+            `🧯 <b>Rug shield: stopped copying ${esc(w.name)}</b> · ${modeLabel(mode)}`,
+            `${esc(why)}.`,
+            others.length ? `Selling its ${others.length} other open coin${others.length === 1 ? '' : 's'} now: a group that rugs one coin usually rugs the others next.` : null,
+            `Its buys are not copied until you turn it back on (Wallets in the app, or <code>/resume ${esc(w.name)}</code>).`,
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        );
+      }
+      for (const p of others) {
+        await this.sellPosition(mode, p.mint, 1, `🧯 rug shield: ${w.name} just had a rug (${String(why).slice(0, 80)})`, { auto: true, kind: 'rug-contagion' }).catch((e) => this.log.error(`rug shield sale: ${e.message}`));
+      }
+    } finally {
+      this.rugBreaking.delete(owner);
+    }
+  }
+
+  /**
+   * v4.9.0: every 30 s. A longer gap between two ticks means the computer slept (or the bot froze): the
+   * open coins weren't watched. Says so, and checks every coin at once (the crash exit compares with the
+   * value from before the sleep).
+   */
+  async watchClock() {
+    const now = this.now();
+    const last = this.lastClockAt ?? now;
+    this.lastClockAt = now;
+    const gap = now - last;
+    if (!(gap >= SLEEP_GAP_MS)) return;
+    this.sleepGap = { from: last, to: now, ms: gap };
+    const open = MODES.reduce((n, m) => n + this.positionsList(m).length, 0);
+    const mins = Math.round(gap / 60_000);
+    const dur = mins >= 120 ? `${(mins / 60).toFixed(1)} hours` : `${mins} minutes`;
+    this.log.warn(`The computer was asleep (or the bot was frozen) for ${dur}`);
+    await this.notify(
+      `💤 <b>This computer was asleep</b> (or the bot was frozen) for ${dur}. ${open ? `Your ${open} open coin${open === 1 ? ' was' : 's were'} not watched meanwhile; I'm checking ${open === 1 ? 'it' : 'them'} now.` : 'No coins were open.'} Trades made while it slept are not copied.\nTip: Windows Settings → System → Power → sleep "When plugged in": Never, and don't close the laptop lid.`,
+    );
+    if (open) await this.checkExits();
+  }
+
+  /** Raw total supply of a coin (for the insider-bag check, when it is on), remembered; null if unknown. */
+  async tokenSupply(mint) {
+    if (this.supplyCache.has(mint)) return this.supplyCache.get(mint);
+    let v = null;
+    try {
+      v = await this.rpc.getTokenSupply(mint);
+    } catch {
+      v = null;
+    }
+    if (v != null) {
+      this.supplyCache.set(mint, v);
+      if (this.supplyCache.size > 2000) this.supplyCache.delete(this.supplyCache.keys().next().value);
+    }
+    return v;
   }
 
   /** Catches sells we missed (bot was offline, connection hiccup): if the trader no longer holds the token, we sell too. */
@@ -1384,7 +1538,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
 
   /** The group a skip is counted in for the evening summary. */
   static skipGroup(reason) {
-    return /scam filter/.test(reason ?? '') ? 'scam filter' : /higher than what they paid/.test(reason ?? '') ? 'price ran away' : 'other';
+    return /rug shield/.test(reason ?? '') ? 'rug shield' : /scam filter/.test(reason ?? '') ? 'scam filter' : /higher than what they paid/.test(reason ?? '') ? 'price ran away' : 'other';
   }
 
   /**

@@ -33,7 +33,7 @@ Alex Bot watches wallets you pick, including Fomo traders. When one of them **bu
 - **The black window** is the bot running. Minimize it, but don't close it.
 - **The app window** can be closed at any time. Double-click the icon again to reopen it while the bot runs.
 - **To stop it completely,** click **Quit** in the app or close the black window.
-- **Keep the PC awake:** Settings → System → Power → Screen and sleep → "When plugged in, put my device to sleep after" → **Never**. The bot stops while the PC sleeps.
+- **Keep the PC awake:** Settings → System → Power → Screen and sleep → "When plugged in, put my device to sleep after" → **Never**. The bot stops while the PC sleeps: nothing watches your coins. Since v4.9.0 the app window also keeps the screen on while it is open (not minimized), and the bot tells you after a sleep.
 - **Optional, start with Windows:** press **Windows + R**, type `shell:startup`, press Enter, and copy the Alex Bot desktop icon into the folder that opens.
 
 ### Updating to a new version
@@ -110,6 +110,30 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 - **Every copy shows its speed:** for example "0.9s after them, price +3.1%". That's how far behind the trader you were, and how much more you paid.
 
 ---
+
+## New in v4.9: Rug shield
+
+Built after two rugs on 18 Dec 2026: a copied trader won 7 of 9 trades, then two of its coins were
+dumped and the copies sold at -96%. Its buys turned out to be **wash trades**: inside its own
+transaction another wallet sold it the coins, to make copy bots buy. The rug shield (on by default,
+group **🧯 Rug shield** in Settings, or `/set` in Telegram):
+
+- **Wash-trade check** (`/set wash 25`): skips a buy when other wallets sold more than 25% of what the
+  trader "bought" in the same transaction.
+- **Top-up check** (`/set bagx 10`): skips a buy when the trader already held more than 10x what it is
+  buying now.
+- **Per-trader limits** (`/set tradermax 3`, `/set tradersol 1.5`): one trader can't fill your book.
+- **Crash exit** (`/set crash 40`): sells at once if a coin falls 40% between two price checks.
+- **Circuit breaker** (`/set rugpause 60`, `/set rugsellall 1`): a crash, or a coin closed at -60% or
+  worse, pauses that trader and sells its other coins. Turn it back on in **Wallets** or with `/resume`.
+- **RugCheck** (`/set rugcheck 1`): an outside opinion; only its "danger" risks block, a failed answer
+  never does.
+- **Sleep:** the bot tells you how long the PC slept and checks every coin at once; the app window keeps
+  the screen on while it is open (`/set awake 1`).
+
+On the bot's real practice log (149 closed trades, 22 Nov - 18 Dec) the defaults would have kept 78
+trades: -1.0537 SOL instead of -1.6820, 5 of the 6 losses of 60% or more avoided, both rugs skipped.
+Details and every rule on its own: CHANGES.md. 0 turns any of these off.
 
 ## New in v4.8: Trader Intelligence (practice only)
 

@@ -156,6 +156,13 @@ export class Rpc {
     };
   }
 
+  /** v4.9.0: a coin's total supply in raw units (BigInt), or null. */
+  async getTokenSupply(mint) {
+    const r = await this.call('getTokenSupply', [mint, { commitment: 'confirmed' }], { timeoutMs: 4000 });
+    const a = r?.value?.amount;
+    return typeof a === 'string' && /^\d{1,40}$/.test(a) ? BigInt(a) : null;
+  }
+
   async getSignaturesForAddress(address, limit = 20) {
     return (await this.call('getSignaturesForAddress', [address, { limit, commitment: 'confirmed' }])) ?? [];
   }

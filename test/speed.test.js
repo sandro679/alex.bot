@@ -15,7 +15,9 @@ const RENT = 2_039_280;
 
 test('speed: 30 copied buys through the whole bot, with all protections on', async () => {
   const world = await createFakeWorld();
-  const config = loadConfig({ env: { ...world.env, DATA_DIR: tmpDir(), WALLET_FILE: path.join(tmpDir(), 'w.json'), MAX_OPEN_POSITIONS: '100', DAILY_LIMIT_SOL: '100' }, envFile: null });
+  // v4.9.0: one trader buys 30 coins here, so the rug shield's per-trader limits (3 coins, 1.5 SOL) are
+  // lifted for this test only; every other protection, the rug shield's buy checks included, stays on.
+  const config = loadConfig({ env: { ...world.env, DATA_DIR: tmpDir(), WALLET_FILE: path.join(tmpDir(), 'w.json'), MAX_OPEN_POSITIONS: '100', DAILY_LIMIT_SOL: '100', RUG_TRADER_MAX_OPEN: '0', RUG_TRADER_MAX_SOL: '0' }, envFile: null });
   const bot = await startBot(config, { log: quietLog });
   try {
     await waitFor(() => world.lastSent(/Bot started/), { what: 'start' });

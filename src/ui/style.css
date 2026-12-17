@@ -608,3 +608,8 @@ input.field[type='number'] { font-family: var(--num); font-variant-numeric: tabu
 .blip.paused .blip-label { opacity: 0.75; }
 .blip.nolabel .blip-label { display: none; }
 .blip.nolabel:hover .blip-label, .blip.nolabel:focus-visible .blip-label { display: block; z-index: 3; }
+
+/* v4.9.0 Rug shield card on the Overview */
+.rug-banner { padding: 10px 14px; margin-bottom: 12px; border-color: rgba(255, 140, 90, 0.35); }
+.rug-banner .rug-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rug-banner .rug-head .b { margin-left: auto; }

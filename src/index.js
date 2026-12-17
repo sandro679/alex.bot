@@ -24,6 +24,7 @@ import { pendingReview } from './recovery.js';
 import { TraderIntel } from './ti/service.js';
 import { weeklyText, alertsText } from './ui/ti-view.js';
 import { SOL_MINT } from './parse.js';
+import { RugCheck } from './rugcheck.js';
 
 /** R1.3: the bot stopped without changing anything (see Store.enterSafeStop). */
 export class SafeStopError extends Error {
@@ -77,12 +78,16 @@ export function makeLogger({ file = null } = {}) {
   };
 }
 
-export async function startBot(config, { log = makeLogger() } = {}) {
+/**
+ * `rugcheck` (v4.9.0) is given only by the real app (src/app.js, main() below): the outside RugCheck
+ * service. Tests start the bot without it, so they never reach the internet.
+ */
+export async function startBot(config, { log = makeLogger(), rugcheck = null } = {}) {
   // R2: one copy per data folder (OS-held slot + data/alex-bot.lock), taken before anything is read
   // or written. A refusal (LockRefusedError) changes nothing.
   const locks = { folder: await acquireFolderLock(config.dataDir, { version: VERSION, log }), wallet: null };
   try {
-    return await startLocked(config, { log, locks });
+    return await startLocked(config, { log, locks, rugcheck });
   } catch (e) {
     // Not started (or safe stop, which writes nothing): the folder and the wallet are free again.
     await locks.wallet?.release().catch(() => {});
@@ -91,7 +96,7 @@ export async function startBot(config, { log = makeLogger() } = {}) {
   }
 }
 
-async function startLocked(config, { log, locks }) {
+async function startLocked(config, { log, locks, rugcheck = null }) {
   const store = new Store(path.join(config.dataDir, 'state.json'), { log });
   // R3: a restored state waits for your review: all trading stays stopped (store.tradingStop).
   const review = store.safeStop ? null : pendingReview(config.dataDir);
@@ -166,6 +171,7 @@ async function startLocked(config, { log, locks }) {
     timezone: config.timezone,
     summaryHour: config.summaryHour,
     hardLimits: config.hardLimits, // Step 1: from .env only
+    rugcheck, // v4.9.0: null in tests
   });
   const stream = new WalletStream({ url: config.wsUrl, mode: config.useTransactionSubscribe ? 'transaction' : 'logs', log });
 
@@ -191,7 +197,7 @@ async function startLocked(config, { log, locks }) {
     tg.send(`⚠️ The live feed could not subscribe: ${esc(error?.message)}\n${hint}`);
   });
 
-  const bot = { store, trader, stream, tg, keypair, rpc, ai: null, startedAt: Date.now() };
+  const bot = { store, trader, stream, tg, keypair, rpc, ai: null, startedAt: Date.now(), rugcheck };
   // R2: saving problems are reported, never a crash. While saving fails, no new buys (sells and exits
   // continue); when it works again, buys resume. If another program changes state.json, nothing is
   // overwritten and all trading stops until a restart.
@@ -353,6 +359,7 @@ export function protectionsLine(s) {
     `scam filter ${Number(s.safetyChecks) ? 'on' : 'OFF'}`,
     `trailing stop ${s.trailingStopPct > 0 ? `${s.trailingStopPct}%` : 'off'}`,
     `daily loss limit ${s.dailyLossLimitSol > 0 ? `${s.dailyLossLimitSol} SOL` : 'off'}`,
+    `rug shield ${Number(s.rugGuard ?? 0) ? 'on' : 'OFF'}`,
   ].join(' · ');
 }
 
@@ -373,7 +380,7 @@ async function main() {
   process.on('unhandledRejection', (e) => log.error(`Unhandled: ${e?.stack || e}`));
   let bot;
   try {
-    bot = await startBot(config, { log });
+    bot = await startBot(config, { log, rugcheck: new RugCheck({ log }) });
   } catch (e) {
     if (e.lockRefused) {
       // R2: another copy holds this folder or wallet: say why and exit, changing nothing.
