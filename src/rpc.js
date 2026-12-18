@@ -55,9 +55,10 @@ export class Rpc {
   /** Polls until the transaction is confirmed and readable, or gives up. */
   // The feed tells us about a trade as soon as it's "processed"; it becomes readable once
   // "confirmed" (usually under a second later), so we poll quickly until then.
-  async waitForTransaction(signature, { firstDelayMs = 150, intervalMs = 150, timeoutMs = 8000 } = {}) {
+  // v4.9.7: read at once (a trade usually shows up ~2 s after its block, often already readable), then every 100 ms.
+  async waitForTransaction(signature, { firstDelayMs = 0, intervalMs = 100, timeoutMs = 8000 } = {}) {
     const started = Date.now();
-    await sleep(firstDelayMs);
+    if (firstDelayMs > 0) await sleep(firstDelayMs);
     while (Date.now() - started < timeoutMs) {
       try {
         const tx = await this.getTransaction(signature);

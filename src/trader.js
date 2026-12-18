@@ -722,7 +722,10 @@ export class CopyTrader extends EventEmitter {
     // Everything that can run at the same time does: the price/order, the token's permissions,
     // and (when we can estimate how many tokens we'd get) a "can we sell it back?" quote.
     const traderPrice = ev.sizeSol > 0 && ev.amount > 0n ? ev.sizeSol / Number(ev.amount) : null; // SOL per raw unit
-    const estTokens = traderPrice ? BigInt(Math.floor(s.buySol / traderPrice)) : 0n;
+    // v4.9.7: 25% more than their price gives, so the early sell-back quote also covers a copy up to 20% cheaper
+    // than the trader paid. Before, any copy cheaper than them (47 of 131 practice buys) waited for a second
+    // quote; now only one more than 20% cheaper does (5 of 131). More tokens only make the check stricter.
+    const estTokens = traderPrice ? BigInt(Math.floor((s.buySol / traderPrice) * 1.25)) : 0n;
     const riskP = safety ? this.tokenRisk(ev.mint) : Promise.resolve(null);
     // v4.9.0 rug shield: RugCheck is asked at once (in parallel); its answer is waited for below, at most ~2.5 s.
     const rugOn = Number(s.rugGuard ?? 1) !== 0;
@@ -755,6 +758,7 @@ export class CopyTrader extends EventEmitter {
     }
     const outAmount = BigInt(order.outAmount);
     const ourPrice = s.buySol / Number(outAmount);
+    const pricedAt = this.now(); // v4.9.7: when our price was fixed (the quote)
 
     // 0. v4.9.5 "already up" rule: the price quoted now counts too (the coin may have run while we were out).
     if (this.firstBuys(mode)[ev.mint]) {
@@ -810,6 +814,7 @@ export class CopyTrader extends EventEmitter {
     // 4e: a stop that started while this buy was being prepared drops it before anything is bought.
     if (this.emergencyStop()) return this.log.info(`Emergency stop: dropped the buy of ${ev.mint} before it started`);
     if (await this.copyTooLate(mode, owner, ev, receivedAt, signature)) return;
+    const decidedAt = this.now(); // v4.9.7: every check passed, the buy goes out
 
     let result;
     try {
@@ -842,7 +847,7 @@ export class CopyTrader extends EventEmitter {
     this.daily().spent[mode] += costSol;
     this.state.stats[mode].buys++;
     this.walletScore(mode, owner).buys++;
-    this.pushHistory({ mode, side: 'buy', mint: ev.mint, symbol: pos.symbol, sol: costSol, source: owner, sig: result.signature, traderSig: signature, lagSec: Math.round(lagSec * 10) / 10, gapPct: pos.entryGapPct, safety: safetyRecord });
+    this.pushHistory({ mode, side: 'buy', mint: ev.mint, symbol: pos.symbol, sol: costSol, source: owner, sig: result.signature, traderSig: signature, lagSec: Math.round(lagSec * 10) / 10, priceSec: Number.isFinite(receivedAt) ? Math.round(Math.max(0, pricedAt - receivedAt) / 100) / 10 : null, decideSec: Number.isFinite(receivedAt) ? Math.round(Math.max(0, decidedAt - receivedAt) / 100) / 10 : null, gapPct: pos.entryGapPct, safety: safetyRecord });
     this.store.save();
     if (mode === 'live') this.refreshBalance().catch(() => {});
     if (!info) {

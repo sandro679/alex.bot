@@ -1,4 +1,47 @@
-# Alex Bot v4.9.6: changes since v4.7.0
+# Alex Bot v4.9.7: changes since v4.7.0
+
+## v4.9.7 (19 Dec 2026): Faster copies, measured
+
+Asked: "make Alex bot profitable", "add some world's best FOMO traders", "make Alex bot run 10x faster".
+
+**Code (speed):**
+
+- The trader's transaction is read at once and then every 100 ms (was: after 150 ms, then every 150 ms).
+  Old and new side by side on the same 18 live trades: median 415 ms → 330 ms, mean 386 → 298 ms.
+- The early "can we sell it back?" quote covers a copy up to 20% cheaper than the trader paid, so a second
+  quote is awaited on 5 of 131 practice buys instead of 47 of 131.
+- Each copied buy records `priceSec` and `decideSec` next to `lagSec`.
+- Tests: `test/copy-speed.test.js` (CS1–CS3). Measurements: `docs/superpowers/specs/2026-12-18-v4.9.7-copy-speed-design.md`.
+
+**What speed can't fix:** the price right after a trader's buy (340 buys by 18 traders, read from the
+chain) is about the same 1, 3 or 5 slots later: median +17.9%, +18.3%, +18.3% above what they paid. The
+jump is inside the trader's own slot. The feed itself is not late (0 slots behind the newest slot), and
+this Helius plan refuses `transactionSubscribe`.
+
+**Settings changed on the PC (not code), after a replay:** stop-loss 15% → 35%; wallet14 and Zef removed;
+Apollo (`7zTnUTHMd5qFUpZrrbXazpvGwC1Hvb3g5rFjnFAygLSo`, Kolscan) added. Practice mode, daily limit 100 SOL
+and daily loss limit 5 SOL unchanged.
+
+Replay: each trader's last 20 coins from 14–18 Dec whose first buy passes the rug shield; our price is the
+real price 3 slots after their buy +1%, skipped above the price limit (+10%, NFTBoi +50%); exits on
+GeckoTerminal minute prices; a copied sell at their price × 0.91 (the bot's average on 29 copied sells;
+× 0.984 is the median). 67 copies had prices.
+
+| | Copies | Won | SOL (× 0.91) | SOL (× 0.984) |
+|---|---|---|---|---|
+| Current traders, stop-loss 15% (before) | 45 | 13 | -1.48 | -1.21 |
+| Same traders, stop-loss 35% | 45 | 18 | -0.43 | +0.29 |
+| Without Zef and wallet14, with Apollo, stop-loss 35% (after) | 32 | 20 | +1.73 | +2.12 |
+
+The traders were picked on the same replay, so the last row flatters. The stop-loss change also helps on
+the bot's own last 100 trades (-1.443 → -1.213 SOL): a 15–25% stop is the worst zone in both replays
+(the coin dips, the stop sells, and it then reaches +20%). Copying the traders' sells instead of the
+take-profit and stop-loss lost more in both (-3.25 SOL on the 67 copies).
+
+**Checked and not added:** the famous Kolscan traders (Idontpaytaxes, The Doc, gr3g, cap, Limfork,
+MarlonTrades, Gfree): 1.2 s after their buys the price is a median 16–45% above what they paid, so the
+price limit skips most of their buys; the 1–3 left each are too few to judge (-0.19 to +0.24 SOL). Coins bought by two watched traders
+within 30 min did no better (median 0.94×, 40% winners vs 39%).
 
 ## v4.9.6 (18 Dec 2026): A price limit per wallet
 

@@ -111,6 +111,18 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 
 ---
 
+## New in v4.9.7: Faster copies, and what speed can't fix
+
+- The trader's transaction is read at once and then every 100 ms (was: after 150 ms, then every 150 ms).
+  Measured on 18 live trades: median 415 ms → 330 ms.
+- The "can we sell it back?" check needs one quote instead of two on almost every buy (two were needed
+  on 47 of 131 practice buys, now on 5 of 131).
+- Each copy records when its price was fixed (`priceSec`) and when it was decided (`decideSec`).
+
+Measured on 340 buys by 18 traders: the price 1, 3 or 5 slots (0.4–2 s) after their buy is about the
+same (median +18%). Most of the jump happens inside the trader's own slot, which no copy can reach, so a
+faster copy hardly gets a better price. Details: `docs/superpowers/specs/2026-12-18-v4.9.7-copy-speed-design.md`.
+
 ## New in v4.9.6: A price limit per wallet
 
 The "no chasing" limit can be different for one wallet. `/chase NFTBoi 50` (Telegram or the app's chat)
