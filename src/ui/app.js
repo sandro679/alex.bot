@@ -290,6 +290,7 @@ const STEP_LABEL = {
   add_wallet: 'Added the wallet',
   remove_wallet: 'Removed the wallet',
   set_wallet_size: "Changed that wallet's buy size",
+  set_wallet_chase: "Changed that wallet's price limit",
   set_paused: 'Changed pause',
   change_setting: 'Changed a setting',
   prepare_sell: 'Prepared the sell',
@@ -903,6 +904,18 @@ async function changeSize(w) {
   if (r) refresh();
 }
 
+const normalChase = () => S.settings.find((s) => s.name === 'chase')?.value;
+
+/** v4.9.6: ask for a wallet's own price limit (empty or 0 = the normal one). */
+async function changeChase(w) {
+  const input = h('input', { class: 'field', type: 'number', step: 'any', min: '0', max: '1000', placeholder: `${normalChase()} (normal)` });
+  if (w.chasePct != null) input.value = w.chasePct;
+  const ok = await modal({ title: `Price limit for ${w.name}`, body: [para(`I skip ${w.name}'s buy when the price is already more than this % above what ${w.name} paid. Leave empty or 0 to use the normal limit (${normalChase()}%). Other traders keep the normal limit.`), input], confirmText: 'Save' });
+  if (!ok) return;
+  const r = await act(null, () => api('/api/wallets/chase', { address: w.address, pct: input.value.trim() || 0 }), (x) => (x.chasePct != null ? `${w.name}: price limit +${x.chasePct}%` : `${w.name}: normal price limit`));
+  if (r) refresh();
+}
+
 // ---------- wallet report card (grade a trader before copying)
 let report = null; // { address, loading, data, error }
 async function runReport(address) {
@@ -1044,6 +1057,7 @@ function viewWallets() {
               h('div', { class: 'sub' }, link(`https://solscan.io/account/${w.address}`, fmt.short(w.address)), w.open ? ` · ${w.open} open` : ''),
               h('div', { class: 'sub' }, scoreLine(w.score)),
               h('div', { class: 'sub' }, `${w.size ? fmt.sol(w.size.sol) : w.buySol ?? normalBuy()} SOL per copied buy (${w.size?.why ?? (w.buySol ? 'its own size' : 'normal size')}) · `, h('a', { href: '#', onclick: (e) => (e.preventDefault(), changeSize(w)) }, 'change'), ' · ', h('a', { href: '#', onclick: (e) => (e.preventDefault(), runReport(w.address)) }, 'report card'), ' · ', h('a', { href: '#', onclick: (e) => (e.preventDefault(), renameWallet(w)) }, 'rename')),
+              h('div', { class: 'sub' }, `Price limit +${w.chasePct ?? normalChase()}% (${w.chasePct != null ? 'its own' : 'normal'}) · `, h('a', { href: '#', onclick: (e) => (e.preventDefault(), changeChase(w)) }, 'change')),
               w.paused
                 ? h(
                     'div',

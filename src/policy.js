@@ -38,7 +38,7 @@ export function hardLimitsFrom(raw = {}) {
 /** The tools that only read (or, for prepare_sell, prepare a button you still have to tap). */
 const READ_ONLY = new Set(['get_overview', 'list_positions', 'get_today', 'get_team', 'list_wallets', 'get_results', 'check_wallet', 'token_info', 'prepare_sell']);
 /** The tools that change something. */
-const CHANGES = new Set(['add_wallet', 'remove_wallet', 'set_wallet_size', 'rename_wallet', 'set_paused', 'change_setting', 'set_first_entry']);
+const CHANGES = new Set(['add_wallet', 'remove_wallet', 'set_wallet_size', 'rename_wallet', 'set_paused', 'change_setting', 'set_first_entry', 'set_wallet_chase']);
 
 /** Settings whose value is a SOL amount capped by a hard limit, and which limit caps it. */
 const CAPPED_SETTINGS = { buySol: 'buy', maxCoinSol: 'maxCoinSol', dailyLimitSol: 'maxDailySol' };
@@ -84,6 +84,14 @@ export function decide(name, rawInput, { hardLimits = DEFAULT_HARD_LIMITS, walle
       if (!Number.isFinite(sol) || sol < 0) return { verdict: 'refuse', reason: 'sol must be 0 or a positive number' };
       if (sol > capOf(hardLimits, 'buy')) return { verdict: 'refuse', safety: true, reason: `A buy size can't be above the hard limit of ${capOf(hardLimits, 'buy')} SOL (${capEnv('buy')} in .env; the AI can't change it)` };
       return { verdict: 'approve', input: { wallet: w, sol }, summary: sol === 0 ? `Use the normal buy size for ${walletName(w)}` : `Buy ${sol} SOL per copied buy from ${walletName(w)}` };
+    }
+    case 'set_wallet_chase': {
+      // v4.9.6: one wallet's own price limit, after your tap like every change.
+      const w = str(input.wallet);
+      const pct = Number(input.pct);
+      if (!w) return { verdict: 'refuse', reason: 'Which wallet?' };
+      if (!Number.isFinite(pct) || (pct !== 0 && (pct < 1 || pct > 1000))) return { verdict: 'refuse', reason: 'pct must be 0 (the normal limit) or 1 to 1000' };
+      return { verdict: 'approve', input: { wallet: w, pct }, summary: pct === 0 ? `Use the normal price limit for ${walletName(w)}` : `Price limit +${pct}% for ${walletName(w)}` };
     }
     case 'add_wallet': {
       const address = str(input.address, 60);

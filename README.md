@@ -111,6 +111,13 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 
 ---
 
+## New in v4.9.6: A price limit per wallet
+
+The "no chasing" limit can be different for one wallet. `/chase NFTBoi 50` (Telegram or the app's chat)
+or **Wallets → Price limit → change**: that wallet's buys are skipped only when the price is already
+more than 50% above what it paid, while every other trader keeps the normal limit (`/set chase`).
+`/chase NFTBoi normal` goes back to the normal limit. `/wallets` shows each wallet's own limit.
+
 ## New in v4.9.5: "Already up" rule (every trader)
 
 Once a coin's price was **50% above the bot's first buy of it**, the bot doesn't buy that coin a second

@@ -121,6 +121,7 @@ export const COMMAND_MENU = [
   { command: 'remove', description: 'Stop copying: /remove <name>' },
   { command: 'size', description: 'Own buy size for one wallet: /size <name> 0.2' },
   { command: 'firstentry', description: 'Copy only first buys, stop after wins: /firstentry <name>' },
+  { command: 'chase', description: 'Own price limit for one wallet: /chase <name> 50' },
   { command: 'rename', description: 'Rename a wallet: /rename <old> <new>' },
   { command: 'check', description: 'Report card for a wallet: /check <address>' },
   { command: 'positions', description: 'Open trades and their profit' },

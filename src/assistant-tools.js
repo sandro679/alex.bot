@@ -37,6 +37,11 @@ export const TOOL_DEFINITIONS = [
   },
   { name: 'rename_wallet', description: "Give a copied wallet a new nickname (its results, size and pause stay).", parameters: obj({ wallet: { type: 'string', description: 'Current nickname or address' }, name: { type: 'string', description: 'New nickname (max 30 characters)' } }, ['wallet', 'name']) },
   {
+    name: 'set_wallet_chase',
+    description: "Give one copied wallet its own price limit (v4.9.6): its buys are skipped only when the price is already more than this % above what it paid. Every other wallet keeps the normal \"chase\" setting. 0 = go back to the normal limit.",
+    parameters: obj({ wallet: { type: 'string', description: 'Nickname or address' }, pct: { type: 'number', description: 'Price limit in % for this wallet (1-1000), or 0 to use the normal limit' } }, ['wallet', 'pct']),
+  },
+  {
     name: 'set_first_entry',
     description: "First-entry rule for one copied wallet (on/off). On: only the wallet's first buy of each coin is copied, that coin is never bought again (from anyone), the rug shield's wash and top-up checks are not used for it, and after N closed wins (setting wincap, 1 or 2) it is paused until resumed. The user taps Approve first.",
     parameters: obj({ wallet: { type: 'string', description: 'Nickname or address' }, on: { type: 'boolean' } }, ['wallet', 'on']),
@@ -358,6 +363,8 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
         buy_sol: t.buySizeFor(t.mode, address).sol,
         buy_size_reason: t.buySizeFor(t.mode, address).why,
         own_buy_size: w.buySol != null,
+        price_limit_pct: t.chaseLimitFor(address).pct, // v4.9.6: skip its buys above this % over its price
+        own_price_limit: t.chaseLimitFor(address).own,
         paused_for_losing: !!w.paused && !w.pausedWhy,
         paused_why: w.paused ? (w.pausedWhy ?? 'losses') : null, // 'losses', 'rug' (rug shield) or 'wincap' (first-entry rule)
         first_entry_rule: !!w.firstEntry,
@@ -450,6 +457,16 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
       const old = t.walletName(a);
       try {
         return { ok: true, old_name: old, new_name: t.renameWallet(a, name) };
+      } catch (e) {
+        return { error: e.message };
+      }
+    },
+    async set_wallet_chase({ wallet, pct }) {
+      const a = t.findWallet(wallet);
+      if (!a) return unknownWallet();
+      try {
+        const v = t.setWalletChasePct(a, pct);
+        return { ok: true, wallet: t.walletName(a), price_limit_pct: t.chaseLimitFor(a).pct, own_limit: v != null };
       } catch (e) {
         return { error: e.message };
       }
@@ -667,7 +684,7 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
     const a = t.findWallet(w);
     return a ? `${t.walletName(a)} (${a})` : w;
   };
-  const WALLET_TOOLS = ['remove_wallet', 'set_wallet_size', 'rename_wallet', 'set_first_entry'];
+  const WALLET_TOOLS = ['remove_wallet', 'set_wallet_size', 'rename_wallet', 'set_first_entry', 'set_wallet_chase'];
   const check = (name, input) => decide(name, input, { hardLimits: t.hardLimits, walletName: nameOf, emergencyStop: !!t.emergencyStop?.() });
   const unknownWallet = () => ({ error: 'No copied wallet with that name or address', copied: Object.values(t.state.wallets).map((w) => w.name) });
   const precheck = (name, input) => {

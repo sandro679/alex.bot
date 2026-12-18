@@ -1,4 +1,38 @@
-# Alex Bot v4.9.5: changes since v4.7.0
+# Alex Bot v4.9.6: changes since v4.7.0
+
+## v4.9.6 (18 Dec 2026): A price limit per wallet
+
+Asked for NFTBoi: the 10% "no chasing" limit skipped his buys that were 15–25% above his price. The
+limit now works per wallet as well:
+
+- **Own price limit:** `/chase NAME 50` (Telegram or the app's chat), **Wallets → Price limit → change**
+  in the app, or the AI after your Approve tap (`set_wallet_chase`). That wallet's buys are skipped
+  only when the price is already more than 50% above what it paid. `/chase NAME normal` (or 0) goes
+  back to the normal limit (`/set chase`). Every other trader keeps the normal limit. A skip says whose
+  limit it was: "(your limit for NFTBoi is +50%)".
+- `/wallets`, the app's wallet card and the AI's wallet list show the limit.
+- Tests: `test/wallet-chase.test.js` (WC1–WC6).
+
+**Replay on the bot's practice log** (18 Dec; GeckoTerminal minute prices; today's exits: take-profit
+20%, stop-loss 15%, sell half at +200%; 0.5 SOL per buy; skips of the 10% limit since 22 Nov that were
+at most +50%, 17 of 24 with prices):
+
+| Price limit | Extra buys | Won | Result of those buys (SOL) |
+|---|---|---|---|
+| 10% for everyone (v4.9.5 as it ran) | 0 | – | 0 |
+| 50% for everyone | 17 | 7 | -0.388 |
+| **50% for NFTBoi only (v4.9.6 as set up)** | 3 | 2 | **+0.189** |
+
+**Checked and not changed** (same replay; no code change):
+
+- **Higher take-profit or a trailing stop:** on the last 100 closed trades (23 reached the take-profit,
+  17 with minute prices) every variant did worse than take-profit 20% (-1.85 SOL): take-profit 30%
+  -2.46, 50% -3.66, 100% -3.62, 200% -3.48, no take-profit -4.94, trailing 10/20/30% -3.98/-4.37/-4.66,
+  trailing 20% + take-profit 100% -3.16, sell half at +20% and the rest at +100% -3.61. NFTBoi's 5
+  trades: +0.586 at 20%, +0.394 at 30%, +0.160 at 50% or more. Most coins that reach +20% fall back.
+- **Wallet6 "already up 100–200%":** the v4.9.5 "already up" rule at 50% does better than 100% or 200%
+  on wallet6's Nov–Dec history (every buy: -6.48 / -8.92 / -9.75 SOL). Measured from the coin's launch,
+  any limit would block every wallet6 buy (its first buys are at 17–21× the launch price).
 
 ## v4.9.5 (18 Dec 2026): First-entry rule with a win cap, and the "already up" rule
 

@@ -269,6 +269,7 @@ export function botView(bot, ctx) {
       score: t.state.walletStats?.[t.mode]?.[address] ?? null,
       losing: losing.has(address),
       buySol: w.buySol ?? null,
+      chasePct: w.maxChasePct ?? null, // v4.9.6: its own price limit (null = the normal one)
       paused: !!w.paused,
       pausedWhy: w.pausedWhy ?? null, // v4.9.0: 'rug' = paused by the rug shield; v4.9.5: 'wincap' = by the first-entry rule
       rugWhy: w.rugWhy ?? null,
@@ -402,6 +403,16 @@ async function route(ctx, method, pathname, body) {
       if (!t.state.wallets[body.address]) fail('Wallet not found.');
       try {
         return { buySol: t.setWalletBuySol(body.address, body.sol) };
+      } catch (e) {
+        fail(e.message);
+      }
+      break;
+    case '/api/wallets/chase':
+      // v4.9.6: one wallet's own price limit (0 or empty = the normal one).
+      needBot();
+      if (!t.state.wallets[body.address]) fail('Wallet not found.');
+      try {
+        return { chasePct: t.setWalletChasePct(body.address, body.pct) };
       } catch (e) {
         fail(e.message);
       }

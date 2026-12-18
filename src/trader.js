@@ -255,6 +255,27 @@ export class CopyTrader extends EventEmitter {
     return w.buySol ?? null;
   }
 
+  /**
+   * v4.9.6: sets (1-1000) or clears (null, '' or 0) a wallet's own price limit: its buys are skipped only
+   * when the price is already more than this % above what it paid. Other wallets keep the normal limit.
+   */
+  setWalletChasePct(address, pct) {
+    const w = this.state.wallets[address];
+    if (!w) throw new Error('Not copying that wallet');
+    const v = pct == null || pct === '' ? 0 : Number(pct);
+    if (!Number.isFinite(v) || (v !== 0 && (v < 1 || v > 1000))) throw new Error('Price limit must be between 1 and 1000% (0 = use the normal limit)');
+    if (v > 0) w.maxChasePct = Math.round(v * 10) / 10;
+    else delete w.maxChasePct;
+    this.store.save();
+    return w.maxChasePct ?? null;
+  }
+
+  /** v4.9.6: the price limit for a wallet's buys: its own, or the normal one from settings. */
+  chaseLimitFor(owner) {
+    const own = this.state.wallets[owner]?.maxChasePct;
+    return own != null ? { pct: own, own: true } : { pct: this.settings().maxChasePct, own: false };
+  }
+
   removeWallet(address) {
     delete this.state.wallets[address];
     this.store.save();
@@ -551,7 +572,7 @@ export class CopyTrader extends EventEmitter {
   async copyBuyAs(mode, owner, ev, signature, receivedAt) {
     // A wallet can have its own buy size (e.g. more on your best trader); otherwise the global one.
     const base = this.settings();
-    const s = { ...base, buySol: this.buySizeFor(mode, owner).sol };
+    const s = { ...base, buySol: this.buySizeFor(mode, owner).sol, maxChasePct: this.chaseLimitFor(owner).pct }; // v4.9.6: and its own price limit
     const book = this.book(mode);
     const who = esc(this.walletName(owner));
     const key = `${mode}:${ev.mint}`;
@@ -745,7 +766,8 @@ export class CopyTrader extends EventEmitter {
     // 1. Don't chase: if the price ran away since the trader bought, the profit is gone.
     const gap = traderPrice ? ourPrice / traderPrice - 1 : null;
     if (s.maxChasePct > 0 && gap != null && gap > s.maxChasePct / 100) {
-      return this.skipBuy(mode, owner, ev, signature, `the price is already ${pct(gap)} higher than what they paid (your limit is +${s.maxChasePct}%)`, { gap });
+      const limit = this.chaseLimitFor(owner).own ? `your limit for ${this.walletName(owner)} is` : 'your limit is';
+      return this.skipBuy(mode, owner, ev, signature, `the price is already ${pct(gap)} higher than what they paid (${limit} +${s.maxChasePct}%)`, { gap });
     }
     // 1b. v4.9.0 rug shield: the trader's own buy (wash trade, a top-up on a big bag, a thin pool), then RugCheck.
     let rugRecord = null;

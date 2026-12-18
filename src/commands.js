@@ -58,7 +58,7 @@ const coinName = (c) => `${c.symbol ? `$${esc(c.symbol)}` : 'a coin'} (<code>${s
 const coinNames = (coins) => coins.map(coinName).join(', ');
 
 // Stage D: what may run again after an interruption, and what only reduces risk.
-const RERUNNABLE = new Set(['pause', 'resume', 'set', 'size', 'rename', 'add', 'remove', 'practice', 'stop', 'firstentry']);
+const RERUNNABLE = new Set(['pause', 'resume', 'set', 'size', 'rename', 'add', 'remove', 'practice', 'stop', 'firstentry', 'chase']);
 const STOP_NOT_LIFTED = '🛑 The emergency stop is on. /resume and ▶️ Resume buys don\'t lift it: tap ▶️ Resume automatic trading… and confirm (two taps).';
 const MANUAL_SALE_NOTE = '🛑 <i>The emergency stop is on. This is a manual sale of this one position; the button works once, within 10 minutes.</i>';
 const SAFETY = { pause: 'paused', practice: 'mode' }; // re-applied after an interruption even when old
@@ -163,6 +163,7 @@ export class Commands {
       remove: this.remove,
       size: this.size,
       firstentry: this.firstEntry,
+      chase: this.chase,
       sell: this.sell,
       pause: this.pause,
       resume: this.resume,
@@ -452,7 +453,7 @@ export class Commands {
         ``,
         `🌙 Every evening I send a short summary of the day. Get it any time with /today.`,
         ``,
-        `<i>Typed commands still work too: /add ADDRESS name, /remove name, /sell 1, /sell all, /set buy 0.1, /size NAME 0.2, /rename OLD NEW, /check ADDRESS, /resume NAME, /firstentry NAME, /today, /wallet, /live, /practice, /stop (emergency stop)</i>`,
+        `<i>Typed commands still work too: /add ADDRESS name, /remove name, /sell 1, /sell all, /set buy 0.1, /size NAME 0.2, /chase NAME 50, /rename OLD NEW, /check ADDRESS, /resume NAME, /firstentry NAME, /today, /wallet, /live, /practice, /stop (emergency stop)</i>`,
       ].join('\n'),
       markup: MAIN_KEYBOARD,
     };
@@ -535,14 +536,14 @@ export class Commands {
       const sc = t.state.walletStats?.[t.mode]?.[addr];
       const closed = sc ? sc.wins + sc.losses : 0;
       const score = sc && (sc.buys || sc.skipped) ? `\n    ${closed ? `${fmtSigned(sc.realizedSol)} SOL · won ${sc.wins}/${closed}` : `${sc.buys} copied, none closed yet`}${sc.skipped ? ` · ${sc.skipped} skipped` : ''}` : '';
-      const size = w.buySol ? ` · ${w.buySol} SOL per buy` : '';
+      const size = `${w.buySol ? ` · ${w.buySol} SOL per buy` : ''}${w.maxChasePct != null ? ` · price limit +${w.maxChasePct}%` : ''}`;
       const why = w.pausedWhy === 'rug' ? 'rug shield' : w.pausedWhy === 'wincap' ? `won ${w.feWins ?? 0} under the first-entry rule` : 'kept losing';
       const paused = w.paused ? ` · ⏸ <b>paused</b> (${why})` : '';
       const fe = w.firstEntry ? ` · 🥇 first entry only · wins ${w.feWins ?? 0}/${t.firstEntryCap()}` : '';
       return `${i + 1}. <b>${esc(w.name)}</b>: <a href="${accountLink(addr)}">${short(addr)}</a>${size}${open ? ` · ${open} open` : ''}${fe}${paused}${score}`;
     });
     const rows = entries.map(([addr, w]) => [...(w.paused ? [btn(`▶ Copy ${w.name} again`.slice(0, 40), `wr!:${addr}`)] : []), btn(`🗑 Stop copying ${w.name}`.slice(0, 40), `rm?:${addr}`)]);
-    return { text: [`<b>👛 Wallets you copy</b>`, ...lines, ``, `To add one, paste its address here. To give one its own buy size: <code>/size NAME 0.2</code>`].join('\n'), markup: inline(rows) };
+    return { text: [`<b>👛 Wallets you copy</b>`, ...lines, ``, `To add one, paste its address here. To give one its own buy size: <code>/size NAME 0.2</code> · its own price limit: <code>/chase NAME 50</code>`].join('\n'), markup: inline(rows) };
   }
 
   settingsView() {
@@ -682,6 +683,32 @@ export class Commands {
     try {
       const v = t.setWalletBuySol(address, amount);
       await this.reply(v != null ? `✅ <b>${esc(t.walletName(address))}</b>: ${v} SOL per copied buy.` : `✅ <b>${esc(t.walletName(address))}</b> uses the normal size again (${t.settings().buySol} SOL).`);
+    } catch (e) {
+      await this.reply(`❌ ${esc(e.message)}`);
+    }
+  }
+
+  /**
+   * v4.9.6  /chase NAME 50 → that wallet's buys are skipped only when the price is already more than 50% above
+   * what it paid;  /chase NAME 0 (or normal) → back to the normal limit. Every other trader keeps the normal one.
+   */
+  async chase(args = []) {
+    const t = this.trader;
+    const normal = () => (t.settings().maxChasePct > 0 ? `+${t.settings().maxChasePct}%` : 'off');
+    const raw = String(args.at(-1) ?? '').toLowerCase();
+    const value = /^(normal|default)$/.test(raw) ? 0 : raw;
+    const address = args.length >= 2 ? t.findWallet(args.slice(0, -1).join(' ')) : null;
+    if (!address) {
+      return this.reply(`Usage: <code>/chase NAME 50</code> gives one wallet its own price limit: I skip its buys only when the price is already more than 50% above what it paid. <code>/chase NAME normal</code> goes back to the normal limit (${normal()}).`);
+    }
+    const who = esc(t.walletName(address));
+    try {
+      const v = t.setWalletChasePct(address, value);
+      await this.reply(
+        v != null
+          ? `✅ <b>${who}</b>: price limit +${v}%. I skip its buys only when the price is already more than ${v}% above what it paid. Other traders keep the normal limit (${normal()}).`
+          : `✅ <b>${who}</b> uses the normal price limit again (${normal()}).`,
+      );
     } catch (e) {
       await this.reply(`❌ ${esc(e.message)}`);
     }
@@ -837,6 +864,8 @@ export class Commands {
         return args[0] ? setting(args[0]) : null;
       case 'size':
         return args.length >= 2 ? `wallet-size:${wallet(args.slice(0, -1).join(' '))}` : null;
+      case 'chase':
+        return args.length >= 2 ? `wallet-chase:${wallet(args.slice(0, -1).join(' '))}` : null;
       case 'firstentry': {
         const name = (/^(on|off)$/i.test(String(args.at(-1) ?? '')) ? args.slice(0, -1) : args).join(' ');
         return name ? `wallet-firstentry:${wallet(name)}` : null;
