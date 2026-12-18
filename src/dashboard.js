@@ -235,6 +235,10 @@ export function rugView(bot) {
     paused: Object.entries(t.state.wallets)
       .filter(([, w]) => w.paused && w.pausedWhy === 'rug')
       .map(([address, w]) => ({ address, name: w.name, at: w.rugAt ?? w.pausedAt ?? null, why: w.rugWhy ?? null })),
+    // v4.9.5: wallets with the first-entry rule, their wins and whether the win cap stopped them.
+    firstEntry: Object.entries(t.state.wallets)
+      .filter(([, w]) => w.firstEntry)
+      .map(([address, w]) => ({ address, name: w.name, wins: w.feWins ?? 0, cap: t.firstEntryCap(), stopped: !!w.paused && w.pausedWhy === 'wincap' })),
     keepAwake: { wanted: n(s.keepAwake) !== 0 },
     sleepGap: t.sleepGap ?? null,
   };
@@ -266,8 +270,11 @@ export function botView(bot, ctx) {
       losing: losing.has(address),
       buySol: w.buySol ?? null,
       paused: !!w.paused,
-      pausedWhy: w.pausedWhy ?? null, // v4.9.0: 'rug' = paused by the rug shield
+      pausedWhy: w.pausedWhy ?? null, // v4.9.0: 'rug' = paused by the rug shield; v4.9.5: 'wincap' = by the first-entry rule
       rugWhy: w.rugWhy ?? null,
+      firstEntry: !!w.firstEntry, // v4.9.5 first-entry rule, its closed wins and the cap
+      feWins: w.feWins ?? 0,
+      winCap: t.firstEntryCap(),
       size: t.buySizeFor(t.mode, address),
       open: MODES.reduce((n, m) => n + t.positionsList(m).filter((p) => p.source === address).length, 0),
     })),
@@ -275,6 +282,7 @@ export function botView(bot, ctx) {
     stats: t.state.stats,
     history: t.state.history.slice(-40).reverse(),
     skips: (t.state.skips ?? []).slice(-20).reverse(),
+    notices: (t.state.notices ?? []).slice(-20), // v4.9.5: lines for the chat (the win cap), oldest first
     // Bot vs trader, per mode: the last finished coins (newest first) and the totals.
     vs: Object.fromEntries(
       MODES.map((m) => {
@@ -412,6 +420,11 @@ async function route(ctx, method, pathname, body) {
       if (!t.state.wallets[body.address]) fail('Wallet not found.');
       t.resumeWallet(body.address);
       return { ok: true };
+    case '/api/wallets/first-entry':
+      // v4.9.5: the first-entry rule for one wallet, on or off.
+      needBot();
+      if (!t.state.wallets[body.address]) fail('Wallet not found.');
+      return { ok: true, on: t.setFirstEntry(body.address, !!body.on) };
     case '/api/wallets/report': {
       // The check reads up to 50 transactions and can take a minute on a free Helius plan. Long requests
       // can be cut by antivirus web filters, so it runs in the background and the screen asks for the

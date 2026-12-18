@@ -164,6 +164,12 @@ export const RUG_DEFAULTS = Object.freeze({
   rugSellOthers: 1, // ... and sell the trader's other open coins (1 = on)
   rugcheck: 1, // also ask RugCheck (api.rugcheck.xyz); only its "danger" risks block, a slow or failed answer doesn't
   keepAwake: 1, // the app window holds a screen wake lock (browser standard), so the PC does not idle-sleep
+  // v4.9.5 first-entry rule (turned on per wallet with /firstentry NAME): stop copying that wallet after
+  // this many closed wins, until you turn it back on (1 or 2).
+  firstEntryWinCap: 2,
+  // v4.9.5 "already up" rule, for every trader: don't buy a coin a second time once its price was this %
+  // above our first buy of it (seen while we held it, at our sale, or in the quote for a new buy). 0 = off.
+  rebuyMaxRisePct: 50,
 });
 
 const pctOf = (part, whole) => (whole > 0n ? Number((part * 10000n) / whole) / 100 : 0);

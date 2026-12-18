@@ -36,6 +36,11 @@ export const TOOL_DEFINITIONS = [
     parameters: obj({ wallet: { type: 'string', description: 'Nickname or address' }, sol: { type: 'number', description: 'SOL per copied buy for this wallet, or 0 to use the normal size' } }, ['wallet', 'sol']),
   },
   { name: 'rename_wallet', description: "Give a copied wallet a new nickname (its results, size and pause stay).", parameters: obj({ wallet: { type: 'string', description: 'Current nickname or address' }, name: { type: 'string', description: 'New nickname (max 30 characters)' } }, ['wallet', 'name']) },
+  {
+    name: 'set_first_entry',
+    description: "First-entry rule for one copied wallet (on/off). On: only the wallet's first buy of each coin is copied, that coin is never bought again (from anyone), the rug shield's wash and top-up checks are not used for it, and after N closed wins (setting wincap, 1 or 2) it is paused until resumed. The user taps Approve first.",
+    parameters: obj({ wallet: { type: 'string', description: 'Nickname or address' }, on: { type: 'boolean' } }, ['wallet', 'on']),
+  },
   { name: 'set_paused', description: 'Pause (true) or resume (false) copying new buys. Sells are always copied.', parameters: obj({ paused: { type: 'boolean' } }, ['paused']) },
   {
     name: 'change_setting',
@@ -353,7 +358,10 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
         buy_sol: t.buySizeFor(t.mode, address).sol,
         buy_size_reason: t.buySizeFor(t.mode, address).why,
         own_buy_size: w.buySol != null,
-        paused_for_losing: !!w.paused,
+        paused_for_losing: !!w.paused && !w.pausedWhy,
+        paused_why: w.paused ? (w.pausedWhy ?? 'losses') : null, // 'losses', 'rug' (rug shield) or 'wincap' (first-entry rule)
+        first_entry_rule: !!w.firstEntry,
+        first_entry_wins: w.firstEntry ? { won: w.feWins ?? 0, stop_after: t.firstEntryCap() } : null,
         copied_since_days: w.addedAt ? Math.round(((t.now() - w.addedAt) / 86_400_000) * 10) / 10 : null,
         // How copying this wallet has gone, per mode: closed profit, wins/losses, buys we skipped.
         results: Object.fromEntries(
@@ -445,6 +453,11 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
       } catch (e) {
         return { error: e.message };
       }
+    },
+    async set_first_entry({ wallet, on }) {
+      const a = t.findWallet(wallet);
+      if (!a) return unknownWallet();
+      return { ok: true, wallet: t.walletName(a), first_entry_rule: t.setFirstEntry(a, !!on), stop_after_wins: t.firstEntryCap() };
     },
     async set_paused({ paused }) {
       t.setPaused(!!paused);
@@ -654,7 +667,7 @@ export function createToolbox({ trader, keypair, stream, commands, dataDir = nul
     const a = t.findWallet(w);
     return a ? `${t.walletName(a)} (${a})` : w;
   };
-  const WALLET_TOOLS = ['remove_wallet', 'set_wallet_size', 'rename_wallet'];
+  const WALLET_TOOLS = ['remove_wallet', 'set_wallet_size', 'rename_wallet', 'set_first_entry'];
   const check = (name, input) => decide(name, input, { hardLimits: t.hardLimits, walletName: nameOf, emergencyStop: !!t.emergencyStop?.() });
   const unknownWallet = () => ({ error: 'No copied wallet with that name or address', copied: Object.values(t.state.wallets).map((w) => w.name) });
   const precheck = (name, input) => {

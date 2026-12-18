@@ -58,7 +58,7 @@ const coinName = (c) => `${c.symbol ? `$${esc(c.symbol)}` : 'a coin'} (<code>${s
 const coinNames = (coins) => coins.map(coinName).join(', ');
 
 // Stage D: what may run again after an interruption, and what only reduces risk.
-const RERUNNABLE = new Set(['pause', 'resume', 'set', 'size', 'rename', 'add', 'remove', 'practice', 'stop']);
+const RERUNNABLE = new Set(['pause', 'resume', 'set', 'size', 'rename', 'add', 'remove', 'practice', 'stop', 'firstentry']);
 const STOP_NOT_LIFTED = '🛑 The emergency stop is on. /resume and ▶️ Resume buys don\'t lift it: tap ▶️ Resume automatic trading… and confirm (two taps).';
 const MANUAL_SALE_NOTE = '🛑 <i>The emergency stop is on. This is a manual sale of this one position; the button works once, within 10 minutes.</i>';
 const SAFETY = { pause: 'paused', practice: 'mode' }; // re-applied after an interruption even when old
@@ -162,6 +162,7 @@ export class Commands {
       add: this.add,
       remove: this.remove,
       size: this.size,
+      firstentry: this.firstEntry,
       sell: this.sell,
       pause: this.pause,
       resume: this.resume,
@@ -451,7 +452,7 @@ export class Commands {
         ``,
         `🌙 Every evening I send a short summary of the day. Get it any time with /today.`,
         ``,
-        `<i>Typed commands still work too: /add ADDRESS name, /remove name, /sell 1, /sell all, /set buy 0.1, /size NAME 0.2, /rename OLD NEW, /check ADDRESS, /resume NAME, /today, /wallet, /live, /practice, /stop (emergency stop)</i>`,
+        `<i>Typed commands still work too: /add ADDRESS name, /remove name, /sell 1, /sell all, /set buy 0.1, /size NAME 0.2, /rename OLD NEW, /check ADDRESS, /resume NAME, /firstentry NAME, /today, /wallet, /live, /practice, /stop (emergency stop)</i>`,
       ].join('\n'),
       markup: MAIN_KEYBOARD,
     };
@@ -535,8 +536,10 @@ export class Commands {
       const closed = sc ? sc.wins + sc.losses : 0;
       const score = sc && (sc.buys || sc.skipped) ? `\n    ${closed ? `${fmtSigned(sc.realizedSol)} SOL · won ${sc.wins}/${closed}` : `${sc.buys} copied, none closed yet`}${sc.skipped ? ` · ${sc.skipped} skipped` : ''}` : '';
       const size = w.buySol ? ` · ${w.buySol} SOL per buy` : '';
-      const paused = w.paused ? ' · ⏸ <b>paused</b> (kept losing)' : '';
-      return `${i + 1}. <b>${esc(w.name)}</b>: <a href="${accountLink(addr)}">${short(addr)}</a>${size}${open ? ` · ${open} open` : ''}${paused}${score}`;
+      const why = w.pausedWhy === 'rug' ? 'rug shield' : w.pausedWhy === 'wincap' ? `won ${w.feWins ?? 0} under the first-entry rule` : 'kept losing';
+      const paused = w.paused ? ` · ⏸ <b>paused</b> (${why})` : '';
+      const fe = w.firstEntry ? ` · 🥇 first entry only · wins ${w.feWins ?? 0}/${t.firstEntryCap()}` : '';
+      return `${i + 1}. <b>${esc(w.name)}</b>: <a href="${accountLink(addr)}">${short(addr)}</a>${size}${open ? ` · ${open} open` : ''}${fe}${paused}${score}`;
     });
     const rows = entries.map(([addr, w]) => [...(w.paused ? [btn(`▶ Copy ${w.name} again`.slice(0, 40), `wr!:${addr}`)] : []), btn(`🗑 Stop copying ${w.name}`.slice(0, 40), `rm?:${addr}`)]);
     return { text: [`<b>👛 Wallets you copy</b>`, ...lines, ``, `To add one, paste its address here. To give one its own buy size: <code>/size NAME 0.2</code>`].join('\n'), markup: inline(rows) };
@@ -684,6 +687,33 @@ export class Commands {
     }
   }
 
+  /**
+   * v4.9.5  /firstentry NAME [on|off]: the first-entry rule for one wallet. On: only its first buy of each
+   * coin is copied, that coin is never bought again, and after N wins (/set wincap 1 or 2) it is paused
+   * until /resume NAME.
+   */
+  async firstEntry(args = []) {
+    const t = this.trader;
+    const cap = t.firstEntryCap();
+    const last = String(args.at(-1) ?? '').toLowerCase();
+    const toggle = last === 'on' || last === 'off' ? last : null;
+    const name = (toggle ? args.slice(0, -1) : args).join(' ').trim();
+    if (!name) {
+      return this.reply(
+        `Usage: <code>/firstentry NAME</code> turns the first-entry rule on for one wallet: I copy only its first buy of each coin, never buy that coin again, and stop copying it after ${cap} win${cap === 1 ? '' : 's'} (change with <code>/set wincap 1</code> or <code>2</code>) until you send <code>/resume NAME</code>. <code>/firstentry NAME off</code> turns it off.`,
+      );
+    }
+    const addr = t.findWallet(name);
+    if (!addr) return this.reply(`❌ No wallet called "${esc(name)}". See /wallets`);
+    const who = esc(t.walletName(addr));
+    if (t.setFirstEntry(addr, toggle !== 'off')) {
+      return this.reply(
+        `🥇 <b>${who}</b>: first-entry rule on. I copy only its first buy of each coin, never buy that coin again, and stop copying it after ${cap} win${cap === 1 ? '' : 's'}. The rug shield's wash and top-up checks don't apply to it; the per-trader limits, the crash exit and the circuit breaker do.`,
+      );
+    }
+    return this.reply(`<b>${who}</b>: first-entry rule off. The rug shield checks its buys like everyone else's.`);
+  }
+
   /** /rename OLDNAME NEWNAME (the old one can also be the address). */
   async rename(args) {
     const t = this.trader;
@@ -807,6 +837,10 @@ export class Commands {
         return args[0] ? setting(args[0]) : null;
       case 'size':
         return args.length >= 2 ? `wallet-size:${wallet(args.slice(0, -1).join(' '))}` : null;
+      case 'firstentry': {
+        const name = (/^(on|off)$/i.test(String(args.at(-1) ?? '')) ? args.slice(0, -1) : args).join(' ');
+        return name ? `wallet-firstentry:${wallet(name)}` : null;
+      }
       case 'rename':
         return args[0] ? `wallet-name:${wallet(args[0])}` : null;
       case 'add':
@@ -1148,7 +1182,8 @@ export class Commands {
       if (!addr) return this.reply(`❌ No wallet called "${esc(args.join(' '))}". See /wallets`);
       if (!t.state.wallets[addr].paused) return this.reply(`<b>${esc(t.walletName(addr))}</b> isn't paused: I'm already copying their buys.${t.state.paused ? '\nThe whole bot is paused, though. Send /resume to start buying again.' : ''}`);
       t.resumeWallet(addr);
-      return this.reply(`▶️ Copying <b>${esc(t.walletName(addr))}</b>'s buys again.`);
+      const fe = t.state.wallets[addr].firstEntry ? ` First-entry rule: the win count starts again (0 of ${t.firstEntryCap()}).` : '';
+      return this.reply(`▶️ Copying <b>${esc(t.walletName(addr))}</b>'s buys again.${fe}`);
     }
     t.setPaused(false);
     if (t.emergencyStop()) await this.reply(STOP_NOT_LIFTED);

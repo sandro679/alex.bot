@@ -38,7 +38,7 @@ export function hardLimitsFrom(raw = {}) {
 /** The tools that only read (or, for prepare_sell, prepare a button you still have to tap). */
 const READ_ONLY = new Set(['get_overview', 'list_positions', 'get_today', 'get_team', 'list_wallets', 'get_results', 'check_wallet', 'token_info', 'prepare_sell']);
 /** The tools that change something. */
-const CHANGES = new Set(['add_wallet', 'remove_wallet', 'set_wallet_size', 'rename_wallet', 'set_paused', 'change_setting']);
+const CHANGES = new Set(['add_wallet', 'remove_wallet', 'set_wallet_size', 'rename_wallet', 'set_paused', 'change_setting', 'set_first_entry']);
 
 /** Settings whose value is a SOL amount capped by a hard limit, and which limit caps it. */
 const CAPPED_SETTINGS = { buySol: 'buy', maxCoinSol: 'maxCoinSol', dailyLimitSol: 'maxDailySol' };
@@ -95,6 +95,14 @@ export function decide(name, rawInput, { hardLimits = DEFAULT_HARD_LIMITS, walle
       const w = str(input.wallet);
       if (!w) return { verdict: 'refuse', reason: 'Which wallet?' };
       return { verdict: 'approve', input: { wallet: w }, summary: `Stop copying ${walletName(w)}` };
+    }
+    // v4.9.5: the first-entry rule waits for your tap like every change. (There is no AI tool to turn a
+    // paused wallet back on: you type /resume NAME yourself, in Telegram or the app's chat.)
+    case 'set_first_entry': {
+      const w = str(input.wallet);
+      if (!w) return { verdict: 'refuse', reason: 'Which wallet?' };
+      if (typeof input.on !== 'boolean') return { verdict: 'refuse', reason: 'on must be true or false' };
+      return { verdict: 'approve', input: { wallet: w, on: input.on }, summary: `Turn the first-entry rule ${input.on ? 'on' : 'off'} for ${walletName(w)}` };
     }
     case 'rename_wallet': {
       const w = str(input.wallet);

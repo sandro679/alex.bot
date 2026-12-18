@@ -232,7 +232,9 @@ test('R14 RugCheck: only "danger" risks of a known kind block; warnings, an empt
 });
 
 test('R15 the defaults are the ones the replay was run with, and every one has a setting', async () => {
-  assert.deepEqual({ ...RUG_DEFAULTS }, { rugGuard: 1, washMaxPct: 25, bagMaxX: 10, bagMaxSupplyPct: 0, minPoolSol: 0, maxPoolSharePct: 0, traderMaxOpen: 3, traderMaxSol: 1.5, crashExitPct: 40, rugPauseLossPct: 60, rugSellOthers: 1, rugcheck: 1, keepAwake: 1 });
+  // v4.9.5 adds firstEntryWinCap (the first-entry rule's win cap) and rebuyMaxRisePct (the "already up"
+  // rule, replayed in RP9-RP11); the v4.9.0 replay variants run with the latter off.
+  assert.deepEqual({ ...RUG_DEFAULTS }, { rugGuard: 1, washMaxPct: 25, bagMaxX: 10, bagMaxSupplyPct: 0, minPoolSol: 0, maxPoolSharePct: 0, traderMaxOpen: 3, traderMaxSol: 1.5, crashExitPct: 40, rugPauseLossPct: 60, rugSellOthers: 1, rugcheck: 1, keepAwake: 1, firstEntryWinCap: 2, rebuyMaxRisePct: 50 });
   const { SETTINGS, loadConfig } = await import('../src/config.js');
   const keys = Object.values(SETTINGS).filter((x) => x.group === 'rug').map((x) => x.key);
   assert.deepEqual(keys.sort(), Object.keys(RUG_DEFAULTS).sort());

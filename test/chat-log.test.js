@@ -52,7 +52,7 @@ test('C3: the redraw counter grows with every entry, also once the list is full 
   const sigFn = UI.slice(UI.indexOf('function transcriptSignature() {'), UI.indexOf('function renderTranscript('));
   assert.match(sigFn, /\bchatSeq\b/, 'the redraw signature uses the counter, not only the length');
   const adds = UI.match(/addToChat\(chat,/g) ?? [];
-  assert.equal(adds.length, 3, 'messages, trades and skips');
+  assert.equal(adds.length, 4, 'messages, trades, skips and (v4.9.5) the bot\'s notices');
   assert.equal((UI.match(/chatSeq \+= addToChat\(chat,/g) ?? []).length, adds.length, 'every addition is counted');
 });
 

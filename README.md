@@ -111,6 +111,29 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 
 ---
 
+## New in v4.9.5: "Already up" rule (every trader)
+
+Once a coin's price was **50% above the bot's first buy of it**, the bot doesn't buy that coin a second
+time, whoever buys it. The price counts while the bot holds the coin, when it sells, and when a trader
+buys the coin again. Change the % with `/set rebuy 50` (or Settings → 🧯 Rug shield); `/set rebuy 0`
+turns it off. These skips start with "📈 already up".
+
+## New in v4.9.5: First-entry rule (per wallet)
+
+For a trader whose coins get rugged after a win or two (wallet6). Turn it on for one wallet with
+`/firstentry wallet6` (Telegram or the app's chat) or **Wallets → first-entry rule…**:
+
+- **Only its first buy of each coin is copied.** Its later buys of that coin are not, and the bot never
+  buys that coin again (not after selling it, not if the wallet comes back to it, not from another trader).
+- **After 2 wins it stops** (`/set wincap 1` or `2`). Telegram and the app's chat say so. Its open coins
+  are still sold as usual. To copy it again type `/resume wallet6` (Telegram or the app's chat) or press
+  **Copy again** in Wallets; the win count starts again.
+- The rug shield's wash-trade and top-up checks don't apply to that wallet (they skip every wallet6 buy);
+  the per-trader limits, the crash exit, the circuit breaker, RugCheck and the scam filter still do.
+  Every other trader keeps the full rug shield. `/firstentry wallet6 off` turns it off.
+
+The replay of wallet6's Nov–Dec history says this still loses money on average: see CHANGES.md.
+
 ## New in v4.9: Rug shield
 
 Built after two rugs on 18 Dec 2026: a copied trader won 7 of 9 trades, then two of its coins were
@@ -119,7 +142,7 @@ transaction another wallet sold it the coins, to make copy bots buy. The rug shi
 group **🧯 Rug shield** in Settings, or `/set` in Telegram):
 
 - **Wash-trade check** (`/set wash 25`): skips a buy when other wallets sold more than 25% of what the
-  trader "bought" in the same transaction.
+  trader "bought" in the same transaction (not for a wallet with the v4.9.5 first-entry rule).
 - **Top-up check** (`/set bagx 10`): skips a buy when the trader already held more than 10x what it is
   buying now.
 - **Per-trader limits** (`/set tradermax 3`, `/set tradersol 1.5`): one trader can't fill your book.

@@ -1,4 +1,104 @@
-# Alex Bot v4.9.0: changes since v4.7.0
+# Alex Bot v4.9.5: changes since v4.7.0
+
+## v4.9.5 (18 Dec 2026): First-entry rule with a win cap, and the "already up" rule
+
+v4.9.1 was never released: everything below ships as v4.9.5.
+
+### First-entry rule with a win cap (per wallet)
+
+Asked for wallet6: "when it enters, we buy; after we won, don't buy more, because after the first or
+second win it gets rugged". A per-wallet setting (`/firstentry NAME`, the app's Wallets, or the AI after
+your Approve tap):
+
+- **First entry only:** a wallet's buy is copied only if it is its first buy of that coin: it held none
+  of it before (read from its own transaction) and the bot has not seen it buy the coin. A transaction
+  that can't be read is not copied. Its later buys of the coin are only logged (not listed as skips:
+  wallet6 buys every ~55 minutes).
+- **Never again:** a coin bought under the rule is never bought again, from that wallet or any other.
+- **Win cap:** after N closed wins (`/set wincap`, 1 or 2, default 2; `FIRST_ENTRY_WIN_CAP`) the wallet
+  is paused ("stopped by the first-entry rule"). Telegram and the app's chat say so; its open coins are
+  still sold as usual. `/resume NAME` (Telegram, or typed in the app's chat without the AI) or **Copy
+  again** in Wallets turns it back on and starts the count again. The AI has no tool to do this (the
+  "no stop or resume tool for the AI" rule stays).
+- **Rug shield:** the wash-trade and top-up checks are not used for a wallet with the rule (they skip
+  every wallet6 buy). The per-trader limits, crash exit, circuit breaker, RugCheck and scam filter
+  still apply to it, and every other trader keeps the whole rug shield.
+- Fixed: the wash-trade hint said "none of the other 136 logged trades"; it is 138 (152 buys minus
+  wallet6's 14).
+
+**Replay on the bot's real practice log** (149 closed trades, `node tools/replay/rug-replay.mjs`,
+pinned by `test/rug-replay.test.js` RP7–RP8): v4.9.5 with the rule for wallet6 keeps 80 trades, -0.9534
+SOL (v4.9.0: 78, -1.0537). Wallet6's first entries CSM (+0.0409) and FOLIO (+0.0594) are copied and
+win, then wallet6 is stopped at 10:33 UTC on 17 Dec, before both rugs. Win cap 1 gives the same here.
+Both wins were closed by hand an hour after buying.
+
+**Replay on wallet6's own history, Nov–Dec 2026** (154 coins, the early-entry research simulator: 0.5 SOL per
+copy, 1.5% per side, +20% / -15% exits, the rug shield's limits and breaker):
+
+| Rule (wallet6 only) | Copies | Won | Result SOL |
+|---|---|---|---|
+| v4.8.1: every buy | 322 | 238 | -15.21 |
+| v4.9.0 (running until now) | 2 | 2 | +0.18 |
+| First entry, no win cap | 55 | 38 | -3.54 |
+| First entry, win cap 2, never turned back on | 3 | 2 | -0.30 |
+| First entry, win cap 1, never turned back on | 1 | 1 | +0.09 |
+| First entry, win cap 2, turned back on 24 h after each stop | 38 | 26 | -3.07 |
+| First entry, win cap 1, turned back on 24 h after each stop | 30 | 19 | -3.19 |
+
+One "turn it on, wait for the wins" round, started on each day from 11 Nov: with cap 2 a round averages
+-0.12 SOL and 20 of 35 rounds lost money (each of those had a rug); with cap 1 a round averages -0.10
+SOL and 14 of 37 lost. A win is about +0.09 SOL, a rug about -0.49.
+
+### "Already up" rule (every trader)
+
+Asked on 18 Dec: "once a coin's price is up 50% or more from our first entry, we don't buy that coin a
+second time". On by default for every copied trader (`/set rebuy`, 0 = off, default 50;
+`REBUY_MAX_RISE_PCT`):
+
+- The bot remembers its **first buy** of each coin (price per token, per mode, the last 3,000 coins) and
+  the **best price seen since**: the coin's value while we hold it (checked every minute and before
+  every exit), the price we sold at, and the price quoted for a new buy.
+- Once that best price was the setting's % above the first buy, a new buy of the coin (from any trader)
+  is skipped: `📈 already up: this coin was +62% above our first buy (your limit is +50%), so I don't buy
+  it a second time`. Listed with the skips, told in Telegram once per coin per day, counted as "already
+  up" in the evening summary.
+- The first buy itself is never blocked; a second buy under the limit is allowed and the first buy stays
+  the reference. Coins open when v4.9.5 starts get their reference from that position; coins sold
+  before v4.9.5 have none (the bot didn't record the price per token).
+
+**Replay on the bot's practice log** (prices from each trader's own buy transaction, in what it paid
+with: 100 buys paid in USDC/USDT, 52 in SOL; pinned by RP9–RP11): 29 of the 92 coins were bought more
+than once (60 repeat buys).
+
+| Setup | Kept | Result SOL | Skipped by the rule |
+|---|---|---|---|
+| No rug shield (v4.8.1) | 149 | -1.6820 | |
+| No rug shield + already up 50% | 143 | -0.5814 | 6 (they lost -1.1006: HUGH x4, and the TENEO and FOLIO rugs at +210% / +258%) |
+| v4.9.0 rug shield | 78 | -1.0537 | |
+| v4.9.0 + already up 50% (v4.9.5 defaults) | 78 | -1.0537 | 1 (hCAT #38, which the top-up check skipped anyway) |
+| v4.9.0 + already up 25% | 74 | -1.0829 | the 50% limit is the default: 25% cost 0.0292 SOL |
+
+**Replay on wallet6's own history** (the same simulator as above; `rebuy.mjs` in the replay folder):
+
+| Setup (wallet6 only) | Rule off | Already up 50% |
+|---|---|---|
+| v4.8.1: every buy, no shield | 322 copies, -15.21 | 187 copies, -6.48 (268 repeat buys skipped) |
+| Every buy, with the per-trader limits and breaker | 81 copies, -5.18 | 76 copies, -2.42 |
+| v4.9.0 (wash and top-up checks) | 2 copies, +0.18 | same |
+| First entry only (any win cap) | -3.54 | same (it never buys a coin twice anyway) |
+
+It never made a result worse at 50%, so it is on for every trader.
+
+### Also
+
+- **Tests:** new `test/first-entry.test.js` (12, through the copy engine, Telegram, the app server and
+  the AI tools), `test/already-up.test.js` (7, through the copy engine and `/set`), and RP7–RP11 in
+  `test/rug-replay.test.js`. Updated pins: `chat-log` C3 (a 4th kind of chat line), `rug-guard` R15 (the
+  new defaults; the v4.9.0 replay variants run with the new rule off). Fixed a timing race in `ti-service` TS5 (there since v4.9.0):
+  a wallet's save, 150 ms after adding it, could land during the ranking refresh under a loaded test run
+  and fail the "state unchanged" check; the test now writes that save first.
+- Still practice only, with the live lock on.
+
 
 ## v4.9.0 (18 Dec 2026): Rug shield
 

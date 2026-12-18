@@ -157,6 +157,9 @@ test('TS5: rankings never change trading: state, buy sizes and smart size are th
     L.append({ k: 'swap', t: Date.now() - (i + 2) * H, w: W, side: 'buy', mint: `M${i}`, amt: '10', sol: 1, fee: 0, tip: 0 });
     L.append({ k: 'swap', t: Date.now() - (i + 1) * H, w: W, side: 'sell', mint: `M${i}`, amt: '10', sol: 5, fee: 0, tip: 0 });
   }
+  // addWallet's save runs 150 ms later; write it now, or under load it lands during refresh and
+  // adds saveSeq to the snapshot (the store's own counter, not a change made by the rankings).
+  s.store.saveNow();
   const before = JSON.stringify(s.store.data);
   const size = s.trader.buySizeFor('practice', W);
   const v = await s.ti.refresh({ force: true });

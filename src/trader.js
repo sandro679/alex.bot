@@ -29,8 +29,14 @@ const USD_PAID_MIN = 0.5; // dollars; smaller changes are rounding/fees, as in p
 export const MAX_COPY_AGE_MS = 120_000;
 // v4.9.0: a gap this long between two ticks of the clock check means the computer slept (or the bot froze).
 export const SLEEP_GAP_MS = 3 * 60_000;
+/** v4.9.5 first-entry rule: how many coins a wallet's "seen" and "bought" lists keep (wallet6: ~150 coins in 2 months). */
+export const FE_KEEP = 2000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** A coin's name as plain text (no HTML), for reasons that are escaped later. */
+/** v4.9.5: why a wallet is paused, in words (its pausedWhy; none = too many losses in a row). */
+/** v4.9.5 "already up" rule: how many coins' first-buy prices are kept per mode (the oldest go first). */
+export const FIRST_BUYS_KEEP = 3000;
+export const PAUSE_WHY = { rug: 'by the rug shield', wincap: 'by the first-entry rule after its wins', losses: 'too many losses in a row' };
 const plainName = (pos) => (pos?.symbol ? `$${pos.symbol}` : short(pos?.mint ?? ''));
 const minBig = (a, b) => (a < b ? a : b);
 
@@ -224,6 +230,10 @@ export class CopyTrader extends EventEmitter {
       addedAt: existing?.addedAt ?? this.now(),
       tokenAccounts: existing?.tokenAccounts ?? [],
       ...(existing?.buySol ? { buySol: existing.buySol } : {}),
+      // v4.9.5: adding it again keeps the first-entry rule and the coins it already entered or we bought.
+      ...(existing?.firstEntry ? { firstEntry: true } : {}),
+      ...(existing?.feSeen ? { feSeen: existing.feSeen } : {}),
+      ...(existing?.feBought ? { feBought: existing.feBought } : {}),
     };
     const accounts = await this.loadTokenAccounts(address);
     if (accounts) this.state.wallets[address].tokenAccounts = accounts;
@@ -309,8 +319,123 @@ export class CopyTrader extends EventEmitter {
     delete w.pausedWhy;
     delete w.rugAt;
     delete w.rugWhy;
+    delete w.feWins; // v4.9.5 first-entry rule: the win count starts again
     for (const m of MODES) if (this.state.walletStats?.[m]?.[address]) this.state.walletStats[m][address].streak = 0;
     this.store.save();
+  }
+
+  /**
+   * v4.9.5 first-entry rule for one wallet: on = only its first buy of each coin is copied (the rug
+   * shield's wash and top-up checks are not used for it, everything else is), a coin bought that way is
+   * never bought again, and after firstEntryCap() closed wins it is paused until you resume it.
+   * Off = the rug shield checks it like everyone else (the coins already bought stay "never again").
+   * Returns whether the rule is on.
+   */
+  setFirstEntry(address, on) {
+    const w = this.state.wallets[address];
+    if (!w) throw new Error('Wallet not found');
+    if (on && !w.firstEntry) {
+      w.firstEntry = true;
+      delete w.feWins;
+    } else if (!on) {
+      delete w.firstEntry;
+      delete w.feWins;
+    }
+    this.store.save();
+    return !!w.firstEntry;
+  }
+
+  /** v4.9.5: after how many closed wins a first-entry wallet is stopped (the setting, 1 or 2). */
+  firstEntryCap() {
+    return Math.round(Number(this.settings().firstEntryWinCap)) === 1 ? 1 : 2;
+  }
+
+  /** v4.9.5: for a wallet with the first-entry rule, notes that it bought `mint`. Returns whether it had bought it before (null = no rule). */
+  markFirstEntrySeen(owner, mint) {
+    const w = this.state.wallets[owner];
+    if (!w?.firstEntry) return null;
+    if (w.feSeen?.includes(mint)) return true;
+    w.feSeen = [...(w.feSeen ?? []), mint].slice(-FE_KEEP);
+    this.store.save();
+    return false;
+  }
+
+  /**
+   * v4.9.5 first-entry rule, before a buy. True when the buy may not be copied: a coin already bought
+   * once through the rule (from any trader: recorded as a skip, or for the rule's own wallet just
+   * logged), or, for a wallet with the rule, anything but its first buy of the coin. Its repeat buys
+   * (every ~55 minutes for wallet6) are only logged, so they don't flood the skip list. A first entry
+   * gets ev.firstEntry = true.
+   */
+  firstEntryBlocks(mode, owner, ev, signature, seenBefore) {
+    const w = this.state.wallets[owner];
+    const name = this.walletName(owner);
+    const from = Object.values(this.state.wallets).find((x) => x.feBought?.includes(ev.mint));
+    if (from && !(from === w && w.firstEntry)) {
+      this.log.info(`Not copying ${name}'s buy of ${ev.mint}: bought once from ${from.name} (first-entry rule)`);
+      this.recordSkip(mode, owner, ev, signature, `🥇 first-entry rule: this coin was bought once from ${from.name} and is never bought again`, 'first-entry-done');
+      return true;
+    }
+    if (!w?.firstEntry) return false;
+    if (seenBefore) {
+      this.log.info(`${name} bought ${ev.mint} again: not copied (first-entry rule)`);
+      return true;
+    }
+    if (ev.traderRead === null) {
+      this.log.warn(`Not copying ${name}'s buy of ${ev.mint}: its transaction couldn't be read (first-entry rule)`);
+      this.recordSkip(mode, owner, ev, signature, `🥇 first-entry rule: I couldn't read ${name}'s buy, so I can't tell whether it is its first entry`, 'first-entry-unreadable');
+      return true;
+    }
+    if (ev.traderRead && ev.traderRead.traderPre > 0n) {
+      this.log.info(`${name} already held ${ev.mint} before this buy (its first buy was before the bot saw it): not copied (first-entry rule)`);
+      return true;
+    }
+    ev.firstEntry = true;
+    return false;
+  }
+
+  /**
+   * v4.9.5 "already up" rule: per mode, each coin we bought: the price of our first buy (SOL per raw
+   * unit) and the best price seen since, as a multiple of it (`best`, 1 = no rise).
+   */
+  firstBuys(mode) {
+    if (!this.state.firstBuys || typeof this.state.firstBuys !== 'object') this.state.firstBuys = {};
+    return (this.state.firstBuys[mode] ??= {});
+  }
+
+  /** v4.9.5: remembers our first buy of a coin. A later buy keeps the first one as the reference. */
+  noteFirstBuy(mode, mint, price) {
+    if (!(price > 0)) return;
+    const list = this.firstBuys(mode);
+    if (list[mint]) return this.notePrice(mode, mint, price);
+    list[mint] = { p: price, at: this.now(), best: 1 };
+    const mints = Object.keys(list);
+    if (mints.length > FIRST_BUYS_KEEP) for (const old of mints.sort((a, b) => list[a].at - list[b].at).slice(0, mints.length - FIRST_BUYS_KEEP)) delete list[old];
+    this.store.save();
+  }
+
+  /** v4.9.5: a price seen for a coin we bought before (its value, our sale, a quote): keeps the best. */
+  notePrice(mode, mint, price) {
+    const r = this.firstBuys(mode)[mint];
+    if (!r || !(price > 0) || !(price / r.p > r.best)) return;
+    r.best = price / r.p;
+    r.bestAt = this.now();
+    this.store.save();
+  }
+
+  /** v4.9.5: why a coin may not be bought a second time (it was the setting's % above our first buy), or null. */
+  alreadyUp(mode, mint) {
+    const limit = Number(this.settings().rebuyMaxRisePct ?? 0);
+    const r = this.firstBuys(mode)[mint];
+    if (!(limit > 0) || !r || r.best < 1 + limit / 100 - 1e-9) return null;
+    return `📈 already up: this coin was +${Math.round((r.best - 1) * 100)}% above our first buy (your limit is +${limit}%), so I don't buy it a second time`;
+  }
+
+  /** v4.9.5: a line for the app's chat (newest last, at most 50 kept). */
+  addNotice(kind, text) {
+    if (!Array.isArray(this.state.notices)) this.state.notices = [];
+    this.state.notices.push({ t: this.now(), kind, text });
+    if (this.state.notices.length > 50) this.state.notices.splice(0, this.state.notices.length - 50);
   }
 
   /** Gives a copied wallet a new name (its results, size and pause stay). Returns the new name. */
@@ -432,9 +557,10 @@ export class CopyTrader extends EventEmitter {
     const key = `${mode}:${ev.mint}`;
 
     this.noteTraderBuy(owner, ev);
+    const feSeenBefore = this.markFirstEntrySeen(owner, ev.mint); // v4.9.5: noted even while paused
     if (this.emergencyStop()) return this.log.info('Emergency stop: not copying buys');
     if (this.state.paused) return this.log.info('Paused: not copying buys');
-    if (this.state.wallets[owner]?.paused) return this.log.info(`${this.walletName(owner)} is paused (${this.state.wallets[owner].pausedWhy === 'rug' ? 'by the rug shield' : 'too many losses in a row'}): not copying their buys`);
+    if (this.state.wallets[owner]?.paused) return this.log.info(`${this.walletName(owner)} is paused (${PAUSE_WHY[this.state.wallets[owner].pausedWhy] ?? PAUSE_WHY.losses}): not copying their buys`);
     // Another copy of Alex Bot is running (same Telegram bot): don't buy everything twice.
     if (this.blockedReason) return this.log.warn(`Not copying buys: ${this.blockedReason}`);
     // R2: no new buys while saving fails (sells and exits continue), or after another program changed
@@ -442,6 +568,11 @@ export class CopyTrader extends EventEmitter {
     const saveBlock = this.saveBlockReason();
     if (saveBlock) return this.log.warn(`Not copying buys: ${saveBlock}`);
     if (book[ev.mint] || this.inFlight.has(key)) return this.log.info('Already holding this token, not buying again');
+    // v4.9.5 first-entry rule: only a wallet's first buy of a coin, and a coin bought that way never again.
+    if (this.firstEntryBlocks(mode, owner, ev, signature, feSeenBefore)) return;
+    // v4.9.5 "already up" rule, for every trader: not a second time once the coin ran up from our first buy.
+    const up = this.alreadyUp(mode, ev.mint);
+    if (up) return this.skipBuy(mode, owner, ev, signature, up, { kind: 'already-up' });
     // Step 4c: too late to copy (checked again just before buying, in doBuy).
     if (await this.copyTooLate(mode, owner, ev, receivedAt, signature)) return;
     // Step 4b: a buy paid in dollars needs a fresh SOL price (its size in SOL depends on it).
@@ -604,6 +735,13 @@ export class CopyTrader extends EventEmitter {
     const outAmount = BigInt(order.outAmount);
     const ourPrice = s.buySol / Number(outAmount);
 
+    // 0. v4.9.5 "already up" rule: the price quoted now counts too (the coin may have run while we were out).
+    if (this.firstBuys(mode)[ev.mint]) {
+      this.notePrice(mode, ev.mint, ourPrice);
+      const up = this.alreadyUp(mode, ev.mint);
+      if (up) return this.skipBuy(mode, owner, ev, signature, up, { kind: 'already-up' });
+    }
+
     // 1. Don't chase: if the price ran away since the trader bought, the profit is gone.
     const gap = traderPrice ? ourPrice / traderPrice - 1 : null;
     if (s.maxChasePct > 0 && gap != null && gap > s.maxChasePct / 100) {
@@ -613,11 +751,15 @@ export class CopyTrader extends EventEmitter {
     let rugRecord = null;
     if (rugOn) {
       if (ev.traderRead !== undefined) {
-        const supply = Number(s.bagMaxSupplyPct ?? 0) > 0 ? await this.tokenSupply(ev.mint) : null;
-        const v = judgeTraderBuy(ev.traderRead, { buySol: s.buySol, supply, s });
+        // v4.9.5: a first entry under the first-entry rule is not judged by the wash and top-up checks
+        // (every buy of wallet6 is staged); the pool checks, RugCheck and everything after still apply.
+        const rs = ev.firstEntry ? { ...s, washMaxPct: 0, bagMaxX: 0, bagMaxSupplyPct: 0 } : s;
+        const supply = Number(rs.bagMaxSupplyPct ?? 0) > 0 ? await this.tokenSupply(ev.mint) : null;
+        const v = judgeTraderBuy(ev.traderRead, { buySol: s.buySol, supply, s: rs });
         if (v.verdict !== 'passed') return this.skipBuy(mode, owner, ev, signature, `🧯 rug shield: ${VERDICT_LABEL[v.verdict]}: ${v.reason}`, { kind: `rug-${v.kind ?? 'review'}`, rug: { verdict: v.verdict, checks: v.checks } });
         rugRecord = { verdict: 'passed', checks: v.checks };
       } else rugRecord = { verdict: 'passed', checks: { trade: 'not available' } };
+      if (ev.firstEntry) rugRecord.checks.rule = 'first entry: the wash and top-up checks are not used for this wallet';
       if (rugCheckP) {
         const rc = judgeRugCheck(await rugCheckP);
         if (rc.verdict === 'blocked') return this.skipBuy(mode, owner, ev, signature, `🧯 rug shield: BLOCKED: ${rc.reason}`, { kind: 'rug-rugcheck', rug: { verdict: 'blocked', checks: { ...rugRecord.checks, ...rc.checks } } });
@@ -667,7 +809,14 @@ export class CopyTrader extends EventEmitter {
     const lagSec = Math.max(0, (this.now() - receivedAt) / 1000);
     const pos = buildPosition({ mode, ev, result, info, owner, signature, now: this.now(), gap, traderPrice, wallet: mode === 'live' ? (this.keypair?.address ?? null) : null });
     pos.safety = safetyRecord; // Step 2: why this coin was copied (every check's result, or "filter off")
+    const feWallet = ev.firstEntry ? this.state.wallets[owner] : null;
+    if (feWallet) {
+      // v4.9.5 first-entry rule: this coin is never bought again, from anyone.
+      pos.firstEntry = true;
+      feWallet.feBought = [...(feWallet.feBought ?? []), ev.mint].slice(-FE_KEEP);
+    }
     this.book(mode)[ev.mint] = pos;
+    this.noteFirstBuy(mode, ev.mint, costSol / Number(result.outAmount)); // v4.9.5 "already up" rule
     this.daily().spent[mode] += costSol;
     this.state.stats[mode].buys++;
     this.walletScore(mode, owner).buys++;
@@ -696,6 +845,7 @@ export class CopyTrader extends EventEmitter {
         `Done ${lagSec.toFixed(1)}s after their trade showed up${priceNote}`,
         safetyRecord.verdict === 'passed' ? `Scam filter: PASSED (${esc(describeChecks(safetyRecord.checks))})` : `⚠️ ${esc(safetyRecord.reason)}`,
         safetyRecord.rug ? `🧯 Rug shield: PASSED (${esc(describeChecks(safetyRecord.rug.checks))})` : null,
+        feWallet ? `🥇 First-entry rule: ${who}'s first buy of this coin. I won't buy this coin again. Wins so far: ${feWallet.feWins ?? 0} of ${this.firstEntryCap()}.` : null,
         links.join(' · '),
       ]
         .filter((x) => x != null)
@@ -1077,6 +1227,7 @@ export class CopyTrader extends EventEmitter {
     const soldShare = closing ? 1 : Number(amount) / Number(posAmount);
     const costPart = pos.costSol * soldShare;
     const solOut = Number(result.outAmount) / LAMPORTS_PER_SOL;
+    if (Number(amount) > 0) this.notePrice(mode, pos.mint, solOut / Number(amount)); // v4.9.5 "already up" rule
     const pnl = solOut - costPart;
     const stats = this.state.stats[mode];
     const score = this.walletScore(mode, pos.source);
@@ -1087,6 +1238,9 @@ export class CopyTrader extends EventEmitter {
     score.realizedSol += pnl;
     pos.realizedSol = (pos.realizedSol ?? 0) + pnl;
     if (closing) {
+      // v4.9.5 first-entry rule: a closed win from a coin bought under it counts toward the win cap.
+      const feW = pos.firstEntry ? this.state.wallets[pos.source] : null;
+      if (feW?.firstEntry && pos.realizedSol > 0) feW.feWins = (feW.feWins ?? 0) + 1;
       if (pos.realizedSol >= 0) {
         stats.wins++;
         score.wins++;
@@ -1125,6 +1279,7 @@ export class CopyTrader extends EventEmitter {
     );
     if (closing) {
       await this.maybePauseWallet(mode, pos.source);
+      await this.maybeWinCap(mode, pos.source);
       // v4.9.0 circuit breaker: one coin closed at a rug-size loss pauses its trader at once.
       const cost = pos.boughtSol ?? pos.costSol;
       if (isRugLoss(pos.realizedSol ?? pnl, cost, this.settings())) {
@@ -1132,6 +1287,37 @@ export class CopyTrader extends EventEmitter {
       }
     }
     return { solOut, pnl, closed: closing };
+  }
+
+  /**
+   * v4.9.5 first-entry rule: after firstEntryCap() closed wins, stop copying the wallet's buys (its open
+   * coins are still sold as usual) until you turn it back on (/resume NAME, the app's chat or Wallets).
+   * Told in Telegram and in the app's chat.
+   */
+  async maybeWinCap(mode, owner) {
+    const w = this.state.wallets[owner];
+    if (!w?.firstEntry || w.paused) return;
+    const cap = this.firstEntryCap();
+    const wins = w.feWins ?? 0;
+    if (wins < cap) return;
+    w.paused = true;
+    w.pausedAt = this.now();
+    w.pausedWhy = 'wincap';
+    const trades = `${wins} trade${wins === 1 ? '' : 's'}`;
+    this.addNotice('wincap', `🏁 Stopped copying ${w.name}: it won ${trades} under the first-entry rule. Type /resume ${w.name} to copy it again.`);
+    this.store.save();
+    this.log.warn(`First-entry rule: stopped copying ${w.name} after ${trades} won`);
+    const open = this.positionsList(mode).filter((p) => p.source === owner).length;
+    await this.notify(
+      [
+        `🏁 <b>First-entry rule: stopped copying ${esc(w.name)}</b> · ${modeLabel(mode)}`,
+        `It won ${trades} (your limit is ${cap}). Wallets like this tend to get rugged after a win or two, so I stop here and keep the wins.`,
+        open ? `Its ${open} open coin${open === 1 ? ' is' : 's are'} still sold as usual (when it sells, or by your exit rules).` : null,
+        `To copy it again: <code>/resume ${esc(w.name)}</code> (here or in the app's chat), or Wallets in the app. The win count then starts again.`,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    );
   }
 
   /** Auto-pause: stop copying a wallet's buys after N losing trades in a row (sells are still copied). */
@@ -1249,6 +1435,13 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
     if (pos.costSol > 0 && this.now() - (pos.sparkAt ?? 0) >= 50_000) {
       pos.spark = [...(pos.spark ?? []), Math.round((pos.lastValueSol / pos.costSol) * 10000) / 10000].slice(-60);
       pos.sparkAt = this.now();
+    }
+    // v4.9.5 "already up" rule: the value counts as a price seen for the coin. A coin bought before
+    // v4.9.5 gets its first-buy reference from this position.
+    if (Number(pos.amount) > 0) {
+      const mode = this.book('live')[pos.mint] === pos ? 'live' : 'practice';
+      if (!this.firstBuys(mode)[pos.mint] && pos.costSol > 0) this.noteFirstBuy(mode, pos.mint, pos.costSol / Number(pos.amount));
+      this.notePrice(mode, pos.mint, pos.lastValueSol / Number(pos.amount));
     }
     // Remember the best value seen (for the trailing stop and the Positions screen).
     if (!(pos.peakSol >= pos.lastValueSol)) {
@@ -1538,7 +1731,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
 
   /** The group a skip is counted in for the evening summary. */
   static skipGroup(reason) {
-    return /rug shield/.test(reason ?? '') ? 'rug shield' : /scam filter/.test(reason ?? '') ? 'scam filter' : /higher than what they paid/.test(reason ?? '') ? 'price ran away' : 'other';
+    return /rug shield/.test(reason ?? '') ? 'rug shield' : /first-entry rule/.test(reason ?? '') ? 'first-entry rule' : /^📈 already up/.test(reason ?? '') ? 'already up' : /scam filter/.test(reason ?? '') ? 'scam filter' : /higher than what they paid/.test(reason ?? '') ? 'price ran away' : 'other';
   }
 
   /**

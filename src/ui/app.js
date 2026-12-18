@@ -230,6 +230,7 @@ capSkipLines(chat); // only the newest 50 skipped-buy lines are shown (display o
 let chatSeq = 0;
 let lastSeen = store.get('alexbot.lastSeen.v2', 0);
 let lastSkipSeen = store.get('alexbot.lastSkip.v1', 0);
+let lastNoticeSeen = store.get('alexbot.lastNotice.v1', 0); // v4.9.5: the bot's notices (the win cap) shown in the chat
 let addMode = false;
 let aiProvider = 'claude';
 let showAiCard = !store.get('alexbot.aiLater', false);
@@ -256,6 +257,7 @@ function save() {
   store.set('alexbot.chat.v2', chat.slice(-CHAT_MAX));
   store.set('alexbot.lastSeen.v2', lastSeen);
   store.set('alexbot.lastSkip.v1', lastSkipSeen);
+  store.set('alexbot.lastNotice.v1', lastNoticeSeen);
 }
 function push(item) {
   chatSeq += addToChat(chat, { t: Date.now(), ...item });
@@ -609,6 +611,33 @@ async function localReply(text) {
   push({ type: 'bot', text: 'I can answer that once you give me a brain (an AI key, below). Until then, use the menu on the left, or paste a wallet address to copy it.' });
 }
 
+/** v4.9.5: "/resume NAME" and "/firstentry NAME [on|off]" typed in the app's chat work like in Telegram (no AI needed). */
+async function walletCommand(text) {
+  push({ type: 'user', text });
+  const [, cmd, rest] = text.match(/^\/(resume|firstentry)\s+(.+)$/i);
+  let q = rest.trim();
+  let on = true;
+  if (cmd.toLowerCase() === 'firstentry' && /\s+(on|off)$/i.test(q)) {
+    on = /off$/i.test(q) ? false : true;
+    q = q.replace(/\s+(on|off)$/i, '');
+  }
+  const w = S.wallets.find((x) => x.name.toLowerCase() === q.toLowerCase() || x.address === q);
+  if (!w) return push({ type: 'bot', text: `No wallet called "${q}". The wallets you copy are in Wallets, on the right →`, err: true });
+  try {
+    if (cmd.toLowerCase() === 'resume') {
+      if (!w.paused) return push({ type: 'bot', text: `${w.name} isn't paused: I'm already copying its buys.` });
+      await api('/api/wallets/resume', { address: w.address });
+      push({ type: 'bot', text: `▶️ Copying ${w.name}'s buys again.${w.firstEntry ? ` First-entry rule: the win count starts again (0 of ${w.winCap}).` : ''}` });
+    } else {
+      await api('/api/wallets/first-entry', { address: w.address, on });
+      push({ type: 'bot', text: on ? `🥇 ${w.name}: first-entry rule on. I copy only its first buy of each coin, never buy that coin again, and stop copying it after ${w.winCap} win${w.winCap === 1 ? '' : 's'}.` : `${w.name}: first-entry rule off. The rug shield checks its buys like everyone else's.` });
+    }
+  } catch (e) {
+    push({ type: 'bot', text: e.message, err: true });
+  }
+  refresh();
+}
+
 async function addWallet(text) {
   const [address, ...rest] = text.split(/\s+/);
   const name = rest.join(' ');
@@ -632,6 +661,7 @@ async function onSubmit(e) {
   input.value = '';
   if (!S.setupDone) return setupSubmit(text);
   if (addMode) return addWallet(text);
+  if (/^\/(resume|firstentry)\s+\S/i.test(text)) return walletCommand(text);
   if (S.ai.on) return sendChat(text);
   push({ type: 'user', text });
   await localReply(text);
@@ -965,6 +995,23 @@ async function resumeWallet(button, w) {
   if (r) push({ type: 'event', text: `Copying ${w.name} again` });
 }
 
+/** v4.9.5: the first-entry rule for one wallet. Turning it on asks first (the wash and top-up checks stop applying to it). */
+async function toggleFirstEntry(el, w) {
+  if (!w.firstEntry) {
+    const ok = await modal({
+      title: `First-entry rule for ${w.name}?`,
+      body: [
+        para(`I copy only ${w.name}'s first buy of each coin and never buy that coin again. After ${w.winCap} win${w.winCap === 1 ? '' : 's'} I stop copying it until you turn it back on (Copy again, or type /resume ${w.name}).`),
+        para(h('span', { class: 'sub' }, "The rug shield's wash-trade and top-up checks don't apply to its buys (they would skip every one); the per-trader limits, the crash exit and the circuit breaker still do. The replay of wallet6's Nov–Dec history lost money with this rule: see the v4.9.5 notes.")),
+      ],
+      confirmText: 'Turn it on',
+    });
+    if (!ok) return;
+  }
+  const r = await act(el, () => api('/api/wallets/first-entry', { address: w.address, on: !w.firstEntry }), w.firstEntry ? `${w.name}: first-entry rule off` : `${w.name}: first-entry rule on`);
+  if (r) push({ type: 'event', text: w.firstEntry ? `${w.name}: first-entry rule off` : `${w.name}: first-entry rule on (stop after ${w.winCap} win${w.winCap === 1 ? '' : 's'})` });
+}
+
 function viewWallets() {
   const check = drafts.field(h('input', { class: 'field', type: 'text', placeholder: 'Any wallet address', autocomplete: 'off', spellcheck: 'false' }), 'wal:check');
   const address = drafts.field(h('input', { class: 'field', type: 'text', placeholder: 'Wallet address to copy', autocomplete: 'off', spellcheck: 'false' }), 'wal:address');
@@ -1001,11 +1048,26 @@ function viewWallets() {
                 ? h(
                     'div',
                     { class: 'paused-note' },
-                    h('span', {}, w.pausedWhy === 'rug' ? `🧯 Paused by the rug shield${w.rugWhy ? `: ${w.rugWhy}` : ''}. Its buys are not copied; its sells still are.` : '⏸ Paused: it lost too many times in a row, so I stopped copying its buys. Its sells are still copied.'),
+                    h(
+                      'span',
+                      {},
+                      w.pausedWhy === 'rug'
+                        ? `🧯 Paused by the rug shield${w.rugWhy ? `: ${w.rugWhy}` : ''}. Its buys are not copied; its sells still are.`
+                        : w.pausedWhy === 'wincap'
+                          ? `🏁 Stopped by the first-entry rule after ${w.feWins} win${w.feWins === 1 ? '' : 's'}. Its buys are not copied; its sells still are. Copy again (or type /resume ${w.name}) and the win count starts again.`
+                          : '⏸ Paused: it lost too many times in a row, so I stopped copying its buys. Its sells are still copied.',
+                    ),
                     btn('Copy again', 'primary sm', (e) => resumeWallet(e.target, w)),
                   )
                 : null,
               w.losing && !w.paused ? h('div', { class: 'sub neg' }, '⚠️ Copying this wallet keeps losing. Think about removing it.') : null,
+              // v4.9.5 first-entry rule: only its first buy of each coin, never that coin again, stop after N wins.
+              h(
+                'div',
+                { class: 'sub' },
+                w.firstEntry ? `🥇 First-entry rule: only its first buy of each coin · wins ${w.feWins} of ${w.winCap} · ` : '',
+                h('a', { href: '#', title: 'Copy only its first buy of each coin, never buy that coin again, and stop after 1 or 2 wins (setting in Rug shield)', onclick: (e) => (e.preventDefault(), toggleFirstEntry(e.target, w)) }, w.firstEntry ? 'turn the rule off' : 'first-entry rule…'),
+              ),
             ),
             btn('Remove', 'ghost sm', async (e) => {
               const ok = await modal({ title: `Stop copying ${w.name}?`, body: [para(w.open ? `${w.open} position(s) came from this wallet. Their sells won't be copied any more.` : "I'll stop copying their trades.")], confirmText: 'Stop copying', danger: true });
@@ -2231,6 +2293,7 @@ function renderRugShield() {
     h('div', { class: 'sub' }, r.on ? `Skips: ${on.length ? on.join(' · ') : 'no buy checks on'}` : 'The buy checks are off.', limits.length ? ` · per trader at most ${limits.join(' / ')}` : '', c.crashExit ? ` · crash exit at −${c.crashExit}%` : '', c.pauseAfterLoss ? ` · pause a trader after a −${c.pauseAfterLoss}% coin${c.sellOthers ? ' and sell its other coins' : ''}` : ''),
     h('div', { class: 'sub' }, r.blockedTotal ? `Blocked today: ${blocked}` : 'Blocked today: nothing yet'),
     r.paused?.length ? h('div', { class: 'sub neg' }, `Paused for a rug: ${r.paused.map((p) => `${p.name}${p.why ? ` (${p.why})` : ''}`).join(' · ')}. Turn one back on in Wallets.`) : null,
+    r.firstEntry?.length ? h('div', { class: 'sub' }, `🥇 First-entry rule (wash and top-up checks not used for them): ${r.firstEntry.map((f) => `${f.name} ${f.wins}/${f.cap} wins${f.stopped ? ', stopped: type /resume ' + f.name : ''}`).join(' · ')}`) : null,
     r.sleepGap ? h('div', { class: 'sub' }, 'Sure fix for sleep: Windows Settings → System → Power → "When plugged in, put my device to sleep after": Never.') : null,
   );
 }
@@ -2299,6 +2362,13 @@ async function refresh() {
       // Display only: the chat keeps the newest 50 of these lines; the bot's records and counts are untouched.
       if (capSkipLines(chat)) chatSeq++;
       lastSkipSeen = newestSkip;
+      save();
+    }
+    // v4.9.5: the bot's own notices (a wallet stopped by the first-entry rule's win cap), each once.
+    const freshNotices = (S.notices ?? []).filter((x) => x.t > lastNoticeSeen).sort((a, b) => a.t - b.t);
+    if (freshNotices.length) {
+      for (const x of freshNotices) chatSeq += addToChat(chat, { t: Date.now(), type: 'event', text: x.text });
+      lastNoticeSeen = freshNotices.at(-1).t;
       save();
     }
     if (firstDash) firstDash = false;
