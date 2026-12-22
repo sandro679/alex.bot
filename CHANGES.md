@@ -1,4 +1,54 @@
-# Alex Bot v4.9.8: changes since v4.7.0
+# Alex Bot v4.9.9: changes since v4.7.0
+
+## v4.9.9 (22 Dec 2026): Two early buyers to copy
+
+The trading rules and settings are the same as in v4.9.8. New is a checked trader list and a small tool that adds it to a running bot:
+
+- `node tools/traders/add-traders.mjs` shows what it would add; `--add` adds the list (`tools/traders/v4.9.9.json`); `--remove` takes
+  exactly those traders out again. It leaves the traders you already copy alone, never changes a setting, and refuses to run in live
+  mode or above 25 traders.
+
+**The rule for a new trader:** profit in their own closed trades over the last 7 days *and* the last 24 hours, *and* a better replay.
+The target was 10 pump.fun / letsbonk traders plus 1 or 2 early buyers. Of 145 wallets with a full history read, **only 2 passed, both early buyers**:
+
+| Trader | Usual first buy (their last 12 coins) | Own 7 days: SOL / trades / won | Own 24 hours | Copied by the bot's rules since 17 Dec |
+|---|---|---|---|---|
+| Tim | 1 second after launch (median) | +23.8 / 24 / 75% | +10.0 / 4 / 100% | +1.03 SOL (12 copies, 66% won) |
+| Hash | 4 minutes after launch (median) | +24.1 / 11 / 73% | +0.9 / 1 / 100% | +0.71 (2 copies, 100%) |
+
+**Closest misses:**
+
+| Trader | Own 7 days: SOL / won | Own 24 hours: SOL | Copied since 17 Dec | Why not |
+|---|---|---|---|---|
+| Bishop_eth | +484.0 / 43% | −10.3 | +1.21 (3) | lost in the last 24 hours |
+| Saito | +26.9 / 60% | −0.1 | +0.64 (9) | just below zero in the last 24 hours |
+| T1m0n | +37.6 / 52% | +3.7 | +0.12 (14); −0.01 (22) if a pause ends after 24 h | no clear gain |
+| YNWACRYPTO | +30.1 / 40% | +9.1 | +0.11 (7); 0.00 (12) if a pause ends after 24 h | no clear gain, low win rate |
+| Lordeddy | +105.8 / 37% | −7.6 | −0.34 (3) | lost in the last 24 hours and when copied |
+| higjdih | +4.5 / 73% | +0.7 | −0.24 (2) | lost when copied |
+| bystevenr | +469.4 / 49% | +212.8 | no copies | buys coins above the 300 SOL limit or of another type |
+
+**Replay, same rules, 0.5 SOL per copy, all their on-chain buys since 17 Dec:**
+
+| | 9 traders (v4.9.8) | 11 traders (v4.9.9) |
+|---|---|---|
+| 17–18 Dec | +0.12 SOL (6 copies, 35% won) | +1.05 (11, 55%) |
+| 19–21 Dec, 08:06 UTC | +0.61 (20, 66%) | +1.28 (27, 67%) |
+| 21 Dec, 08:06–18:15 UTC | no copies | no copies |
+| 21 Dec evening – 22 Dec morning | no copies | +0.12 (3, 62%) |
+| **Together** | **+0.72 (26, 59%)** | **+2.46 (40, 63%)** |
+| Same, a pause ends after 24 h | +2.89 (63, 63%) | +4.62 (77, 64%) |
+| Same, take-profit never above +30% | −0.17 | +0.89 |
+| Same, entry 3% worse | +2.01 | +3.26 |
+
+Read it with care:
+- The traders were chosen after looking at the same days, so this is not a blind test, and with this many wallets a few look good by luck.
+- It rests on about 14 copies. Without its 3 best buys the gain is +0.83 SOL instead of +1.73.
+- Tim's older copies (August to 6 Dec) lost 0.77 SOL in 30 copies. Coins often fall fast after he sells: the median price 2 minutes later was
+  60% lower in 12 coins checked. With `copysellwait 120` a very early sell of his is copied late.
+- The replay is more optimistic than the bot: on 135 real copies it gave +0.13 SOL where the bot made −0.70.
+
+- Tests: `test/v499-traders.test.js` (T1–T6).
 
 ## v4.9.8 (22 Dec 2026): Which buys and sells are worth copying
 

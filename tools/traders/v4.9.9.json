@@ -1,0 +1,7 @@
+{
+  "about": "Traders added with v4.9.9 (22 Dec 2026): profitable in their own trades of the last 7 days and the last 24 hours, and better in the replay. Past results; not a promise. Details: CHANGES.md.",
+  "traders": [
+    { "name": "Tim", "address": "E1wBzPvSWNaFiViCr5vGCAeMkZJqj3pWTM8oedSD4QMb", "early": true },
+    { "name": "Hash", "address": "DNsh1UfJdxmze6T6GV9QK5SoFm7HsM5TRNxVuwVgo8Zj", "early": true }
+  ]
+}

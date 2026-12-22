@@ -111,6 +111,15 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 
 ---
 
+## New in v4.9.9: Two early buyers to copy
+
+Two traders who usually buy within seconds or minutes of a coin's launch. With the bot running, open a terminal in its folder:
+
+- `node tools/traders/add-traders.mjs` shows what it would add (nothing changes);
+- `node tools/traders/add-traders.mjs --add` adds them; `--remove` takes the same ones out again.
+
+Nothing else changes: no setting, no practice/live switch. Who they are, their results and the limits of the replay: CHANGES.md.
+
 ## New in v4.9.8: Which buys and sells are worth copying
 
 New rules, all off until you turn them on in **Settings** (or `/set` in Telegram):
