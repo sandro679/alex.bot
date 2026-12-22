@@ -111,6 +111,11 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 
 ---
 
+## New in v4.11.0: Leaderboard
+
+**Leaderboard** in the menu ranks the traders you copy by the bot's own results from copying them: profit in SOL, won and lost, win rate.
+It only shows results; it never changes what is copied. Traders → 30-day score still rates the traders' own trades. Details: CHANGES.md.
+
 ## New in v4.10.0: Copies about 3x faster
 
 In a side-by-side test on real trades the time from seeing a trade to copying it fell from 654 to 208 ms (411 ms when the live feed
@@ -206,7 +211,7 @@ Details and every rule on its own: CHANGES.md. 0 turns any of these off.
 
 ## New in v4.8: Trader Intelligence (practice only)
 
-- **🏆 Traders page:** a 30-day leaderboard of the wallets you copy, a **weekly report** (weeks start
+- **🏆 Traders page:** a 30-day score of the wallets you copy, a **weekly report** (weeks start
   Monday 00:00 Tbilisi time), the **practice portfolio** (all copied wallets together: realized, still
   held, net, drawdown, how concentrated it is) and **alerts** when a trader gets worse (rank drop,
   drawdown, win rate, too fast to copy, costs, inactive, coins without a price, the bot not watching).

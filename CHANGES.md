@@ -1,5 +1,19 @@
 # Alex Bot v4.9.9: changes since v4.7.0
 
+## v4.11.0 (22 Dec 2026): Leaderboard of the copied traders
+
+New screen in the menu: **Leaderboard**. It ranks the traders you copy by what the bot itself made from copying them, in the current mode.
+Display only: no trader, setting, limit or trading rule changed.
+
+- Each row shows the closed profit in SOL, finished coins won and lost, and the win rate. The order is profit, then win rate, then more
+  finished coins. A coin closed at 0 or better counts as won, as everywhere else in the app.
+- A trader is ranked after the first copied sale. Before that they are listed under "No result yet", never as 0 SOL or 0%.
+- Under 5 finished coins the row says "few trades". Coins still open are not counted.
+- The sums below the list show these traders together, traders you removed, and the bot's total, so the numbers can be checked.
+- It reads the scorecards the bot has always kept per trader, so past results count from the first day.
+- On the **Traders** screen the tab that was called Leaderboard is now **30-day score**: it scores the traders' *own* trades. Nothing in it changed.
+- Tests: `test/copy-leaderboard.test.js` (LB1–LB7).
+
 ## v4.10.0 (22 Dec 2026): Copies about 3x faster
 
 Speed only. No trader, setting, limit or safety rule changed.

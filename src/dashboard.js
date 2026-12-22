@@ -27,6 +27,7 @@ const STATIC = {
   '/sell-status.js': ['sell-status.js', 'text/javascript; charset=utf-8'],
   '/chat-log.js': ['chat-log.js', 'text/javascript; charset=utf-8'],
   '/money.js': ['money.js', 'text/javascript; charset=utf-8'],
+  '/leaderboard.js': ['leaderboard.js', 'text/javascript; charset=utf-8'],
   '/ti-view.js': ['ti-view.js', 'text/javascript; charset=utf-8'],
   '/drafts.js': ['drafts.js', 'text/javascript; charset=utf-8'],
   '/profit-chart.js': ['profit-chart.js', 'text/javascript; charset=utf-8'],

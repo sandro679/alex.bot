@@ -309,6 +309,23 @@ body.dash #me-row, body.dash .roster { display: none; }
 .pipe i:nth-child(3) { animation-delay: 3s; }
 @keyframes flow { from { left: 0; opacity: 0; } 10%, 90% { opacity: 1; } to { left: 100%; opacity: 0; } }
 
+/* v4.11.0 leaderboard: the bot's own copy results per trader */
+.lb { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.lb-row { display: flex; align-items: center; gap: 10px; padding: 11px 12px; border: 1px solid var(--edge); border-radius: 14px; background: rgba(255, 255, 255, 0.04); }
+.lb-row.first { background: linear-gradient(150deg, rgba(231, 211, 164, 0.22), rgba(231, 211, 164, 0.07)); border-color: rgba(231, 211, 164, 0.35); }
+.lb-row .grow { flex: 1; min-width: 0; }
+.lb-row .row-name b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lb-row .row-name .badge { flex: none; }
+.lb-rank { flex: none; min-width: 20px; text-align: center; font: 400 20px/1 var(--num); font-variant-numeric: tabular-nums; color: var(--muted); }
+.lb-row.first .lb-rank { color: var(--champagne); }
+.lb-bar { height: 4px; margin: 6px 0 4px; border-radius: 4px; overflow: hidden; background: rgba(255, 139, 147, 0.45); }
+.lb-bar i { display: block; height: 100%; background: var(--green); }
+.lb-num { flex: none; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lb-sol { font: 500 14px/1.4 var(--num); }
+.lb-foot { margin-top: 16px; padding-top: 10px; border-top: 1px solid var(--edge); display: grid; gap: 4px; }
+.lb-foot > div { display: flex; justify-content: space-between; gap: 10px; }
+.lb-foot b { font-family: var(--num); font-variant-numeric: tabular-nums; }
+
 /* trader intelligence leaderboard */
 .ti-wrap { overflow-x: auto; }
 .ti-table { width: 100%; border-collapse: collapse; font-size: 12.5px; white-space: nowrap; }

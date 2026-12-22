@@ -6,6 +6,7 @@ import { newRequestId, saveEntry, loadEntry, clearEntry, decide, TEXT as SELL_TE
 import { CHAT_MAX, addToChat, loadChat, chatShown, capSkipLines } from './chat-log.js';
 import { moneyLine, moneyAction } from './money.js';
 import { createDrafts } from './drafts.js';
+import { rankCopied, winRateText, FEW_TRADES } from './leaderboard.js';
 import { LEADER_COLUMNS, leaderRow, WEEK_COLUMNS, weekRow, portfolioTable, sol as tiSol } from './ti-view.js';
 import { RANGES, chartModel, pointAt, zoomFromDrag, timeLabel, xOf, yOf } from './profit-chart.js';
 
@@ -670,7 +671,7 @@ async function onSubmit(e) {
 
 // ===================================================================== side panel ("the bot's desk")
 
-const PANEL_TITLES = { team: 'Team', positions: 'Positions', results: 'Results', wallets: 'Wallets', settings: 'Settings', money: 'Money', pc: 'This PC', traders: 'Traders' };
+const PANEL_TITLES = { team: 'Team', positions: 'Positions', results: 'Results', leaderboard: 'Leaderboard', wallets: 'Wallets', settings: 'Settings', money: 'Money', pc: 'This PC', traders: 'Traders' };
 
 function openPanel(view) {
   const changed = panelView !== view;
@@ -690,7 +691,7 @@ function renderPanel(force = false) {
   if (panel.hidden) return;
   if (!force && panel.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
   $('#panel-title').textContent = PANEL_TITLES[panelView];
-  const views = { team: viewTeam, positions: viewPositions, results: viewResults, wallets: viewWallets, settings: viewSettings, money: viewMoney, pc: viewPc, traders: viewTraders };
+  const views = { team: viewTeam, positions: viewPositions, results: viewResults, leaderboard: viewCopyLeaderboard, wallets: viewWallets, settings: viewSettings, money: viewMoney, pc: viewPc, traders: viewTraders };
   fill($('#panel-body'), views[panelView]());
 }
 
@@ -833,6 +834,52 @@ function viewResults() {
     (S.skips ?? []).slice(0, 10).map((k) =>
       h('div', { class: 'item' }, h('div', { class: 'grow' }, '⏭ ', h('b', {}, tokenLabel(k)), h('div', { class: 'sub' }, `${agoText(S.now - k.t)} · from ${walletName(k.source) ?? fmt.short(k.source)} · ${k.reason}`))),
     ),
+  ];
+}
+
+/** v4.11.0: the traders the bot copies, ranked by the bot's own copy results (leaderboard.js). Display only. */
+function viewCopyLeaderboard() {
+  if (!S.wallets.length) return h('div', { class: 'empty' }, 'Not copying anyone yet.');
+  const total = S.stats[S.mode].realizedSol;
+  const lb = rankCopied(S.wallets, total);
+  const tags = (r) => [
+    r.paused ? h('span', { class: 'badge', title: 'Its buys are not copied now' }, '⏸ paused') : null,
+    r.open ? h('span', { class: 'badge' }, `${r.open} open`) : null,
+  ];
+  const row = (r) =>
+    h(
+      'li',
+      { class: `lb-row${r.rank === 1 && r.profitSol > 0 ? ' first' : ''}` },
+      h('span', { class: 'lb-rank' }, String(r.rank)),
+      initials(r.name),
+      h(
+        'div',
+        { class: 'grow' },
+        h('div', { class: 'row-name' }, h('b', { title: `${r.name} · ${r.address}` }, r.name), tags(r)),
+        r.closed ? h('div', { class: 'lb-bar', 'aria-hidden': 'true' }, h('i', { style: `width:${(r.winRate * 100).toFixed(1)}%` })) : null,
+        h('div', { class: 'sub' }, r.closed ? `${r.wins} won · ${r.losses} lost${r.few ? ' · few trades' : ''}` : 'sold part of a coin, none finished yet'),
+      ),
+      h('div', { class: 'lb-num' }, h('div', { class: `lb-sol ${fmt.cls(r.profitSol)}` }, `${fmt.signed(r.profitSol)} SOL`), h('div', { class: 'sub' }, r.closed ? `${winRateText(r)} win rate` : '–')),
+    );
+  const sum = (label, v) => h('div', {}, h('span', {}, label), h('b', { class: fmt.cls(v) }, `${fmt.signed(v)} SOL`));
+  return [
+    h('div', { class: 'set-hint', style: 'margin-bottom:12px' }, `What the bot made by copying each trader (${S.mode}), from its closed sales. This is not the trader's own profit.`),
+    lb.ranked.length ? h('ol', { class: 'lb' }, lb.ranked.map(row)) : h('div', { class: 'empty' }, 'No results yet. A trader is ranked after the first copied sale.'),
+    lb.waiting.length
+      ? [
+          h('div', { class: 'set-title', style: 'margin:18px 0 4px' }, 'No result yet'),
+          lb.waiting.map((r) =>
+            h(
+              'div',
+              { class: 'item' },
+              initials(r.name),
+              h('div', { class: 'grow' }, h('div', { class: 'row-name' }, h('b', { title: r.address }, r.name), tags(r)), h('div', { class: 'sub' }, r.open ? 'waiting for the first sale' : r.skipped ? `nothing bought yet · ${r.skipped} skipped` : 'nothing copied yet')),
+            ),
+          ),
+        ]
+      : null,
+    h('div', { class: 'lb-foot sub' }, sum('These traders together', lb.sumSol), Math.abs(lb.otherSol ?? 0) >= 0.00005 ? sum('Traders you removed', lb.otherSol) : null, sum('All closed sales', total)),
+    h('div', { class: 'sub faint', style: 'margin-top:10px' }, `"Few trades" means under ${FEW_TRADES} finished coins: too few to judge. Coins still open are not counted.`),
   ];
 }
 
@@ -1302,7 +1349,7 @@ async function loadTraders(fresh = false) {
 
 /** Trader Intelligence: the leaderboard of copied wallets (information only). */
 function viewTraders() {
-  const tabs = h('div', { class: 'btns', style: 'margin:0 0 10px' }, btn('Leaderboard', tiTab === 'leaderboard' ? 'sm' : 'ghost sm', () => ((tiTab = 'leaderboard'), renderPanel(true))), btn('Weekly report', tiTab === 'week' ? 'sm' : 'ghost sm', () => ((tiTab = 'week'), (tiWeek = null), renderPanel(true))), btn('Portfolio', tiTab === 'portfolio' ? 'sm' : 'ghost sm', () => ((tiTab = 'portfolio'), (tiMore.portfolio = null), renderPanel(true))), btn('Alerts', tiTab === 'alerts' ? 'sm' : 'ghost sm', () => ((tiTab = 'alerts'), (tiMore.alerts = null), renderPanel(true))), btn('⬇ Excel', 'ghost sm', downloadExcel));
+  const tabs = h('div', { class: 'btns', style: 'margin:0 0 10px' }, btn('30-day score', tiTab === 'leaderboard' ? 'sm' : 'ghost sm', () => ((tiTab = 'leaderboard'), renderPanel(true))), btn('Weekly report', tiTab === 'week' ? 'sm' : 'ghost sm', () => ((tiTab = 'week'), (tiWeek = null), renderPanel(true))), btn('Portfolio', tiTab === 'portfolio' ? 'sm' : 'ghost sm', () => ((tiTab = 'portfolio'), (tiMore.portfolio = null), renderPanel(true))), btn('Alerts', tiTab === 'alerts' ? 'sm' : 'ghost sm', () => ((tiTab = 'alerts'), (tiMore.alerts = null), renderPanel(true))), btn('⬇ Excel', 'ghost sm', downloadExcel));
   const views = { week: viewWeek, portfolio: viewPortfolio, alerts: viewAlerts };
   return [tabs, (views[tiTab] ?? viewLeaderboard)()];
 }
@@ -1925,6 +1972,7 @@ function renderSideExtras() {
   };
   set('n-positions', String(S.positions[S.mode].length));
   set('n-results', st.sells ? fmt.signed(st.realizedSol) : '', fmt.cls(st.realizedSol));
+  set('n-leaderboard', S.wallets.length ? `${rankCopied(S.wallets).ranked.length}/${S.wallets.length}` : '');
   set('n-wallets', String(S.wallets.length));
   set('n-settings', `${protections}/${PROTECT.length}`);
   set('n-team', `${team.filter((w) => w.status === 'ok').length}/${team.length}`);
