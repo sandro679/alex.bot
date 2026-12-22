@@ -7,6 +7,7 @@ export function exitTag(reason = '') {
   if (/stop-loss/.test(reason)) return 'STOP';
   if (/take-profit/.test(reason)) return 'TP';
   if (/trailing/.test(reason)) return 'TRAIL';
+  if (/^time stop/.test(reason)) return 'TIME'; // v4.9.8
   if (/no longer holds/.test(reason)) return 'MISSED';
   if (/^you /i.test(reason)) return 'YOU';
   return 'COPIED';
@@ -33,7 +34,7 @@ export function tripView(trip, name = null) {
   let verdictKind;
   if (botPct == null || them == null) {
     verdictKind = 'wait';
-    verdict = tag === 'MISSED' ? "the bot missed their sell, so their price isn't known" : !trip.trader || trip.trader.buyPrice == null ? "their price isn't known" : !soldAny ? 'they still hold it' : "their price isn't known";
+    verdict = tag === 'MISSED' || trip.trader?.missed ? "the bot missed their sell, so their price isn't known" : !trip.trader || trip.trader.buyPrice == null ? "their price isn't known" : !soldAny ? 'they still hold it' : "their price isn't known";
   } else {
     const d = botPct - them; // + = we did better
     const early = trip.kind !== 'copied' && tag !== 'MISSED';

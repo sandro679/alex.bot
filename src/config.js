@@ -28,6 +28,12 @@ export const SETTINGS = {
   reserve: { key: 'solReserve', label: 'SOL always kept for fees', group: 'buy', short: 'SOL kept for fees', hint: 'Live mode never spends below this.', min: 0.005, max: 100 },
   slippage: { key: 'slippageBps', label: 'Slippage in bps (0 = Jupiter picks automatically)', group: 'buy', short: 'Slippage (bps)', hint: '0 = Jupiter picks automatically (recommended).', min: 0, max: 5000, int: true },
   chase: { key: 'maxChasePct', label: "Skip a copy if the price is already up more than this % since the trader bought (0 = off)", group: 'protect', short: 'No chasing: max % above their price', hint: 'Skip the copy if the price already ran up more than this since the trader bought. 0 = off. One wallet can have its own limit: /chase NAME 50.', min: 0, max: 1000 },
+  // v4.9.8 (off by default): falling price.
+  dip: { key: 'maxDipPct', label: 'Falling price: skip a copy if the price is already more than this % below what the trader paid (0 = off)', group: 'protect', short: 'Falling price: max % below their price', hint: 'A price already below what the trader paid usually means it is falling. In the replays these copies lost. 0 = off.', min: 0, max: 99 },
+  // v4.9.8 entry rules (src/entry-rules.js), off by default.
+  onlypump: { key: 'onlyPump', label: 'Coin type: copy only pump.fun and letsbonk coins (address ends in "pump" or "bonk") (1 = on, 0 = off)', group: 'protect', short: 'Only pump.fun and letsbonk coins', hint: 'Skips coins from other launchpads, such as Bags. In the replays those coins lost money and filled the slots. Off = copy every kind of coin.', min: 0, max: 1, int: true, toggle: true },
+  maxmcap: { key: 'maxMcapSol', label: "Market cap: skip a coin worth this many SOL or more in total, at the price the trader paid (0 = off)", group: 'protect', short: 'Max market cap (SOL)', hint: 'All tokens of the coin times the price the trader paid. In the replays, coins worth 300 SOL or more did worse. 0 = off.', min: 0, max: 1000000 },
+  maxrise5: { key: 'maxRise5Pct', label: "Price spike: skip a coin that rose this % or more in the 5 minutes before the trader's buy (0 = off)", group: 'protect', short: 'Price spike: max % up in 5 min', hint: "In the replays, most coins that had just jumped 30% fell by half soon after. Read from the coin's own pool next to the other checks (one extra Helius call per buy); if it can't be read, the coin is copied. 0 = off.", min: 0, max: 100000 },
   safety: { key: 'safetyChecks', label: 'Scam filter: skip coins that can be frozen, printed or not sold back (1 = on, 0 = off)', group: 'protect', short: 'Scam filter', hint: 'Skip coins that can be frozen, printed, or not sold back.', min: 0, max: 1, int: true, toggle: true },
   maxloss: { key: 'dailyLossLimitSol', label: "Daily loss limit in SOL: stop new buys for the rest of the day once today's closed losses reach this (0 = off)", group: 'protect', short: 'Daily loss limit (SOL)', hint: "Once today's closed losses reach this, no new buys until tomorrow. Sells still happen. 0 = off.", min: 0, max: 10000 },
   sl: { key: 'stopLossPct', label: 'Stop-loss % (0 = off)', group: 'sell', short: 'Stop-loss %', hint: 'Sell if a coin is down this much. 0 = off.', min: 0, max: 99 },
@@ -35,8 +41,16 @@ export const SETTINGS = {
   smartsize: { key: 'smartSize', label: 'Smart buy size from scorecards (1 = on, 0 = off)', group: 'buy', short: 'Smart buy size', hint: 'After 5+ closed trades: 1.5× on wallets that win 60%+ and are up, 0.5× on wallets under 40% or down. Off = same size for everyone.', min: 0, max: 1, int: true, toggle: true },
   maxcoin: { key: 'maxCoinSol', label: 'Max SOL put into any one coin (0 = off)', group: 'protect', short: 'Max SOL in one coin', hint: 'No buy is bigger than this, whatever the other settings say. 0 = off.', min: 0, max: 10000 },
   autopause: { key: 'autoPauseLosses', label: 'Stop copying a wallet after this many losses in a row (0 = off)', group: 'protect', short: 'Pause a wallet after N losses in a row', hint: "Stops copying buys from a wallet that keeps losing (its sells are still copied). You can turn it back on in Wallets. 0 = off.", min: 0, max: 50, int: true },
-  ladder: { key: 'ladderPct', label: 'Take-profit ladder: sell half once a coin is up this % (0 = off)', group: 'sell', short: 'Sell half at +%', hint: 'Locks in a win: sells half once a coin is up this much, and lets the rest ride (with the trailing stop if it is on). 0 = off.', min: 0, max: 100000 },
+  ladder: { key: 'ladderPct', label: 'Take-profit ladder: sell half (or the laddersize %) once a coin is up this % (0 = off)', group: 'sell', short: 'Sell half at +%', hint: 'Locks in a win: sells half (or the % in "Ladder: % sold") once a coin is up this much, and lets the rest ride (with the trailing stop if it is on). 0 = off.', min: 0, max: 100000 },
+  // v4.9.8: how much the ladder sells (50 = half, as before).
+  laddersize: { key: 'ladderSellPct', label: 'Take-profit ladder: the % of the coin it sells (50 = half)', group: 'sell', short: 'Ladder: % sold', hint: 'How much the take-profit ladder sells once a coin is up the ladder %. 50 = half (as before), 100 = all of it.', min: 1, max: 100 },
   trail: { key: 'trailingStopPct', label: 'Trailing stop %: once a coin is up 20%+, sell if it falls this much from its peak (0 = off)', group: 'sell', short: 'Trailing stop %', hint: 'Once a coin is up 20%+, sell if it drops this much from its best price. 0 = off.', min: 0, max: 95 },
+  // v4.9.8: which trader sells are copied, and a time stop. The defaults change nothing (every sell copied, no time stop).
+  copysells: { key: 'copySells', label: "Copy the traders' sells (1 = on, 0 = off: only the bot's own exits sell)", group: 'sell', short: "Copy the traders' sells", hint: "Off = a trader selling never sells your coin. Only your stop-loss, take-profit, ladder, trailing stop, time stop and the rug shield sell. Set at least one of them before turning this off.", min: 0, max: 1, int: true, toggle: true },
+  copysellmin: { key: 'copySellMinPct', label: "Copy a trader's sell only if it sells at least this % of their coins, or the last of them (0 = copy every sell)", group: 'sell', short: 'Copy only sells of at least % of their bag', hint: 'Small sells (a trader taking a little profit) are not copied; their last sell, which empties their bag, always is. 0 = copy every sell.', min: 0, max: 100 },
+  copysellwait: { key: 'copySellWaitSec', label: "Wait before copying an early sell: a trader's sell in the first N seconds after our buy is copied only once our coin is N seconds old (0 = off)", group: 'sell', short: 'Copy an early sell only after N seconds', hint: 'A trader who sells seconds after buying often shakes copiers out. Their sell is carried out once our coin is this old, at the price then; your stop-loss, take-profit and crash exit still work meanwhile. 0 = off.', min: 0, max: 3600, int: true },
+  timestop: { key: 'timeStopMin', label: 'Time stop: sell a coin after this many minutes if it is not up the time stop % (0 = off)', group: 'sell', short: 'Time stop: after N minutes', hint: 'Sells a coin that went nowhere: after this many minutes, if it is not up at least "Time stop: must be up %". 0 = off.', min: 0, max: 10080 },
+  timestoppct: { key: 'timeStopPct', label: 'Time stop: the % a coin must be up by then, or it is sold (0 = sold unless in profit)', group: 'sell', short: 'Time stop: must be up %', hint: 'Used only when the time stop is on. 0 = sold unless it is in profit; 5 = sold unless it is up 5%; -20 = sold only if it is down more than 20%.', min: -99, max: 1000 },
   // v4.9.0 Rug shield (src/rug-guard.js). Defaults: RUG_DEFAULTS, chosen from the replay of 149 logged trades.
   rugshield: { key: 'rugGuard', label: "Rug shield: check the trader's own buy before copying (wash trades, hidden bags) (1 = on, 0 = off)", group: 'rug', short: 'Rug shield checks', hint: "Reads the trader's own buy before copying it. Off = none of the buy checks below run.", min: 0, max: 1, int: true, toggle: true },
   wash: { key: 'washMaxPct', label: 'Wash-trade block: skip if other wallets sold more than this % of what the trader got, in the same transaction (0 = off)', group: 'rug', short: 'Block wash trades over %', hint: "A fake buy: another wallet sells the same coin to the trader inside the same transaction. Every buy of the wallet that rugged you looked like this; none of the other 138 logged trades did. 0 = off.", min: 0, max: 100 },
@@ -146,6 +160,17 @@ export function loadConfig({ env = process.env, envFile = path.join(ROOT, '.env'
       keepAwake: num('KEEP_AWAKE', RUG_DEFAULTS.keepAwake),
       firstEntryWinCap: num('FIRST_ENTRY_WIN_CAP', RUG_DEFAULTS.firstEntryWinCap),
       rebuyMaxRisePct: num('REBUY_MAX_RISE_PCT', RUG_DEFAULTS.rebuyMaxRisePct),
+      // v4.9.8: all off (or unchanged) by default.
+      maxDipPct: num('MAX_DIP_PCT', 0),
+      onlyPump: num('ONLY_PUMP', 0),
+      maxMcapSol: num('MAX_MCAP_SOL', 0),
+      maxRise5Pct: num('MAX_RISE5_PCT', 0),
+      copySells: num('COPY_SELLS', 1),
+      copySellMinPct: num('COPY_SELL_MIN_PCT', 0),
+      copySellWaitSec: num('COPY_SELL_WAIT_SEC', 0),
+      timeStopMin: num('TIME_STOP_MIN', 0),
+      timeStopPct: num('TIME_STOP_PCT', 0),
+      ladderSellPct: num('LADDER_SELL_PCT', 50),
     },
   };
 }

@@ -111,6 +111,19 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 
 ---
 
+## New in v4.9.8: Which buys and sells are worth copying
+
+New rules, all off until you turn them on in **Settings** (or `/set` in Telegram):
+
+- **Buys:** copy only pump.fun and letsbonk coins (`/set onlypump 1`), skip coins worth 300 SOL or more
+  (`/set maxmcap 300`), skip coins that jumped 30% or more in the 5 minutes before the trader bought
+  (`/set maxrise5 30`), skip a price that is already falling (`/set dip 1`).
+- **Sells:** wait before copying a trader's very early sell (`/set copysellwait 120`), ignore small or all
+  trader sells (`copysellmin`, `copysells`), sell a coin that goes nowhere (`timestop`), and choose how much
+  the ladder sells (`laddersize`).
+
+Each rule is explained under "Off until you turn them on" below; the replay behind them is in CHANGES.md.
+
 ## New in v4.9.7: Faster copies, and what speed can't fix
 
 - The trader's transaction is read at once and then every 100 ms (was: after 150 ms, then every 150 ms).
@@ -219,6 +232,17 @@ Details and every rule on its own: CHANGES.md. 0 turns any of these off.
 - **Sell half at +%** (`ladder`): take-profit ladder. Sells half once a coin is up that much, and the rest rides with the trailing stop.
 - **Smart buy size** (`smartsize`): after 5 closed trades, 1.5× on wallets that win 60%+ and are up, 0.5× on weak ones.
 - **Max SOL in one coin** (`maxcoin`): no single buy is bigger than this.
+
+**v4.9.8, off until you turn them on in Settings** (the defaults do exactly what the bot did before):
+- **Only pump.fun and letsbonk coins** (`onlypump`): skips coins from other launchpads (the address must end in `pump` or `bonk`).
+- **Max market cap** (`maxmcap`, SOL): skips a coin worth this much or more in total, at the price the trader paid.
+- **Price spike** (`maxrise5`, %): skips a coin that rose this much or more in the 5 minutes before the trader's buy. Needs Helius (one extra call per buy); if it can't be read, the coin is copied.
+- **Falling price** (`dip`): skips a copy when the price is already more than this % below what the trader paid (it is falling).
+- **Copy the traders' sells** (`copysells`): 0 = never; only your own exits sell (stop-loss, take-profit, ladder, trailing stop, time stop). 1 = copy them (the default).
+- **Copy only sells of at least % of their bag** (`copysellmin`): small sells (a trader taking a little profit) are not copied; their last sell always is. 0 = copy every sell.
+- **Wait before copying an early sell** (`copysellwait`, seconds): a trader's sell in the first seconds after the bot's buy is copied only once the coin is this old, at the price then. Your stop-loss, take-profit and crash exit still work meanwhile. 0 = copy at once.
+- **Time stop** (`timestop` minutes, `timestoppct` %): after that many minutes, sells a coin that is not up that %. 0 minutes = off.
+- **Ladder: % sold** (`laddersize`): how much the take-profit ladder sells. 50 = half (the default), 100 = all of it.
 
 **v4.6.1, from a 20-minute full-system test:** buttons you tap in Telegram while the bot is off are no longer run hours later when it starts (it tells you it skipped them). Copied sells, "Sell all" and your own sells now retry quietly up to 2 times when Jupiter is busy, and only report a real failure. The radar labels only the 3 most recent traders when it's busy.
 

@@ -35,7 +35,8 @@ export function startupFacts({ data, previousMode, unrecognizedMode, settings, c
   if (s.stopLossPct > 0) exits.push(`stop-loss ${s.stopLossPct}%`);
   if (s.takeProfitPct > 0) exits.push(`take-profit +${s.takeProfitPct}%`);
   if (s.trailingStopPct > 0) exits.push(`trailing stop ${s.trailingStopPct}%`);
-  if (s.ladderPct > 0) exits.push(`sell half at +${s.ladderPct}%`);
+  if (s.ladderPct > 0) exits.push(`sell ${Number(s.ladderSellPct ?? 50) === 50 ? 'half' : `${s.ladderSellPct}%`} at +${s.ladderPct}%`);
+  if (Number(s.timeStopMin ?? 0) > 0) exits.push(`time stop ${s.timeStopMin} min`); // v4.9.8
   return {
     mode: 'practice',
     previousMode,

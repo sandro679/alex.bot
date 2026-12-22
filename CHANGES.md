@@ -1,4 +1,72 @@
-# Alex Bot v4.9.7: changes since v4.7.0
+# Alex Bot v4.9.8: changes since v4.7.0
+
+## v4.9.8 (22 Dec 2026): Which buys and sells are worth copying
+
+New rules, **all off by default** (or set to exactly what the bot did before), so nothing changes until you
+turn one on in **Settings**, with `/set` in Telegram, or in `.env`.
+
+**Which buys are copied** (Settings → 🛡 Protection). Each skip says why and has its own count in the evening
+summary. They add to the rug shield, the scam filter and every limit; none of those changed.
+
+- **Coin type** (`/set onlypump 1`, `ONLY_PUMP`): copies only pump.fun and letsbonk coins (the address ends
+  in `pump` or `bonk`). Counted as "coin type".
+- **Market cap** (`/set maxmcap 300`, `MAX_MCAP_SOL`): skips a coin worth 300 SOL or more in total, at the
+  price the trader paid. A pump.fun or letsbonk coin always counts as 1 billion tokens, so nothing has to
+  be looked up; for other coins the supply is read next to the quote. Unknown = copied. Counted as "market cap".
+- **Price spike** (`/set maxrise5 30`, `MAX_RISE5_PCT`): skips a coin that rose 30% or more in the 5 minutes
+  before the trader's buy. Worked out from how many tokens the coin's own pool held then and just before
+  their buy: one extra Helius call (10 credits) per buy, made next to the price quote (115 ms median) and
+  given up after 1 second. When it can't be told (a coin under 5 minutes old, a slow or failed answer, a pool
+  that isn't in the answer) the coin is copied. The figure, or "unknown", is kept with each buy (`rise5`), and with
+  each skip made after this check. An RPC without this call turns the check off until the next start. Counted as "price spike".
+- **Falling price** (`/set dip 1`, `MAX_DIP_PCT`): skips a copy when the price is already more than 1%
+  *below* what the trader paid. The skip says "the price already fell 3.2% below what they paid (your limit
+  is −1%)" and counts as "price falling". Little evidence so far (3 trades in the check period).
+
+**When a coin is sold** (Settings → 🔴 Selling):
+
+- **Which trader sells are copied:**
+  - `/set copysells 0` (`COPY_SELLS`): never copy the traders' sells; only your own exits sell (stop-loss,
+    take-profit, ladder, trailing stop, time stop, rug shield). 1 = copy them, as before (the default).
+    The missed-sell check doesn't sell either.
+  - `/set copysellmin 50` (`COPY_SELL_MIN_PCT`): copy a trader's sell only when it is at least 50% of their
+    coins, or their last sell (which empties their bag). 0 = copy every sell (the default).
+  - A sell that isn't copied is still recorded for **Bot vs trader**, and you are told once per coin per
+    day ("ℹ️ Not copied: …"), with a warning if none of your own exits is on.
+- **Wait before copying an early sell** (`/set copysellwait 120`, `COPY_SELL_WAIT_SEC`): a trader's sell in
+  the first 120 seconds after our buy is copied once our coin is 120 seconds old, at the price then (the
+  exit check runs every 20 seconds, so up to 20 seconds later). Several sells add up. Your stop-loss,
+  take-profit and crash exit still work during the wait. The waiting sell is saved, so it survives a
+  restart; an emergency stop holds it, and the resume screen lists it when it is due; Pause doesn't stop it (pausing
+  stops buys only). With `copysellmin`, only sells big enough to be copied wait. 0 = copy at once (the default).
+- **Time stop** (`/set timestop 10` and `/set timestoppct 5`, `TIME_STOP_MIN`, `TIME_STOP_PCT`): after 10
+  minutes, sell a coin that is not up 5%. The sale says "time stop: 10 min and not up 5% (now +2.0%)"; Bot
+  vs trader tags it TIME. `timestoppct` 0 = sold unless in profit; −20 = sold only if down more than 20%.
+  `timestop` 0 = off (the default).
+- **Ladder size** (`/set laddersize 70`, `LADDER_SELL_PCT`): the share the take-profit ladder (`ladder`)
+  sells. 50 = half, as before (the default); the sale then says "sold 70%".
+
+**Settings that beat v4.9.7 in the replay:** `onlypump 1`, `maxmcap 300`, `copysellmin 97`, `copysellwait 120`,
+everything else unchanged (stop-loss 35, take-profit 20, pause after 3 losses). Replay of the watched traders' buys at
+0.5 SOL per copy, with real entry gaps; a paused trader stays paused, as in the bot:
+
+| | 17–18 Dec: v4.9.7 → v4.9.8 | 19–21 Dec: v4.9.7 → v4.9.8 |
+|---|---|---|
+| Every trader watched at the time | -1.46 SOL (94 trades) → -0.19 (51) | +0.35 (21) → +1.84 (28) |
+| Today's traders, buys the bot saw | +0.46 (7) → +0.67 (2) | +0.35 (21) → +1.84 (28) |
+| Today's traders, all their buys | +0.22 (12) → +1.88 (14) | +0.26 (6) → +1.69 (27) |
+
+Better in both periods in 41 of 42 harder variants (worse entries, lower fills, added costs). Read it with care:
+- It is a replay of 5 days, and 19–21 Dec had already been looked at when the rules were chosen.
+- The pass is narrow: if pauses end after 24 hours, the gain for all traders on 19–21 Dec is +0.04 SOL without its 3 best
+  buys, and the same settings without `copysellmin` don't pass.
+- The replay is optimistic: on 135 real copies it gives +0.13 SOL where the bot made -0.70.
+- Win rate on 19–21 Dec: 67–68% (v4.9.7: 53–58%).
+
+Tested and left off: `maxrise5` (no gain on 19–21 Dec; the rise is unknown for more than half the buys), stop-loss 50, pausing
+after 5 losses (no clear gain for today's traders), 63 rug checks before buying, and faster crash checks (none helped in both periods).
+
+- Tests: `test/v498-rules.test.js` (V1–V25), `test/v498-entry-rules.test.js` (E1–E14).
 
 ## v4.9.7 (19 Dec 2026): Faster copies, measured
 

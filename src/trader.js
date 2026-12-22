@@ -12,6 +12,7 @@ import { stopOf, exitDecision, newOfferId, RESUME_OFFER_MS, MANUAL_CONFIRM_MS } 
 import { judgeMint, judgeSellBack, describeChecks, VERDICT_LABEL, SAFE_CACHE_MS, BLOCKED_CACHE_MS, RETRY_WAIT_MS } from './scam-filter.js';
 import { LIVE_LOCK, liveLocked, liveSwitchRefusal, recordBlockedExit, blockedExitAlert, alertButton } from './wallet-identity.js';
 import { readTraderBuy, judgeTraderBuy, judgeRugCheck, exposureBlock, crashed, isRugLoss } from './rug-guard.js';
+import { LAUNCHPAD_SUPPLY_RAW, launchpadOf, coinTypeBlock, marketCapSol, marketCapBlock, usesCurve, poolTokensIn, rise5, riseBlock } from './entry-rules.js';
 
 const LAMPORTS_PER_SOL = 1e9;
 export const MODES = ['live', 'practice'];
@@ -543,6 +544,9 @@ export class CopyTrader extends EventEmitter {
         if (ev.side === 'buy') {
           try {
             ev.traderRead = readTraderBuy(tx, owner, ev.mint);
+            // v4.9.8 maxrise5: what the 5-minute check needs from their transaction.
+            ev.blockTime = tx?.blockTime ?? null;
+            if (ev.traderRead?.pool) ev.traderRead.pool.curve = usesCurve(tx, ev.traderRead.pool.owner);
           } catch {
             ev.traderRead = null;
           }
@@ -608,6 +612,15 @@ export class CopyTrader extends EventEmitter {
     }
     if (ev.sizeSol != null && ev.sizeSol < s.minTraderBuySol) {
       return this.log.info(`Trader buy of ${fmtSol(ev.sizeSol)} SOL is below the ${s.minTraderBuySol} SOL minimum`);
+    }
+    // v4.9.8 entry rules (off by default): the coin's type, and its market cap at the trader's price. A
+    // pump.fun or letsbonk coin's supply is known, so neither needs a read; another coin's is read in doBuy.
+    const typeBlock = coinTypeBlock(ev.mint, s);
+    if (typeBlock) return this.skipBuy(mode, owner, ev, signature, typeBlock, { kind: 'coin-type' });
+    if (launchpadOf(ev.mint)) {
+      const paid = ev.sizeSol > 0 && ev.amount > 0n ? ev.sizeSol / Number(ev.amount) : null;
+      const capBlock = marketCapBlock(marketCapSol(paid, LAUNCHPAD_SUPPLY_RAW), s);
+      if (capBlock) return this.skipBuy(mode, owner, ev, signature, capBlock, { kind: 'market-cap' });
     }
     // Step 1: the hard limits win over every setting (per buy and per coin: the bot buys a coin once).
     const hl = this.hardLimits;
@@ -733,6 +746,11 @@ export class CopyTrader extends EventEmitter {
     let sellBackP = safety && estTokens > 0n ? this.sellBackQuote(ev.mint, estTokens) : null;
     sellBackP?.catch(() => {}); // it may never be awaited (an early skip): never an unhandled rejection
 
+    // v4.9.8 maxmcap: the supply of a coin from another launchpad, read in parallel (only when the rule is on).
+    const supplyP = Number(s.maxMcapSol ?? 0) > 0 && !launchpadOf(ev.mint) ? this.tokenSupply(ev.mint) : null;
+    // v4.9.8 maxrise5: asked at once, next to the quote; at most 1 s, and it never fails (null = unknown).
+    const riseP = Number(s.maxRise5Pct ?? 0) > 0 ? this.priceRise5(ev) : null;
+
     let order;
     const getOrder = () =>
       this.jupiter.order({
@@ -772,6 +790,24 @@ export class CopyTrader extends EventEmitter {
     if (s.maxChasePct > 0 && gap != null && gap > s.maxChasePct / 100) {
       const limit = this.chaseLimitFor(owner).own ? `your limit for ${this.walletName(owner)} is` : 'your limit is';
       return this.skipBuy(mode, owner, ev, signature, `the price is already ${pct(gap)} higher than what they paid (${limit} +${s.maxChasePct}%)`, { gap });
+    }
+    // 1a. v4.9.8 falling price (off by default): a price already well below what the trader paid means it is
+    // falling. In the replays of 21 Dec, copies bought below the trader's price lost.
+    const maxDip = Number(s.maxDipPct ?? 0);
+    if (maxDip > 0 && gap != null && gap < -maxDip / 100) {
+      return this.skipBuy(mode, owner, ev, signature, `the price already fell ${(-gap * 100).toFixed(1)}% below what they paid (your limit is −${maxDip}%)`, { gap, kind: 'price-falling' });
+    }
+    // 1a'. v4.9.8 market cap of a coin from another launchpad. An unknown supply doesn't block the copy.
+    if (supplyP) {
+      const capBlock = marketCapBlock(marketCapSol(traderPrice, await supplyP), s);
+      if (capBlock) return this.skipBuy(mode, owner, ev, signature, capBlock, { gap, kind: 'market-cap' });
+    }
+    // 1a''. v4.9.8 price spike: the coin had already jumped before the trader bought. Unknown doesn't block.
+    if (riseP) {
+      const rise = await riseP;
+      ev.rise5 = rise == null ? 'unknown' : Math.round(rise * 1000) / 10; // kept with the buy or the skip
+      const spike = riseBlock(rise, s);
+      if (spike) return this.skipBuy(mode, owner, ev, signature, spike, { gap, kind: 'price-spike' });
     }
     // 1b. v4.9.0 rug shield: the trader's own buy (wash trade, a top-up on a big bag, a thin pool), then RugCheck.
     let rugRecord = null;
@@ -835,6 +871,7 @@ export class CopyTrader extends EventEmitter {
     const costSol = Number(result.inAmount) / LAMPORTS_PER_SOL;
     const lagSec = Math.max(0, (this.now() - receivedAt) / 1000);
     const pos = buildPosition({ mode, ev, result, info, owner, signature, now: this.now(), gap, traderPrice, wallet: mode === 'live' ? (this.keypair?.address ?? null) : null });
+    if (ev.rise5 !== undefined) pos.rise5 = ev.rise5; // v4.9.8 maxrise5
     pos.safety = safetyRecord; // Step 2: why this coin was copied (every check's result, or "filter off")
     const feWallet = ev.firstEntry ? this.state.wallets[owner] : null;
     if (feWallet) {
@@ -847,7 +884,7 @@ export class CopyTrader extends EventEmitter {
     this.daily().spent[mode] += costSol;
     this.state.stats[mode].buys++;
     this.walletScore(mode, owner).buys++;
-    this.pushHistory({ mode, side: 'buy', mint: ev.mint, symbol: pos.symbol, sol: costSol, source: owner, sig: result.signature, traderSig: signature, lagSec: Math.round(lagSec * 10) / 10, priceSec: Number.isFinite(receivedAt) ? Math.round(Math.max(0, pricedAt - receivedAt) / 100) / 10 : null, decideSec: Number.isFinite(receivedAt) ? Math.round(Math.max(0, decidedAt - receivedAt) / 100) / 10 : null, gapPct: pos.entryGapPct, safety: safetyRecord });
+    this.pushHistory({ mode, side: 'buy', mint: ev.mint, symbol: pos.symbol, sol: costSol, source: owner, sig: result.signature, traderSig: signature, lagSec: Math.round(lagSec * 10) / 10, priceSec: Number.isFinite(receivedAt) ? Math.round(Math.max(0, pricedAt - receivedAt) / 100) / 10 : null, decideSec: Number.isFinite(receivedAt) ? Math.round(Math.max(0, decidedAt - receivedAt) / 100) / 10 : null, gapPct: pos.entryGapPct, ...(ev.rise5 !== undefined ? { rise5: ev.rise5 } : {}), safety: safetyRecord });
     this.store.save();
     if (mode === 'live') this.refreshBalance().catch(() => {});
     if (!info) {
@@ -898,6 +935,25 @@ export class CopyTrader extends EventEmitter {
     this.emit('skip', { mode, mint: ev.mint, source: owner, reason });
   }
 
+  /**
+   * v4.9.8 maxrise5: how much the coin rose in the 5 minutes before the trader's buy (0.44 = +44%), from its
+   * pool's balance then and now, or null when it can't be told (a newer coin, a slow or failed answer, no pool).
+   */
+  async priceRise5(ev) {
+    const pool = ev.traderRead?.pool;
+    if (this.rise5Off || !pool || pool.tokensAfter == null || !(ev.blockTime > 0)) return null;
+    try {
+      const r = await Promise.race([this.rpc.getTransactionsBefore(ev.mint, ev.blockTime - 300), sleep(1000).then(() => null)]);
+      return rise5(pool, poolTokensIn(r?.data, pool.owner, ev.mint));
+    } catch (e) {
+      if (e?.code === -32601 || /method not (found|available)/i.test(e?.message ?? '')) {
+        this.rise5Off = true;
+        this.log.warn("The 5-minute price check (maxrise5) needs Helius: this RPC doesn't offer it, so the check is off until the next start");
+      } else this.log.warn(`5-minute price check of ${short(ev.mint)}: ${e?.message}`);
+      return null;
+    }
+  }
+
   /** Records a buy we chose not to copy, and tells the owner why (once per token per day). */
   async skipBuy(mode, owner, ev, signature, reason, extra = {}) {
     this.log.info(`Skipped ${this.walletName(owner)}'s buy of ${ev.mint}: ${reason}`);
@@ -905,7 +961,7 @@ export class CopyTrader extends EventEmitter {
     this.state.stats[mode].skipped = (this.state.stats[mode].skipped ?? 0) + 1;
     this.countSkipToday(mode, reason);
     this.walletScore(mode, owner).skipped++;
-    this.state.skips.push({ t: this.now(), mode, mint: ev.mint, symbol: info?.symbol ?? null, source: owner, reason, traderSig: signature, ...extra });
+    this.state.skips.push({ t: this.now(), mode, mint: ev.mint, symbol: info?.symbol ?? null, source: owner, reason, traderSig: signature, ...(ev.rise5 !== undefined ? { rise5: ev.rise5 } : {}), ...extra });
     if (this.state.skips.length > 100) this.state.skips.splice(0, this.state.skips.length - 100);
     this.store.save();
     this.emit('skip', { mode, mint: ev.mint, source: owner, reason });
@@ -992,8 +1048,125 @@ export class CopyTrader extends EventEmitter {
         continue;
       }
       const what = fraction === 1 ? 'everything' : `${Math.round(fraction * 100)}%`;
+      // v4.9.8: your rule may say not to copy this sell (copysells 0, or a sell smaller than copysellmin).
+      const ignored = this.sellRuleIgnores(fraction);
+      if (ignored) {
+        this.store.save();
+        await this.noteIgnoredSell(mode, pos, `${this.walletName(owner)} sold ${fraction === 1 ? 'all' : `${Math.round(fraction * 100)}%`} of their coins`, ignored);
+        continue;
+      }
+      // v4.9.8: a sell in the first copySellWaitSec seconds after our buy waits until our coin is that old.
+      if (await this.deferCopySell(mode, pos, owner, fraction, signature)) continue;
       await this.sellPosition(mode, ev.mint, fraction, `${this.walletName(owner)} sold ${what}`, { traderSig: signature, retries: 2, kind: 'copied' });
     }
+  }
+
+  /** v4.9.8: how long (ms) a trader's sell right after our buy waits before it is copied (copysellwait; 0 = off). */
+  copySellWaitMs() {
+    const v = Number(this.settings().copySellWaitSec ?? 0);
+    return v > 0 ? v * 1000 : 0;
+  }
+
+  /**
+   * v4.9.8 "wait before copying an early sell": when our position is younger than copySellWaitSec, the
+   * trader's sell of `fraction` (null = the trader no longer holds the coin, seen by the missed-sell check)
+   * is kept on the position (saved, so it survives a restart) and carried out by the exit checker once the
+   * position is that old, at the price then. Several sells add up the way copying them one by one would
+   * (50%, then 50% of the rest = 75%); a full exit = everything. Returns true when the sell was deferred.
+   * Nothing is deferred during an emergency stop (the sell is refused and reported, as always) or for a
+   * locked live position (R1.3: refused and reported at once).
+   */
+  async deferCopySell(mode, pos, owner, fraction, signature) {
+    const wait = this.copySellWaitMs();
+    const age = this.now() - pos.openedAt;
+    if (!wait || !(age < wait) || this.emergencyStop() || liveLocked(mode)) return false;
+    const prev = pos.pendingCopySell;
+    const before = Math.min(1, Math.max(0, Number(prev?.fraction) || 0));
+    const f = fraction == null || fraction >= 1 || before >= 1 ? 1 : 1 - (1 - before) * (1 - fraction);
+    const traderSig = signature ?? prev?.traderSig ?? null;
+    pos.pendingCopySell = { fraction: f, owner, traderSig, at: prev?.at ?? this.now(), sells: (prev?.sells ?? 0) + 1, ...(traderSig ? {} : { missed: true }) };
+    this.store.save();
+    const secs = Math.round(wait / 1000);
+    const name = this.walletName(owner);
+    const what = fraction == null ? 'no longer holds it (sold while the bot wasn\'t looking)' : `sold ${fraction >= 1 ? 'all' : `${Math.round(fraction * 100)}%`} of their coins`;
+    this.log.info(`Waiting to copy ${name}'s sell of ${pos.mint} (${what}): our coin is ${Math.round(age / 1000)} s old, copysellwait ${secs} s`);
+    await this.notifyOnce(
+      `sellwait:${mode}:${pos.mint}:${pos.openedAt}`,
+      [
+        `⏳ <b>${esc(name)}</b> ${esc(what)} ${Math.round(age / 1000)} s after our buy of ${tokenName(pos)} · ${modeLabel(mode)}`,
+        `Your rule (copysellwait ${secs}): I copy it when our coin is ${secs} s old (in ${Math.max(0, Math.round((wait - age) / 1000))} s), at the price then. Your stop-loss, take-profit and crash exit still work meanwhile.`,
+        "I won't repeat this for this coin today.",
+      ].join('\n'),
+    );
+    return true;
+  }
+
+  /**
+   * v4.9.8: carries out the trader sells that waited (copysellwait) once their position is old enough.
+   * Run by the exit checker, after the price exits (a coin they already sold has nothing left to wait for).
+   */
+  async runPendingCopySells() {
+    const wait = this.copySellWaitMs();
+    for (const mode of MODES) {
+      for (const pos of this.positionsList(mode)) {
+        const p = pos.pendingCopySell;
+        if (!p || this.now() - pos.openedAt < wait) continue;
+        if (this.inFlight.has(`${mode}:${pos.mint}`) || this.sellBackoff(pos)) continue;
+        const f = Math.min(1, Math.max(0, Number(p.fraction) || 0));
+        const ignored = f >= 0.01 ? this.sellRuleIgnores(f) : 'nothing to sell';
+        if (ignored) {
+          // Your rule changed during the wait (copysells 0): the sell is dropped, as it would be now.
+          this.log.info(`Dropped the waiting sell of ${pos.mint}: ${ignored}`);
+          delete pos.pendingCopySell;
+          this.store.save();
+          continue;
+        }
+        const name = this.walletName(p.owner ?? pos.source);
+        const waited = Math.max(0, Math.round((this.now() - (Number(p.at) || this.now())) / 1000));
+        const r = p.traderSig
+          ? await this.sellPosition(mode, pos.mint, f, `${name} sold ${f >= 1 ? 'everything' : `${Math.round(f * 100)}%`} (copied after waiting ${waited} s)`, { traderSig: p.traderSig, auto: true, retries: 2, kind: 'copied' }) // auto: it is tried again by itself
+          : await this.sellPosition(mode, pos.mint, 1, `${name} no longer holds it (sold while the bot wasn't looking; copied after waiting ${waited} s)`, { auto: true, kind: 'missed-sell' });
+        // A failed sale keeps the waiting sell (tried again after the usual pause); a done one clears it.
+        if (r && this.book(mode)[pos.mint] === pos) {
+          delete pos.pendingCopySell;
+          this.store.save();
+        }
+      }
+    }
+  }
+
+  /**
+   * v4.9.8: why your settings say not to copy a trader's sell of `fraction` (0–1) of their coins, or null
+   * (copy it). copysells 0: no trader sell is copied. copysellmin N: only a sell of at least N% of their
+   * coins, or one that empties their bag (97%+, like everywhere else), is copied.
+   */
+  sellRuleIgnores(fraction) {
+    const s = this.settings();
+    if (Number(s.copySells ?? 1) === 0) return "you turned off copying the traders' sells (copysells 0)";
+    const min = Number(s.copySellMinPct ?? 0);
+    if (min > 0 && fraction < 1 && fraction < min / 100) return `it was under ${min}% of their coins (copysellmin ${min})`;
+    return null;
+  }
+
+  /**
+   * v4.9.8: a trader's sell that your rule did not copy. Logged, and told once per coin per day (quietly:
+   * no sound-worthy "SOLD" message). The coin is then sold only by your own exits.
+   */
+  async noteIgnoredSell(mode, pos, what, why) {
+    const key = `sellrule:${mode}:${pos.mint}:${pos.openedAt}`;
+    if (this.daily().notified[key]) return;
+    this.log.info(`Not copying a sell of ${pos.mint}: ${what}, but ${why}`);
+    const s = this.settings();
+    const ownExit = s.stopLossPct > 0 || s.takeProfitPct > 0 || s.trailingStopPct > 0 || (s.ladderPct > 0 && !pos.ladderDone) || Number(s.timeStopMin ?? 0) > 0 || Number(s.crashExitPct ?? 0) > 0;
+    await this.notifyOnce(
+      key,
+      [
+        `ℹ️ Not copied: ${esc(what)} (${tokenName(pos)}) · ${modeLabel(mode)}`,
+        `Your rule: ${esc(why)}.`,
+        ownExit ? 'The bot keeps the coin and sells it with your own exits (stop-loss, take-profit, ladder, trailing stop, time stop).' : '⚠️ None of your own exits is on, so the coin stays open until you sell it (Settings → Selling).',
+        "I won't repeat this for this coin today.",
+      ].join('\n'),
+    );
   }
 
   /**
@@ -1151,8 +1324,12 @@ export class CopyTrader extends EventEmitter {
     for (const mode of MODES) {
       for (const pos of this.positionsList(mode)) {
         held++;
-        const d = exitDecision(pos, pos.lastValueSol ?? null, s, { trailArm: TRAIL_ARM });
+        const d = exitDecision(pos, pos.lastValueSol ?? null, s, { trailArm: TRAIL_ARM, now: this.now() });
         if (d) due.push({ mode, mint: pos.mint, symbol: pos.symbol ?? null, kind: d.kind, change: d.change });
+        // v4.9.8: a copied sell that waited (copysellwait) and is now due also runs at once.
+        else if (pos.pendingCopySell && this.now() - pos.openedAt >= this.copySellWaitMs()) {
+          due.push({ mode, mint: pos.mint, symbol: pos.symbol ?? null, kind: 'waiting copied sell', change: pos.lastValueSol != null && pos.costSol > 0 ? pos.lastValueSol / pos.costSol - 1 : null });
+        }
       }
     }
     return { held, due, wallets: Object.keys(this.state.wallets ?? {}).length };
@@ -1494,12 +1671,14 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
 
   async checkExits() {
     const s = this.settings();
-    if ((!s.stopLossPct && !s.takeProfitPct && !s.trailingStopPct && !s.ladderPct && !Number(s.crashExitPct)) || this.checkingExits) return;
+    const exitsOn = !(!s.stopLossPct && !s.takeProfitPct && !s.trailingStopPct && !s.ladderPct && !Number(s.crashExitPct) && !(Number(s.timeStopMin ?? 0) > 0));
+    const waiting = MODES.some((m) => this.positionsList(m).some((p) => p.pendingCopySell)); // v4.9.8 copysellwait
+    if ((!exitsOn && !waiting) || this.checkingExits) return;
     if (this.emergencyStop()) return; // 4e: no automatic exit during an emergency stop
     this.checkingExits = true;
     this.lastExitCheckAt = this.now();
     try {
-      for (const mode of MODES) {
+      for (const mode of exitsOn ? MODES : []) {
         for (const pos of this.positionsList(mode)) {
           if (this.inFlight.has(`${mode}:${pos.mint}`) || this.sellBackoff(pos)) continue;
           const prevValue = pos.lastValueSol ?? null; // v4.9.0: the value at the previous check, for the crash exit
@@ -1514,7 +1693,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
             continue;
           }
           // The rule (shared with the emergency stop's resume summary): emergency.js exitDecision.
-          const d = exitDecision(pos, value, s, { trailArm: TRAIL_ARM });
+          const d = exitDecision(pos, value, s, { trailArm: TRAIL_ARM, now: this.now() });
           if (!d) continue;
           const { change, fromPeak } = d;
           if (d.kind === 'stop-loss') {
@@ -1522,8 +1701,9 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
           } else if (d.kind === 'take-profit') {
             await this.sellPosition(mode, pos.mint, 1, `take-profit hit (${pct(change)})`, { auto: true, kind: 'take-profit' });
           } else if (d.kind === 'ladder') {
-            // Take-profit ladder: lock in half the win once, let the rest ride.
-            const r = await this.sellPosition(mode, pos.mint, 0.5, `take-profit ladder: sold half at ${pct(change)}`, { auto: true, kind: 'ladder' });
+            // Take-profit ladder: lock in part of the win once (half, or the laddersize %), let the rest ride.
+            const share = d.fraction === 0.5 ? 'half' : `${Math.round(d.fraction * 100)}%`;
+            const r = await this.sellPosition(mode, pos.mint, d.fraction, `take-profit ladder: sold ${share} at ${pct(change)}`, { auto: true, kind: 'ladder' });
             const left = this.book(mode)[pos.mint];
             if (r && left) {
               left.ladderDone = true;
@@ -1531,9 +1711,15 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
             }
           } else if (d.kind === 'trailing') {
             await this.sellPosition(mode, pos.mint, 1, `trailing stop: fell ${pct(fromPeak)} from its peak (${pct(pos.peakSol / pos.costSol - 1)}); now ${pct(change)}`, { auto: true, kind: 'trailing' });
+          } else if (d.kind === 'time-stop') {
+            // v4.9.8 time stop: a coin that went nowhere in timeStopMin minutes.
+            const need = Number(s.timeStopPct ?? 0);
+            const goal = need > 0 ? `not up ${need}%` : need === 0 ? 'not in profit' : `down more than ${-need}%`;
+            await this.sellPosition(mode, pos.mint, 1, `time stop: ${Number(s.timeStopMin)} min and ${goal} (now ${pct(change)})`, { auto: true, kind: 'time-stop' });
           }
         }
       }
+      if (waiting) await this.runPendingCopySells();
     } finally {
       this.checkingExits = false;
     }
@@ -1629,6 +1815,10 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
         for (const pos of this.positionsList(mode)) {
           if (this.now() - pos.openedAt < 90_000 || !this.state.wallets[pos.source]) continue;
           if (this.inFlight.has(`${mode}:${pos.mint}`) || this.sellBackoff(pos)) continue;
+          // v4.9.8: with copysells 0 a missed sell isn't copied either; once seen, the coin isn't read again.
+          const ignoreAll = this.sellRuleIgnores(1);
+          if (ignoreAll && pos.trader?.missed) continue;
+          if (pos.pendingCopySell?.fraction >= 1) continue; // v4.9.8: already waiting to sell everything
           let bal;
           try {
             bal = await this.rpc.getTokenBalance(pos.source, pos.mint);
@@ -1636,6 +1826,18 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
             continue;
           }
           if (bal.amount === 0n) {
+            // The trader's whole bag is gone: like their last sell, copied unless copysells is 0.
+            if (ignoreAll) {
+              if (pos.trader) {
+                pos.trader.out = true;
+                pos.trader.missed = true; // their price isn't known (vs view: "the bot missed their sell")
+              }
+              this.store.save();
+              await this.noteIgnoredSell(mode, pos, `${this.walletName(pos.source)} no longer holds it (sold while the bot wasn't looking)`, ignoreAll);
+              continue;
+            }
+            // v4.9.8 copysellwait: a coin younger than the wait keeps it, like a copied sell.
+            if (await this.deferCopySell(mode, pos, pos.source, null, null)) continue;
             await this.sellPosition(mode, pos.mint, 1, `${this.walletName(pos.source)} no longer holds it (sold while the bot wasn't looking)`, { auto: true, kind: 'missed-sell' });
           }
         }
@@ -1758,7 +1960,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
 
   /** The group a skip is counted in for the evening summary. */
   static skipGroup(reason) {
-    return /rug shield/.test(reason ?? '') ? 'rug shield' : /first-entry rule/.test(reason ?? '') ? 'first-entry rule' : /^📈 already up/.test(reason ?? '') ? 'already up' : /scam filter/.test(reason ?? '') ? 'scam filter' : /higher than what they paid/.test(reason ?? '') ? 'price ran away' : 'other';
+    return /rug shield/.test(reason ?? '') ? 'rug shield' : /first-entry rule/.test(reason ?? '') ? 'first-entry rule' : /^📈 already up/.test(reason ?? '') ? 'already up' : /scam filter/.test(reason ?? '') ? 'scam filter' : /higher than what they paid/.test(reason ?? '') ? 'price ran away' : /below what they paid/.test(reason ?? '') ? 'price falling' : /^coin type:/.test(reason ?? '') ? 'coin type' : /^market cap:/.test(reason ?? '') ? 'market cap' : /^price spike:/.test(reason ?? '') ? 'price spike' : 'other';
   }
 
   /**
@@ -1849,6 +2051,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
           t.buyAmount = (BigInt(t.buyAmount) + ev.amount).toString();
         }
         t.out = false;
+        delete t.missed; // v4.9.8: they hold it again
       }
       for (const trip of this.state.trips?.[mode] ?? []) if (trip.track && trip.mint === ev.mint && trip.source === owner) trip.track = false;
     }
@@ -1896,7 +2099,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
     if (!trip.trader.out || trip.kind === 'copied') return;
     const v = tripView(trip, this.walletName(owner));
     if (v.traderPct == null) return;
-    const ours = trip.kind === 'you' ? 'You sold it yourself earlier' : `The bot sold earlier (${v.tag === 'STOP' ? 'stop-loss' : v.tag === 'TRAIL' ? 'trailing stop' : v.tag === 'TP' ? 'take-profit' : 'automatic exit'})`;
+    const ours = trip.kind === 'you' ? 'You sold it yourself earlier' : `The bot sold earlier (${v.tag === 'STOP' ? 'stop-loss' : v.tag === 'TRAIL' ? 'trailing stop' : v.tag === 'TP' ? 'take-profit' : v.tag === 'TIME' ? 'time stop' : 'automatic exit'})`;
     await this.notify(
       [
         `🆚 <b>${tokenName(trip)}</b> · ${modeLabel(mode)}`,

@@ -60,7 +60,7 @@ export function teamStatus(bot, now = Date.now()) {
     lastAt: last((t.state.skips ?? []).filter((k) => k.mode === mode)),
   });
 
-  const exits = [s.stopLossPct ? `stop-loss ${s.stopLossPct}%` : null, s.takeProfitPct ? `take-profit ${s.takeProfitPct}%` : null, s.trailingStopPct ? `trailing stop ${s.trailingStopPct}%` : null].filter(Boolean);
+  const exits = [s.stopLossPct ? `stop-loss ${s.stopLossPct}%` : null, s.takeProfitPct ? `take-profit ${s.takeProfitPct}%` : null, s.trailingStopPct ? `trailing stop ${s.trailingStopPct}%` : null, Number(s.timeStopMin ?? 0) > 0 ? `time stop ${s.timeStopMin} min` : null].filter(Boolean);
   team.push({
     id: 'exits',
     emoji: '📉',
@@ -78,7 +78,7 @@ export function teamStatus(bot, now = Date.now()) {
     name: 'Missed-sell checker',
     job: "Every 3 min: did a trader sell something while I wasn't looking?",
     status: recon && now - recon > 10 * MIN ? 'warn' : 'ok',
-    detail: recon ? `Last check ${ago(now - recon)}` : 'Waiting for its first check',
+    detail: `${recon ? `Last check ${ago(now - recon)}` : 'Waiting for its first check'}${Number(s.copySells ?? 1) === 0 ? " · trader sells aren't copied (copysells 0)" : ''}`,
     lastAt: recon,
   });
 

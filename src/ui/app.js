@@ -848,7 +848,7 @@ function vsView() {
     ? `On ${s.coins} finished coin${s.coins === 1 ? '' : 's'}: you ${fmt.signed(s.botSol)} SOL. With exactly the traders' own results: ${fmt.signed(s.traderSol)} SOL. So ${s.mostly}.`
     : `Waiting for the traders to sell ${s.waiting === 1 ? 'the coin' : 'the coins'} the bot already finished; their result shows up here when they do.`;
   const tagCls = (t) => (t === 'STOP' ? 'neg' : t === 'TP' || t === 'TRAIL' ? 'pos' : '');
-  const tagTip = { COPIED: 'The trader sold, and the bot followed', STOP: 'Your stop-loss sold it', TP: 'Your take-profit sold it', TRAIL: 'Your trailing stop sold it', MISSED: 'The bot caught a sell it had missed', YOU: 'You sold it yourself' };
+  const tagTip = { COPIED: 'The trader sold, and the bot followed', STOP: 'Your stop-loss sold it', TP: 'Your take-profit sold it', TRAIL: 'Your trailing stop sold it', TIME: 'Your time stop sold it', MISSED: 'The bot caught a sell it had missed', YOU: 'You sold it yourself' };
   return h(
     'div',
     { class: 'card', style: 'margin:0 0 14px' },
@@ -1096,7 +1096,7 @@ function viewWallets() {
 const SETTING_GROUPS = [
   ['buy', '🟢 Buying', 'How much the bot spends when it copies.'],
   ['protect', '🛡 Protection', 'Stops the most common ways copy-bots lose money.'],
-  ['sell', '🔴 Selling', 'The bot always copies the trader\'s sells. These are extra exits.'],
+  ['sell', '🔴 Selling', 'The bot copies the trader\'s sells (unless you turn that off below). These are extra exits.'],
   ['rug', '🧯 Rug shield', "Checks the trader's own buy before copying it, limits what one trader can hold, and stops copying a trader at its first rug."],
 ];
 
@@ -1767,6 +1767,7 @@ function exitTag(reason = '') {
   if (/stop-loss/.test(reason)) return ['STOP', 'neg'];
   if (/take-profit/.test(reason)) return ['TP ✓', 'pos'];
   if (/trailing/.test(reason)) return ['TRAIL', 'pos'];
+  if (/^time stop/.test(reason)) return ['TIME', ''];
   if (/no longer holds/.test(reason)) return ['MISSED', ''];
   if (/^you /.test(reason)) return ['YOU', ''];
   return ['COPIED', ''];
@@ -1915,7 +1916,7 @@ function renderSideExtras() {
   if (!done) return fill($('#side-agents'));
   const st = S.stats[S.mode];
   const team = S.team ?? [];
-  const PROTECT = ['safety', 'chase', 'sl', 'tp', 'trail', 'maxloss', 'ladder', 'autopause', 'maxcoin', 'rugshield', 'wash', 'tradermax', 'crash', 'rugpause', 'awake'];
+  const PROTECT = ['safety', 'chase', 'dip', 'onlypump', 'maxmcap', 'maxrise5', 'sl', 'tp', 'trail', 'timestop', 'maxloss', 'ladder', 'autopause', 'maxcoin', 'rugshield', 'wash', 'tradermax', 'crash', 'rugpause', 'awake'];
   const protections = PROTECT.filter((n) => Number(settingVal(n)) > 0).length;
   const set = (id, text, cls = '') => {
     const el = $(`#${id}`);
@@ -1964,7 +1965,7 @@ function showBoot() {
   try {
     sessionStorage.setItem('alexbot.booted', '1');
   } catch {}
-  const exits = ['sl', 'tp', 'trail', 'ladder'].some((n) => Number(settingVal(n)) > 0);
+  const exits = ['sl', 'tp', 'trail', 'ladder', 'timestop'].some((n) => Number(settingVal(n)) > 0);
   const checks = [
     [S.feed, S.feed ? `live feed · ${S.wallets.length} wallet${S.wallets.length === 1 ? '' : 's'}` : 'live feed · connecting…'],
     [!!S.telegram?.username, S.telegram?.username ? `phone app · @${S.telegram.username}` : 'phone app'],

@@ -164,6 +164,11 @@ export class Rpc {
     return typeof a === 'string' && /^\d{1,40}$/.test(a) ? BigInt(a) : null;
   }
 
+  /** v4.9.8: the newest few successful transactions of an address up to `blockTime` (seconds). Helius only. */
+  async getTransactionsBefore(address, blockTime, { limit = 3, timeoutMs = 1000 } = {}) {
+    return this.call('getTransactionsForAddress', [address, { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, sortOrder: 'desc', limit, filters: { status: 'succeeded', blockTime: { lte: blockTime } } }], { timeoutMs });
+  }
+
   async getSignaturesForAddress(address, limit = 20) {
     return (await this.call('getSignaturesForAddress', [address, { limit, commitment: 'confirmed' }])) ?? [];
   }
