@@ -25,6 +25,7 @@ import { TraderIntel } from './ti/service.js';
 import { weeklyText, alertsText } from './ui/ti-view.js';
 import { SOL_MINT } from './parse.js';
 import { RugCheck } from './rugcheck.js';
+import { keepWarm } from './net.js';
 
 /** R1.3: the bot stopped without changing anything (see Store.enterSafeStop). */
 export class SafeStopError extends Error {
@@ -180,8 +181,8 @@ async function startLocked(config, { log, locks, rugcheck = null }) {
     watch = map;
     stream.setAddresses([...map.keys()]);
   });
-  stream.on('logs', ({ signature, address, receivedAt }) => {
-    trader.onSignature(signature, watch.get(address), receivedAt).catch((e) => log.error(`trade handling: ${e.stack || e.message}`));
+  stream.on('logs', ({ signature, address, receivedAt, hint }) => {
+    trader.onSignature(signature, watch.get(address), receivedAt, hint).catch((e) => log.error(`trade handling: ${e.stack || e.message}`));
   });
   stream.on('transaction', ({ signature, tx, receivedAt }) => {
     trader.onTransaction(tx, signature, receivedAt).catch((e) => log.error(`trade handling: ${e.stack || e.message}`));
@@ -292,6 +293,9 @@ async function startLocked(config, { log, locks, rugcheck = null }) {
   if (!config.telegramOwnerId) log.warn('TELEGRAM_OWNER_ID is not set: the startup notice waits in the outbox until it is.');
 
   stream.setAddresses([...watch.keys()]);
+  // v4.10.0 copy speed: connections to the services a copy needs stay open. Only in the real app (it is the
+  // one that brings RugCheck), and only with a real (https) RPC.
+  const stopWarm = rugcheck && /^https:/i.test(config.rpcUrl) ? keepWarm([config.rpcUrl, config.jupiterBaseUrl, rugcheck.baseUrl]) : () => {};
   stream.start();
   trader.start();
   ti.start();
@@ -336,6 +340,7 @@ async function startLocked(config, { log, locks, rugcheck = null }) {
     diagnostics?.stop();
     watchdog.stop();
     stream.stop();
+    stopWarm();
     trader.stop();
     ti.stop();
     tg.stop();

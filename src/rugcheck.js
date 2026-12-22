@@ -20,10 +20,11 @@ export class RugCheck {
   }
 
   /** The report summary for a coin, or null (never throws). */
-  async summary(mint) {
+  async summary(mint, { again = false } = {}) {
     if (typeof mint !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(mint)) return null;
     const hit = this.cache.get(mint);
-    if (hit && this.now() - hit.at < CACHE_MS) return hit.value;
+    // `again` (v4.10.0): a missing answer that was asked very early isn't kept, it is asked once more.
+    if (hit && this.now() - hit.at < CACHE_MS && !(again && hit.value == null)) return hit.value;
     this.stats.asked++;
     let value = null;
     try {

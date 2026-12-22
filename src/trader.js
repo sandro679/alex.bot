@@ -32,6 +32,8 @@ export const MAX_COPY_AGE_MS = 120_000;
 export const SLEEP_GAP_MS = 3 * 60_000;
 /** v4.9.5 first-entry rule: how many coins a wallet's "seen" and "bought" lists keep (wallet6: ~150 coins in 2 months). */
 export const FE_KEEP = 2000;
+/** v4.10.0: a price asked from the feed's hint and older than this when it is needed is asked again. */
+export const EARLY_QUOTE_MAX_MS = 1500;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** A coin's name as plain text (no HTML), for reasons that are escaped later. */
 /** v4.9.5: why a wallet is paused, in words (its pausedWhy; none = too many losses in a row). */
@@ -120,6 +122,7 @@ export class CopyTrader extends EventEmitter {
     this.counters = { txSeen: 0, tradesSeen: 0 };
     this.walletActivity = {};
     this.inFlight = new Map(); // "mode:mint" -> running trade
+    this.early = new Map(); // v4.10.0: "signature:owner" -> answers asked when the feed named the coin (askEarly)
     this.reservedBuys = new Map(); // "mode:mint" -> SOL reserved by a buy still running (daily limit)
     this.reservedOwner = new Map(); // "mode:mint" -> the trader whose buy that is (v4.9.0 exposure per trader)
     this.rugcheck = rugcheck; // v4.9.0: optional outside opinion (src/rugcheck.js); null = not asked
@@ -494,9 +497,20 @@ export class CopyTrader extends EventEmitter {
   }
 
   /** From 'logs' mode: we only know the signature, so fetch the transaction first. */
-  async onSignature(signature, owner, receivedAt = this.now()) {
+  async onSignature(signature, owner, receivedAt = this.now(), hint = null) {
     if (!owner || !this.state.wallets[owner]) return;
     if (this.markSeen(signature, owner)) return;
+    const key = `${signature}:${owner}`;
+    const early = hint ? this.askEarly(owner, hint) : null; // v4.10.0: at the same time as the read below
+    if (early) this.early.set(key, early);
+    try {
+      await this.readAndCopy(signature, owner, receivedAt);
+    } finally {
+      this.early.delete(key);
+    }
+  }
+
+  async readAndCopy(signature, owner, receivedAt) {
     const askedAt = Date.now();
     const tx = await this.rpc.waitForTransaction(signature);
     if (!tx) {
@@ -510,6 +524,62 @@ export class CopyTrader extends EventEmitter {
       return;
     }
     await this.processTx(tx, signature, [owner], receivedAt);
+  }
+
+  /**
+   * v4.10.0 copy speed: the feed already named the coin (src/hint.js), so everything a copy asks other
+   * services is asked now, while the transaction is still being read. It decides nothing: doBuy() makes the
+   * same checks on the confirmed transaction and only takes the good answers from here. A refusal or a
+   * missing answer from this early doesn't count (a coin seconds old may not be readable yet): doBuy() asks
+   * again. The checks below just avoid asking for a buy that would be refused anyway. Practice only: a live order is made for a wallet.
+   */
+  askEarly(owner, hint) {
+    try {
+      const mode = this.mode;
+      const w = this.state.wallets[owner];
+      if (mode !== 'practice' || hint?.side !== 'buy' || this.emergencyStop() || this.state.paused || w?.paused || this.blockedReason || this.saveBlockReason()) return null;
+      const { mint } = hint;
+      const s = this.settings();
+      const book = this.book(mode);
+      if (book[mint] || this.inFlight.has(`${mode}:${mint}`) || w?.feSeen?.includes(mint) || this.alreadyUp(mode, mint)) return null;
+      if (Object.keys(book).length >= s.maxOpenPositions || coinTypeBlock(mint, s)) return null;
+      const paidSol = Number(hint.sol) / LAMPORTS_PER_SOL;
+      const price = paidSol / Number(hint.tokens);
+      if (paidSol < s.minTraderBuySol) return null;
+      if (launchpadOf(mint) && marketCapBlock(marketCapSol(price, LAUNCHPAD_SUPPLY_RAW), s)) return null;
+      const daily = this.daily();
+      const buySol = Math.min(this.buySizeFor(mode, owner).sol, this.hardLimits.maxBuySol, this.hardLimits.maxCoinSol);
+      if (s.dailyLossLimitSol > 0 && -daily.pnl[mode] >= s.dailyLossLimitSol) return null;
+      if (daily.spent[mode] + buySol > Math.min(s.dailyLimitSol, this.hardLimits.maxDailySol)) return null;
+      const lamports = BigInt(Math.round(buySol * LAMPORTS_PER_SOL));
+      const estTokens = BigInt(Math.floor((buySol / price) * 1.25)); // as in doBuy
+      const safety = Number(s.safetyChecks ?? 1) !== 0;
+      const rug = Number(s.rugGuard ?? 1) !== 0 && Number(s.rugcheck ?? 0) !== 0 && this.rugcheck;
+      const early = {
+        mint,
+        lamports,
+        estTokens,
+        askedAt: this.now(),
+        order: this.jupiter.order({ inputMint: SOL_MINT, outputMint: mint, amount: lamports }),
+        info: this.rpc.getTokenInfo(mint).catch(() => null),
+        risk: safety ? this.tokenRisk(mint) : null,
+        sellBack: safety && estTokens > 0n ? this.sellBackQuote(mint, estTokens) : null,
+        rugCheck: rug ? this.rugcheck.summary(mint).catch(() => null) : null,
+      };
+      for (const p of [early.order, early.risk, early.sellBack]) p?.catch(() => {}); // they may never be used
+      return early;
+    } catch (e) {
+      this.log.warn(`Could not ask early: ${e.message}`);
+      return null;
+    }
+  }
+
+  /** The early answers for this buy, once; null unless they are for the same coin and the same amount. */
+  takeEarly(mode, owner, signature, mint, lamports) {
+    const key = `${signature}:${owner}`;
+    const e = this.early.get(key);
+    this.early.delete(key);
+    return e && mode === 'practice' && e.mint === mint && e.lamports === lamports ? e : null;
   }
 
   /** From 'transaction' mode: the full transaction arrived with the notification. */
@@ -729,7 +799,8 @@ export class CopyTrader extends EventEmitter {
     if (liveLocked(mode)) return this.refuseLive('buy', ev.mint); // R1.3 live lock: before any side effect
     const who = esc(this.walletName(owner));
     const lamports = BigInt(Math.round(s.buySol * LAMPORTS_PER_SOL));
-    const infoPromise = this.rpc.getTokenInfo(ev.mint).catch(() => null);
+    const early = this.takeEarly(mode, owner, signature, ev.mint, lamports); // v4.10.0: asked when the feed named the coin
+    const infoPromise = early ? early.info.then((i) => i ?? this.rpc.getTokenInfo(ev.mint, { again: true })).catch(() => null) : this.rpc.getTokenInfo(ev.mint).catch(() => null);
     const safety = Number(s.safetyChecks ?? 1) !== 0;
 
     // Everything that can run at the same time does: the price/order, the token's permissions,
@@ -738,12 +809,12 @@ export class CopyTrader extends EventEmitter {
     // v4.9.7: 25% more than their price gives, so the early sell-back quote also covers a copy up to 20% cheaper
     // than the trader paid. Before, any copy cheaper than them (47 of 131 practice buys) waited for a second
     // quote; now only one more than 20% cheaper does (5 of 131). More tokens only make the check stricter.
-    const estTokens = traderPrice ? BigInt(Math.floor((s.buySol / traderPrice) * 1.25)) : 0n;
-    const riskP = safety ? this.tokenRisk(ev.mint) : Promise.resolve(null);
+    const estTokens = early?.sellBack ? early.estTokens : traderPrice ? BigInt(Math.floor((s.buySol / traderPrice) * 1.25)) : 0n;
+    const riskP = safety ? (early?.risk ? early.risk.then((r) => (r.verdict === 'passed' ? r : this.tokenRisk(ev.mint)), () => this.tokenRisk(ev.mint)) : this.tokenRisk(ev.mint)) : Promise.resolve(null);
     // v4.9.0 rug shield: RugCheck is asked at once (in parallel); its answer is waited for below, at most ~2.5 s.
     const rugOn = Number(s.rugGuard ?? 1) !== 0;
-    const rugCheckP = rugOn && Number(s.rugcheck ?? 0) !== 0 && this.rugcheck ? this.rugcheck.summary(ev.mint).catch(() => null) : null;
-    let sellBackP = safety && estTokens > 0n ? this.sellBackQuote(ev.mint, estTokens) : null;
+    const rugCheckP = rugOn && Number(s.rugcheck ?? 0) !== 0 && this.rugcheck ? (early?.rugCheck ? early.rugCheck.then((r) => r ?? this.rugcheck.summary(ev.mint, { again: true })) : this.rugcheck.summary(ev.mint)).catch(() => null) : null;
+    let sellBackP = safety && early?.sellBack ? early.sellBack.then((b) => (b?.ok ? b : this.sellBackQuote(ev.mint, estTokens))) : safety && estTokens > 0n ? this.sellBackQuote(ev.mint, estTokens) : null;
     sellBackP?.catch(() => {}); // it may never be awaited (an early skip): never an unhandled rejection
 
     // v4.9.8 maxmcap: the supply of a coin from another launchpad, read in parallel (only when the rule is on).
@@ -759,9 +830,11 @@ export class CopyTrader extends EventEmitter {
         amount: lamports,
         ...(mode === 'live' ? { taker: this.keypair.address, slippageBps: s.slippageBps || undefined } : {}),
       });
+    // v4.10.0: the price asked when the feed named the coin, unless it failed or is too old by now.
+    const earlyOrder = early ? await early.order.catch(() => null) : null;
     try {
       try {
-        order = await getOrder();
+        order = earlyOrder?.outAmount != null && this.now() - early.askedAt <= EARLY_QUOTE_MAX_MS ? earlyOrder : await getOrder();
       } catch (e) {
         // Jupiter busy (429/5xx) or a network blip: one quick retry, still well within the trader's window.
         if (!e.retryable) throw e;
@@ -884,7 +957,7 @@ export class CopyTrader extends EventEmitter {
     this.daily().spent[mode] += costSol;
     this.state.stats[mode].buys++;
     this.walletScore(mode, owner).buys++;
-    this.pushHistory({ mode, side: 'buy', mint: ev.mint, symbol: pos.symbol, sol: costSol, source: owner, sig: result.signature, traderSig: signature, lagSec: Math.round(lagSec * 10) / 10, priceSec: Number.isFinite(receivedAt) ? Math.round(Math.max(0, pricedAt - receivedAt) / 100) / 10 : null, decideSec: Number.isFinite(receivedAt) ? Math.round(Math.max(0, decidedAt - receivedAt) / 100) / 10 : null, gapPct: pos.entryGapPct, ...(ev.rise5 !== undefined ? { rise5: ev.rise5 } : {}), safety: safetyRecord });
+    this.pushHistory({ mode, side: 'buy', mint: ev.mint, symbol: pos.symbol, sol: costSol, source: owner, sig: result.signature, traderSig: signature, lagSec: Math.round(lagSec * 10) / 10, priceSec: Number.isFinite(receivedAt) ? Math.round(Math.max(0, pricedAt - receivedAt) / 100) / 10 : null, decideSec: Number.isFinite(receivedAt) ? Math.round(Math.max(0, decidedAt - receivedAt) / 100) / 10 : null, decideMs: Number.isFinite(receivedAt) ? Math.max(0, decidedAt - receivedAt) : null, early: !!early, gapPct: pos.entryGapPct, ...(ev.rise5 !== undefined ? { rise5: ev.rise5 } : {}), safety: safetyRecord });
     this.store.save();
     if (mode === 'live') this.refreshBalance().catch(() => {});
     if (!info) {

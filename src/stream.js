@@ -7,6 +7,7 @@
 //    full transaction straight away, a few hundred ms faster.
 
 import { EventEmitter } from 'node:events';
+import { tradeHint } from './hint.js';
 
 const TX_KEY = '__tx__';
 
@@ -186,7 +187,12 @@ export class WalletStream extends EventEmitter {
       const value = msg.params?.result?.value;
       if (!address || !value?.signature || value.err) return; // failed transactions are ignored
       this.lastEventAt = Date.now();
-      this.emit('logs', { signature: value.signature, address, receivedAt: Date.now() });
+      const receivedAt = Date.now();
+      let hint = null; // v4.10.0: the coin, when the feed's log lines already name it
+      try {
+        hint = tradeHint(value.logs);
+      } catch {}
+      this.emit('logs', { signature: value.signature, address, receivedAt, ...(hint ? { hint } : {}) });
     } else if (msg.method === 'transactionNotification') {
       const r = msg.params?.result;
       if (!r) return;

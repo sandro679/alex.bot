@@ -23,6 +23,7 @@ export class Rpc {
   async call(method, params = [], { timeoutMs = 10_000 } = {}) {
     const res = await netFetch('the Solana RPC (Helius)', this.url, {
       method: 'POST',
+      readOnly: true, // v4.10.0: this client only reads, so it may use the connection that is kept open
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: ++this.id, method, params }),
       signal: AbortSignal.timeout(timeoutMs),
@@ -56,24 +57,47 @@ export class Rpc {
   // The feed tells us about a trade as soon as it's "processed"; it becomes readable once
   // "confirmed" (usually under a second later), so we poll quickly until then.
   // v4.9.7: read at once (a trade usually shows up ~2 s after its block, often already readable), then every 100 ms.
-  async waitForTransaction(signature, { firstDelayMs = 0, intervalMs = 100, timeoutMs = 8000 } = {}) {
+  // v4.10.0: the next read starts 100 ms after the last one started, not 100 ms after its answer (an answer
+  // takes ~100 ms, so the second try came ~100 ms later than needed). Only the first few overlap: a trade that
+  // isn't readable by then is read one at a time, as before.
+  async waitForTransaction(signature, { firstDelayMs = 0, intervalMs = 100, timeoutMs = 8000, overlapped = 5, maxRunning = 3 } = {}) {
     const started = Date.now();
     if (firstDelayMs > 0) await sleep(firstDelayMs);
-    while (Date.now() - started < timeoutMs) {
+    const running = new Set();
+    let tx = null;
+    let limited = false;
+    let found;
+    const first = new Promise((r) => (found = r));
+    const read = async () => {
       try {
-        const tx = await this.getTransaction(signature);
-        if (tx) return tx;
+        const got = await this.getTransaction(signature);
+        if (got && !tx) {
+          tx = got;
+          found();
+        }
       } catch (e) {
-        if (e.code === 429) await sleep(600);
+        if (tx) return; // a slower read of a trade we already have
+        if (e.code === 429) limited = true;
         else {
           this.lastReadError = e.message;
           this.lastReadErrorAt = Date.now();
           this.log.warn(`getTransaction ${signature.slice(0, 8)}…: ${e.message}`);
         }
       }
-      await sleep(intervalMs);
+    };
+    for (let n = 1; !tx && Date.now() - started < timeoutMs; n++) {
+      const run = read().finally(() => running.delete(run));
+      running.add(run);
+      if (n > overlapped) await Promise.race([first, run]);
+      if (!tx) await Promise.race([first, sleep(intervalMs)]);
+      while (!tx && running.size >= maxRunning) await Promise.race([first, ...running]);
+      if (!tx && limited) {
+        limited = false;
+        await Promise.race([first, sleep(600)]);
+      }
     }
-    return null;
+    if (!tx && running.size) await Promise.race([first, Promise.allSettled([...running])]);
+    return tx;
   }
 
   async getBalanceLamports(address) {
@@ -112,10 +136,10 @@ export class Rpc {
    * Token name/symbol via Helius DAS. Returns null if unavailable. Names don't change, so they're
    * remembered (misses are retried after 5 minutes), which saves Helius credits.
    */
-  async getTokenInfo(mint) {
+  async getTokenInfo(mint, { again = false } = {}) {
     this.tokenInfoCache ??= new Map();
     const hit = this.tokenInfoCache.get(mint);
-    if (hit && (hit.info || Date.now() - hit.at < 5 * 60_000)) return hit.info;
+    if (hit && (hit.info || (!again && Date.now() - hit.at < 5 * 60_000))) return hit.info;
     let info = null;
     try {
       const r = await this.call('getAsset', { id: mint }, { timeoutMs: 4000 });

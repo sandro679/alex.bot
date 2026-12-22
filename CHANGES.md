@@ -1,5 +1,36 @@
 # Alex Bot v4.9.9: changes since v4.7.0
 
+## v4.10.0 (22 Dec 2026): Copies about 3x faster
+
+Speed only. No trader, setting, limit or safety rule changed.
+
+**Measured on real pump.fun buys on the PC, practice only, old and new code running side by side** (trade seen → copy decided and recorded):
+
+| | Copies | Median | Fastest | Slowest 10% from |
+|---|---|---|---|---|
+| v4.9.9 | 10 | 654 ms | 625 ms | 805 ms |
+| v4.10.0, the feed names the coin | 11 | **208 ms** | 188 ms | 286 ms |
+| v4.10.0, it doesn't | 13 | **411 ms** | 217 ms | 436 ms |
+
+The feed named the coin for 79 of the bot's last 138 copied buys (57%).
+
+What changed:
+
+- **Connections stay open** (`src/warm.js`). Trades come minutes apart, so each copy opened new connections to Helius, Jupiter and
+  RugCheck: 200–300 ms each. One HTTP/2 connection per service now stays open with small pings, which use no Helius credits. Only
+  reads use it, a trade order never does, and `fetch()` takes over whenever it can't answer.
+- **The checks start at once** (`src/hint.js`). pump.fun writes each trade into the log lines the feed already sends. The price, the scam
+  filter, the sell-back quote and RugCheck are now asked while the trader's transaction is still being read. The copy is still decided on
+  the confirmed transaction with every check. An early refusal or a missing answer doesn't count: it is asked again. Practice mode only.
+- **The second read comes sooner**: reads of the trader's transaction start 100 ms apart, not 100 ms after the last answer.
+- Each copied buy records `decideMs` and `early`.
+
+What is left is the internet itself: about 90 ms for one question and answer between this PC and Helius, and the wait until the trade is
+confirmed. A delay of 1 ms is not possible from here. Earlier measurements (v4.9.7) also showed that most of the price jump happens
+inside the trader's own block, so faster copies don't promise better results.
+
+- Tests: `test/speed-v410.test.js` (SP1–SP17).
+
 ## v4.9.9 (22 Dec 2026): Two early buyers to copy
 
 The trading rules and settings are the same as in v4.9.8. New is a checked trader list and a small tool that adds it to a running bot:
