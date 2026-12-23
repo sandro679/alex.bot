@@ -111,6 +111,11 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 
 ---
 
+## New in v4.14.0: No pool coins
+
+The bot copies only coins that are still on their pump.fun or letsbonk launch curve. A coin that already trades in a pool is skipped, because the live
+stop-loss can't watch it. On by default; `/set nopool 0` (or Settings → Protection) copies those coins again.
+
 ## New in v4.13.0: Morning report
 
 `/set morning 9` (or Settings → Reports): every morning at 9:00 Telegram gets a short report of the 12 hours before it: coins won and lost, total SOL,
@@ -264,6 +269,7 @@ Details and every rule on its own: CHANGES.md. 0 turns any of these off.
 
 **v4.9.8, off until you turn them on in Settings** (the defaults do exactly what the bot did before):
 - **Only pump.fun and letsbonk coins** (`onlypump`): skips coins from other launchpads (the address must end in `pump` or `bonk`).
+- **Skip pool coins** (`nopool`, v4.14.0, on by default): skips a coin that already left its launch curve and trades in a pool, where the live stop-loss can't watch it.
 - **Max market cap** (`maxmcap`, SOL): skips a coin worth this much or more in total, at the price the trader paid.
 - **Price spike** (`maxrise5`, %): skips a coin that rose this much or more in the 5 minutes before the trader's buy. Needs Helius (one extra call per buy); if it can't be read, the coin is copied.
 - **Falling price** (`dip`): skips a copy when the price is already more than this % below what the trader paid (it is falling).

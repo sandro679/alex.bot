@@ -12,7 +12,7 @@ import { stopOf, exitDecision, newOfferId, RESUME_OFFER_MS, MANUAL_CONFIRM_MS } 
 import { judgeMint, judgeSellBack, describeChecks, VERDICT_LABEL, SAFE_CACHE_MS, BLOCKED_CACHE_MS, RETRY_WAIT_MS } from './scam-filter.js';
 import { LIVE_LOCK, liveLocked, liveSwitchRefusal, recordBlockedExit, blockedExitAlert, alertButton } from './wallet-identity.js';
 import { readTraderBuy, judgeTraderBuy, judgeRugCheck, exposureBlock, crashed, isRugLoss } from './rug-guard.js';
-import { LAUNCHPAD_SUPPLY_RAW, launchpadOf, coinTypeBlock, marketCapSol, marketCapBlock, usesCurve, poolTokensIn, rise5, riseBlock } from './entry-rules.js';
+import { LAUNCHPAD_SUPPLY_RAW, launchpadOf, coinTypeBlock, poolBlock, marketCapSol, marketCapBlock, usesCurve, poolTokensIn, rise5, riseBlock } from './entry-rules.js';
 import { curveAddress, readCurve, curveValueSol } from './curve-price.js';
 
 const LAMPORTS_PER_SOL = 1e9;
@@ -693,6 +693,9 @@ export class CopyTrader extends EventEmitter {
     // pump.fun or letsbonk coin's supply is known, so neither needs a read; another coin's is read in doBuy.
     const typeBlock = coinTypeBlock(ev.mint, s);
     if (typeBlock) return this.skipBuy(mode, owner, ev, signature, typeBlock, { kind: 'coin-type' });
+    // v4.14.0: a coin that already trades in a pool (off its launch curve).
+    const inPool = poolBlock(ev.traderRead, s);
+    if (inPool) return this.skipBuy(mode, owner, ev, signature, inPool, { kind: 'pool-coin' });
     if (launchpadOf(ev.mint)) {
       const paid = ev.sizeSol > 0 && ev.amount > 0n ? ev.sizeSol / Number(ev.amount) : null;
       const capBlock = marketCapBlock(marketCapSol(paid, LAUNCHPAD_SUPPLY_RAW), s);
@@ -2172,7 +2175,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
 
   /** The group a skip is counted in for the evening summary. */
   static skipGroup(reason) {
-    return /rug shield/.test(reason ?? '') ? 'rug shield' : /first-entry rule/.test(reason ?? '') ? 'first-entry rule' : /^📈 already up/.test(reason ?? '') ? 'already up' : /scam filter/.test(reason ?? '') ? 'scam filter' : /higher than what they paid/.test(reason ?? '') ? 'price ran away' : /below what they paid/.test(reason ?? '') ? 'price falling' : /^coin type:/.test(reason ?? '') ? 'coin type' : /^market cap:/.test(reason ?? '') ? 'market cap' : /^price spike:/.test(reason ?? '') ? 'price spike' : 'other';
+    return /rug shield/.test(reason ?? '') ? 'rug shield' : /first-entry rule/.test(reason ?? '') ? 'first-entry rule' : /^📈 already up/.test(reason ?? '') ? 'already up' : /scam filter/.test(reason ?? '') ? 'scam filter' : /higher than what they paid/.test(reason ?? '') ? 'price ran away' : /below what they paid/.test(reason ?? '') ? 'price falling' : /^coin type:/.test(reason ?? '') ? 'coin type' : /^pool coin:/.test(reason ?? '') ? 'pool coin' : /^market cap:/.test(reason ?? '') ? 'market cap' : /^price spike:/.test(reason ?? '') ? 'price spike' : 'other';
   }
 
   /**

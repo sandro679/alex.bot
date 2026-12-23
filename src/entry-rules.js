@@ -3,6 +3,7 @@
 //
 //   onlypump  copy only coins launched on pump.fun or letsbonk (their address ends in "pump" or "bonk")
 //   maxmcap   skip a coin whose market cap, at the price the trader paid, is this many SOL or more
+//   nopool    skip a coin that already left its launch curve and trades in a pool (v4.14.0, on by default)
 //   maxrise5  skip a coin whose price rose this % or more in the 5 minutes before the trader's buy
 
 import { accountKeys } from './parse.js';
@@ -34,6 +35,21 @@ export function marketCapBlock(cap, s) {
   const max = Number(s?.maxMcapSol ?? 0);
   if (!(max > 0) || cap == null || !(cap >= max)) return null;
   return `market cap: ${sol(cap)} SOL at the price they paid (your limit is ${max} SOL)`;
+}
+
+// ---------------------------------------------------------------- nopool (v4.14.0)
+
+/**
+ * nopool: why this coin isn't copied, or null. `read` is readTraderBuy's result plus pool.curve (usesCurve).
+ * The live stop-loss can't watch a coin in a pool. Asked for by the owner; in the replay of 17-23 Dec 2026
+ * it changed the result very little. When the trade doesn't show where it happened, the coin isn't copied
+ * either. undefined = no transaction at hand (null, an unreadable one, is refused by the rug shield).
+ */
+export function poolBlock(read, s) {
+  if (!(Number(s?.noPool ?? 0) > 0) || read == null) return null;
+  if (!read.pool) return "pool coin: their trade doesn't show whether it is still on its launch curve, and you copy only those (nopool 1)";
+  if (read.pool.curve) return null;
+  return 'pool coin: it already left its launch curve and trades in a pool, and you skip those (nopool 1)';
 }
 
 // ---------------------------------------------------------------- maxrise5

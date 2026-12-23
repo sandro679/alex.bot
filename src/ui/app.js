@@ -1964,7 +1964,7 @@ function renderSideExtras() {
   if (!done) return fill($('#side-agents'));
   const st = S.stats[S.mode];
   const team = S.team ?? [];
-  const PROTECT = ['safety', 'chase', 'dip', 'onlypump', 'maxmcap', 'maxrise5', 'sl', 'tp', 'trail', 'timestop', 'maxloss', 'ladder', 'autopause', 'maxcoin', 'rugshield', 'wash', 'tradermax', 'crash', 'rugpause', 'awake'];
+  const PROTECT = ['safety', 'chase', 'dip', 'onlypump', 'nopool', 'maxmcap', 'maxrise5', 'sl', 'tp', 'trail', 'timestop', 'maxloss', 'ladder', 'autopause', 'maxcoin', 'rugshield', 'wash', 'tradermax', 'crash', 'rugpause', 'awake'];
   const protections = PROTECT.filter((n) => Number(settingVal(n)) > 0).length;
   const set = (id, text, cls = '') => {
     const el = $(`#${id}`);

@@ -32,6 +32,8 @@ export const SETTINGS = {
   dip: { key: 'maxDipPct', label: 'Falling price: skip a copy if the price is already more than this % below what the trader paid (0 = off)', group: 'protect', short: 'Falling price: max % below their price', hint: 'A price already below what the trader paid usually means it is falling. In the replays these copies lost. 0 = off.', min: 0, max: 99 },
   // v4.9.8 entry rules (src/entry-rules.js), off by default.
   onlypump: { key: 'onlyPump', label: 'Coin type: copy only pump.fun and letsbonk coins (address ends in "pump" or "bonk") (1 = on, 0 = off)', group: 'protect', short: 'Only pump.fun and letsbonk coins', hint: 'Skips coins from other launchpads, such as Bags. In the replays those coins lost money and filled the slots. Off = copy every kind of coin.', min: 0, max: 1, int: true, toggle: true },
+  // v4.14.0 (on by default): pool coins.
+  nopool: { key: 'noPool', label: 'Pool coins: skip a coin that already left its launch curve and trades in a pool (1 = on, 0 = off)', group: 'protect', short: 'Skip pool coins', hint: 'Copies only coins still on their pump.fun or letsbonk launch curve. The live stop-loss cannot watch coins in a pool. In the replay this changed the profit very little. Off = copy pool coins too.', min: 0, max: 1, int: true, toggle: true },
   maxmcap: { key: 'maxMcapSol', label: "Market cap: skip a coin worth this many SOL or more in total, at the price the trader paid (0 = off)", group: 'protect', short: 'Max market cap (SOL)', hint: 'All tokens of the coin times the price the trader paid. In the replays, coins worth 300 SOL or more did worse. 0 = off.', min: 0, max: 1000000 },
   maxrise5: { key: 'maxRise5Pct', label: "Price spike: skip a coin that rose this % or more in the 5 minutes before the trader's buy (0 = off)", group: 'protect', short: 'Price spike: max % up in 5 min', hint: "In the replays, most coins that had just jumped 30% fell by half soon after. Read from the coin's own pool next to the other checks (one extra Helius call per buy); if it can't be read, the coin is copied. 0 = off.", min: 0, max: 100000 },
   safety: { key: 'safetyChecks', label: 'Scam filter: skip coins that can be frozen, printed or not sold back (1 = on, 0 = off)', group: 'protect', short: 'Scam filter', hint: 'Skip coins that can be frozen, printed, or not sold back.', min: 0, max: 1, int: true, toggle: true },
@@ -167,6 +169,7 @@ export function loadConfig({ env = process.env, envFile = path.join(ROOT, '.env'
       // v4.9.8: all off (or unchanged) by default.
       maxDipPct: num('MAX_DIP_PCT', 0),
       onlyPump: num('ONLY_PUMP', 0),
+      noPool: num('NO_POOL_COINS', 1), // v4.14.0
       maxMcapSol: num('MAX_MCAP_SOL', 0),
       maxRise5Pct: num('MAX_RISE5_PCT', 0),
       copySells: num('COPY_SELLS', 1),

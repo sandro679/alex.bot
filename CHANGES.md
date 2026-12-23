@@ -1,5 +1,25 @@
 # Alex Bot v4.9.9: changes since v4.7.0
 
+## v4.14.0 (24 Dec 2026): No pool coins
+
+**New setting `nopool`** (Settings → Protection, `NO_POOL_COINS` in .env, **on by default**): a coin that already left its pump.fun or letsbonk launch curve
+and trades in a pool is not copied. `/set nopool 0` copies those coins again.
+
+- Read from the trader's own transaction, before any price is asked, so a copy is not slower. If the trade doesn't show where it happened, it is skipped too.
+- Skips are counted as "pool coin" in the evening summary. Coins already held are sold as before.
+- Checked on the traders' real transactions of 90 past copies: right every time.
+
+Replay of 95 copied buys since 17 Dec (take-profit 40%, stop-loss 35%, instant sell): the 12 pool coins made −0.04 SOL together (5 won or broke even, 7 lost), so the total
+goes from +2.03 to +2.07 SOL. That is about even: the rule is here because the live stop-loss can't watch coins in a pool, not because it earns more.
+
+**Tested and not built: a rug filter from the coin's history before the buy.** 24 signals (developer's share and selling, same-block buyers, top holders, age,
+fall from the peak, buying and selling in the last 30 seconds, and more) on 80 copies. 23 of them did no better than luck or cut too many winners.
+One looked real: 250 or more trades in the 30 seconds before the buy. It would have skipped 6 copies, none a winner (−1.29 SOL), and on 71 coins the bot never
+copied it picked 7 (1 winner, −0.93 SOL). The bot can't count this fast enough: most transactions on a launch curve are not trades, and quick counts that
+include them cut 35 winners.
+
+- Tests: `test/v4140-pool-coins.test.js` (PC1–PC4).
+
 ## v4.13.0 (23 Dec 2026): Morning report
 
 **New setting `morning`** (Settings → Reports, `MORNING_REPORT_HOUR` in .env, off by default): the hour at which Telegram gets a short report of the

@@ -150,7 +150,8 @@ export async function createFakeWorld({ token = 'TOKEN', ownerId = 4242 } = {}) 
   const port = await listen(server);
   w.base = `127.0.0.1:${port}`;
   w.env = {
-    TELEGRAM_BOT_TOKEN: token,
+    NO_POOL_COINS: '0', // v4.14.0: this world's trades show no launch curve (the rule: v4140-pool-coins.test.js)
+      TELEGRAM_BOT_TOKEN: token,
     TELEGRAM_OWNER_ID: String(ownerId),
     TELEGRAM_API_BASE: `http://${w.base}/tg`,
     RPC_URL: `http://${w.base}/rpc`,
