@@ -1145,6 +1145,7 @@ const SETTING_GROUPS = [
   ['protect', '🛡 Protection', 'Stops the most common ways copy-bots lose money.'],
   ['sell', '🔴 Selling', 'The bot copies the trader\'s sells (unless you turn that off below). These are extra exits.'],
   ['rug', '🧯 Rug shield', "Checks the trader's own buy before copying it, limits what one trader can hold, and stops copying a trader at its first rug."],
+  ['report', '🌅 Reports', 'Short messages in Telegram. The evening summary is separate.'],
 ];
 
 function viewSettings() {

@@ -1,5 +1,27 @@
 # Alex Bot v4.9.9: changes since v4.7.0
 
+## v4.13.0 (23 Dec 2026): Morning report
+
+**New setting `morning`** (Settings → Reports, `MORNING_REPORT_HOUR` in .env, off by default): the hour at which Telegram gets a short report of the
+12 hours before it. With `/set morning 9` that is 21:00 to 9:00: coins won and lost, total SOL, the best and worst trader, and how many coins are open.
+
+- A coin sold in parts counts once. Sales by hand count too. Only the current mode is counted.
+- Sent once a day. If the PC was off or asleep at that hour, it goes out when the bot is back, less than 6 hours late; the report then runs until that moment.
+- The evening summary (`DAILY_SUMMARY_HOUR`) is unchanged. No trading rule, limit or trader changed.
+
+**Tested and not built: a live take-profit.** Replay of 90 copied buys since 17 Dec, 0.5 SOL each, with take-profit 40% and `copysellwait 0`:
+
+| Take-profit checked | Total SOL | 17–18 Dec | 19–21 Dec | 22–23 Dec |
+|---|---|---|---|---|
+| Every 20 s (as now) | +2.17 | +0.06 | +1.18 | +0.94 |
+| Live, launch-curve coins | +1.37 | −0.26 | +0.78 | +0.85 |
+| Live, launch-curve coins, and pool coins every 5 s | +1.45 | −0.07 | +0.69 | +0.83 |
+| Everything every 5 s | +1.78 | −0.02 | +0.89 | +0.91 |
+
+A live take-profit sells at the first touch of +40%. The 20-second check often finds the coin well above that.
+
+- Tests: `test/morning-report.test.js` (MR1–MR5).
+
 ## v4.12.0 (23 Dec 2026): Live stop-loss
 
 The bot checked the prices of open coins every 20 seconds, one coin after another. On 23 Dec KOLLECT fell from about −28% to −56% between two checks,

@@ -98,7 +98,7 @@ export function teamStatus(bot, now = Date.now()) {
     id: 'reporter',
     emoji: '🌙',
     name: 'Reporter',
-    job: 'Sends you a summary every evening',
+    job: 'Sends you a summary every evening (and in the morning, if you turn that on)',
     status: hour == null || hour < 0 ? 'off' : 'ok',
     detail: hour == null || hour < 0 ? 'Evening summary switched off' : `Next summary at ${String(hour).padStart(2, '0')}:00 (${t.timezone}) · or /today`,
     lastAt: null,

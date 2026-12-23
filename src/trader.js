@@ -180,6 +180,7 @@ export class CopyTrader extends EventEmitter {
     this.timers.push(setInterval(safe(this.reconcile, 'reconcile'), 3 * 60_000));
     this.timers.push(setInterval(safe(this.refreshWatchAccounts, 'watch accounts'), 30 * 60_000));
     this.timers.push(setInterval(safe(this.maybeSendSummary, 'daily summary'), 60_000));
+    this.timers.push(setInterval(safe(this.maybeSendMorning, 'morning report'), 60_000));
     this.lastClockAt = this.now();
     this.timers.push(setInterval(safe(this.watchClock, 'clock'), 30_000));
     this.timers.push(setTimeout(safe(this.reconcile, 'reconcile'), 20_000));
@@ -2107,6 +2108,66 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
     if (this.summaryHour == null || this.summaryHour < 0) return;
     if (this.localHour() !== this.summaryHour) return;
     await this.notifyOnce('summary', this.todayText());
+  }
+
+  /** v4.13.0: what the bot's copies made from `from` until now: coins sold, won and lost, and each trader's total. */
+  nightReport(from, mode = this.mode) {
+    const trades = this.state.history.filter((h) => h.mode === mode && h.t >= from && h.t <= this.now());
+    const coins = new Map(); // a coin sold in parts counts once
+    const traders = new Map();
+    for (const h of trades) {
+      if (h.side !== 'sell') continue;
+      const key = `${h.source}|${h.mint}`;
+      coins.set(key, (coins.get(key) ?? 0) + (h.pnlSol ?? 0));
+      const w = traders.get(h.source) ?? traders.set(h.source, { name: this.walletName(h.source), pnlSol: 0 }).get(h.source);
+      w.pnlSol += h.pnlSol ?? 0;
+    }
+    const pnl = [...coins.values()];
+    const ranked = [...traders.values()].sort((a, b) => b.pnlSol - a.pnlSol);
+    return {
+      mode,
+      from,
+      buys: trades.filter((h) => h.side === 'buy').length,
+      sold: pnl.length,
+      won: pnl.filter((x) => x > 0).length,
+      lost: pnl.filter((x) => x <= 0).length,
+      pnlSol: pnl.reduce((a, b) => a + b, 0),
+      open: this.positionsList(mode).length,
+      best: ranked[0] ?? null,
+      worst: ranked.length > 1 ? ranked.at(-1) : null,
+    };
+  }
+
+  nightText(from, mode = this.mode) {
+    const r = this.nightReport(from, mode);
+    const at = (ms) => new Intl.DateTimeFormat('en-GB', { timeZone: this.timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(ms));
+    const lines = [`<b>🌅 Morning report</b> · ${modeLabel(mode)}`, `From ${at(from)} to ${at(this.now())}`];
+    if (!r.buys && !r.sold) lines.push('A quiet night: nothing was copied or sold.');
+    else {
+      if (r.sold) {
+        lines.push(`Total: <b>${fmtSigned(r.pnlSol)} SOL</b>${this.solPriceUsd ? ` (≈ $${(r.pnlSol * this.solPriceUsd).toFixed(2)})` : ''}`);
+        lines.push(`Won ${r.won} · lost ${r.lost}`);
+        lines.push(`${r.worst ? 'Best trader' : 'Only trader'}: <b>${esc(r.best.name)}</b> (${fmtSigned(r.best.pnlSol)} SOL)`);
+        if (r.worst) lines.push(`Worst trader: <b>${esc(r.worst.name)}</b> (${fmtSigned(r.worst.pnlSol)} SOL)`);
+      } else lines.push('No coin was sold.');
+      lines.push(`Coins bought: ${r.buys}`);
+    }
+    lines.push(`Still open: ${r.open}`);
+    return lines.join('\n');
+  }
+
+  /**
+   * v4.13.0: the morning report, once a day at the "morning" hour. If the PC was off or asleep then, it goes out
+   * as soon as the bot is back, up to 6 hours late on the same day. It covers the 12 hours before the hour (and until now).
+   */
+  async maybeSendMorning() {
+    const hour = Number(this.settings().morningHour ?? 0);
+    if (!(hour >= 1 && hour <= 23)) return;
+    const late = this.localHour() - hour;
+    if (late < 0 || late > 5) return;
+    const min = Number(new Intl.DateTimeFormat('en-GB', { timeZone: this.timezone, minute: '2-digit' }).format(new Date(this.now())));
+    const due = Math.floor(this.now() / 60_000) * 60_000 - (late * 60 + min) * 60_000;
+    await this.notifyOnce('morning', this.nightText(due - 12 * 3_600_000));
   }
 
   /** The group a skip is counted in for the evening summary. */

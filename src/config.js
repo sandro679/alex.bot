@@ -53,6 +53,8 @@ export const SETTINGS = {
   livestop: { key: 'liveStop', label: 'Live stop-loss: watch every trade of an open pump.fun coin, so the stop-loss and the crash exit act at once, not at the next 20-second check (1 = on, 0 = off)', group: 'sell', short: 'Live stop-loss', hint: 'For coins still on their pump.fun launch curve, in practice mode. Coins in a pool, and the take-profit, keep the 20-second check. In the replay this lost less. Off = only the 20-second check.', min: 0, max: 1, int: true, toggle: true },
   timestop: { key: 'timeStopMin', label: 'Time stop: sell a coin after this many minutes if it is not up the time stop % (0 = off)', group: 'sell', short: 'Time stop: after N minutes', hint: 'Sells a coin that went nowhere: after this many minutes, if it is not up at least "Time stop: must be up %". 0 = off.', min: 0, max: 10080 },
   timestoppct: { key: 'timeStopPct', label: 'Time stop: the % a coin must be up by then, or it is sold (0 = sold unless in profit)', group: 'sell', short: 'Time stop: must be up %', hint: 'Used only when the time stop is on. 0 = sold unless it is in profit; 5 = sold unless it is up 5%; -20 = sold only if it is down more than 20%.', min: -99, max: 1000 },
+  // v4.13.0: the morning report (trader.js nightText).
+  morning: { key: 'morningHour', label: 'Morning report: the hour (1-23, local time) at which Telegram gets a short report of the 12 hours before it (0 = off)', group: 'report', short: 'Morning report at (hour)', hint: 'Wins, losses, total SOL and the best and worst trader of the last 12 hours. 9 = at 9:00, about 21:00 to 9:00. 0 = off.', min: 0, max: 23, int: true },
   // v4.9.0 Rug shield (src/rug-guard.js). Defaults: RUG_DEFAULTS, chosen from the replay of 149 logged trades.
   rugshield: { key: 'rugGuard', label: "Rug shield: check the trader's own buy before copying (wash trades, hidden bags) (1 = on, 0 = off)", group: 'rug', short: 'Rug shield checks', hint: "Reads the trader's own buy before copying it. Off = none of the buy checks below run.", min: 0, max: 1, int: true, toggle: true },
   wash: { key: 'washMaxPct', label: 'Wash-trade block: skip if other wallets sold more than this % of what the trader got, in the same transaction (0 = off)', group: 'rug', short: 'Block wash trades over %', hint: "A fake buy: another wallet sells the same coin to the trader inside the same transaction. Every buy of the wallet that rugged you looked like this; none of the other 138 logged trades did. 0 = off.", min: 0, max: 100 },
@@ -171,6 +173,7 @@ export function loadConfig({ env = process.env, envFile = path.join(ROOT, '.env'
       copySellMinPct: num('COPY_SELL_MIN_PCT', 0),
       copySellWaitSec: num('COPY_SELL_WAIT_SEC', 0),
       liveStop: num('LIVE_STOP', 0), // v4.12.0
+      morningHour: num('MORNING_REPORT_HOUR', 0), // v4.13.0
       timeStopMin: num('TIME_STOP_MIN', 0),
       timeStopPct: num('TIME_STOP_PCT', 0),
       ladderSellPct: num('LADDER_SELL_PCT', 50),

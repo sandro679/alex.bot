@@ -111,6 +111,11 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 
 ---
 
+## New in v4.13.0: Morning report
+
+`/set morning 9` (or Settings → Reports): every morning at 9:00 Telegram gets a short report of the 12 hours before it: coins won and lost, total SOL,
+the best and worst trader, and what is still open. Off by default. The evening summary at 21:00 stays, so the two together cover the day.
+
 ## New in v4.12.0: Live stop-loss
 
 `/set livestop 1` (or Settings → Selling): for open coins still on their pump.fun launch curve, the bot sees every trade, so the stop-loss and
