@@ -25,6 +25,9 @@ export class WalletStream extends EventEmitter {
     this.pending = new Map(); // request id -> { kind, address }
     this.subs = new Map(); // address (or TX_KEY) -> subscription id
     this.subToKey = new Map(); // subscription id -> address (or TX_KEY)
+    this.accounts = new Set(); // v4.12.0: launch curves of open coins (live stop-loss)
+    this.accountSubs = new Map(); // curve address -> subscription id
+    this.subToAccount = new Map(); // subscription id -> curve address
     this.backoff = 1000;
     this.stopped = true;
     this.lastMessageAt = 0;
@@ -62,6 +65,16 @@ export class WalletStream extends EventEmitter {
     if (this.isOpen()) for (const a of next) if (!prev.has(a)) this.subscribeLogs(a);
   }
 
+  /** v4.12.0: the accounts (launch curves of open coins) whose every change is wanted. */
+  setAccounts(list) {
+    const next = new Set(list);
+    const prev = this.accounts;
+    this.accounts = next;
+    if (!this.isOpen()) return; // subscribed when the connection opens
+    for (const a of prev) if (!next.has(a)) this.unsubscribeAccount(a);
+    for (const a of next) if (!prev.has(a)) this.subscribeAccount(a);
+  }
+
   connect() {
     if (this.stopped) return;
     let ws;
@@ -80,10 +93,13 @@ export class WalletStream extends EventEmitter {
       this.pending.clear();
       this.subs.clear();
       this.subToKey.clear();
+      this.accountSubs.clear();
+      this.subToAccount.clear();
       this.log.info(`Stream connected (${this.mode} mode, ${this.addresses.size} addresses)`);
       this.emit('open');
       if (this.mode === 'transaction') this.subscribeTx();
       else for (const a of this.addresses) this.subscribeLogs(a);
+      for (const a of this.accounts) this.subscribeAccount(a);
     });
     ws.addEventListener('message', (ev) => this.onMessage(ev.data));
     ws.addEventListener('close', () => {
@@ -127,6 +143,19 @@ export class WalletStream extends EventEmitter {
     this.subs.delete(address);
   }
 
+  subscribeAccount(address) {
+    this.request('accountSubscribe', [address, { encoding: 'base64', commitment: 'processed' }], { kind: 'account', address });
+  }
+
+  unsubscribeAccount(address) {
+    const subId = this.accountSubs.get(address);
+    if (subId != null) {
+      this.request('accountUnsubscribe', [subId]);
+      this.subToAccount.delete(subId);
+    }
+    this.accountSubs.delete(address);
+  }
+
   subscribeTx() {
     if (this.addresses.size === 0) return;
     this.request(
@@ -167,6 +196,16 @@ export class WalletStream extends EventEmitter {
     if (msg.id != null && this.pending.has(msg.id)) {
       const p = this.pending.get(msg.id);
       this.pending.delete(msg.id);
+      if (p.kind === 'account') {
+        // The trade feed doesn't depend on this: a refusal only means the 20-second check stays alone.
+        if (msg.error) this.log.warn(`Live price of an open coin not available: ${msg.error.message}`);
+        else if (!this.accounts.has(p.address) || this.accountSubs.has(p.address)) this.request('accountUnsubscribe', [msg.result]); // closed (or asked twice) meanwhile
+        else {
+          this.accountSubs.set(p.address, msg.result);
+          this.subToAccount.set(msg.result, p.address);
+        }
+        return;
+      }
       if (msg.error) {
         this.log.error(`Subscribe failed: ${msg.error.message}`);
         this.emit('subscribeError', { ...p, error: msg.error });
@@ -182,7 +221,11 @@ export class WalletStream extends EventEmitter {
       return;
     }
 
-    if (msg.method === 'logsNotification') {
+    if (msg.method === 'accountNotification') {
+      const address = this.subToAccount.get(msg.params?.subscription);
+      const data = msg.params?.result?.value?.data?.[0];
+      if (address && typeof data === 'string') this.emit('account', { address, data });
+    } else if (msg.method === 'logsNotification') {
       const address = this.subToKey.get(msg.params?.subscription);
       const value = msg.params?.result?.value;
       if (!address || !value?.signature || value.err) return; // failed transactions are ignored

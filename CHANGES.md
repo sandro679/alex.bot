@@ -1,5 +1,37 @@
 # Alex Bot v4.9.9: changes since v4.7.0
 
+## v4.12.0 (23 Dec 2026): Live stop-loss
+
+The bot checked the prices of open coins every 20 seconds, one coin after another. On 23 Dec KOLLECT fell from about −28% to −56% between two checks,
+so the stop-loss (−35%) and the crash exit (−40%) only acted at −57.6%.
+
+**New setting `livestop`** (Settings → Selling, `LIVE_STOP` in .env, off by default). When it is on:
+
+- For each open coin still on its pump.fun launch curve, the live feed also sends the curve's account after every trade (`src/curve-price.js`).
+  When the curve says the stop-loss or the crash exit is passed, Jupiter is asked at once, and the coin is sold only if Jupiter's price says so too.
+  Otherwise it asks again, up to 4 times, then not for 5 seconds.
+- The crash exit still compares with the last 20-second check. A fall that now ends at the stop-loss is a stop-loss: it does not pause the trader.
+  A sudden rug is still a crash exit and still pauses the trader.
+- **Take-profit, ladder, trailing stop and time stop stay on the 20-second check.** So do coins in a pool. If the feed drops, the 20-second check goes on alone.
+- Practice mode only. The watch uses the feed connection the bot already has; the busiest coin measured used about 3.4 Helius credits a minute.
+
+**Replay** of the 82 copied buys since 17 Dec that fit today's buying rules, 0.5 SOL each, every option on the same trades:
+
+| Option | Wins | Total SOL | Against current |
+|---|---|---|---|
+| Current: wait 120 s, checks every 20 s | 43.6 | +1.13 | |
+| Copy the trader's sell at once (`copysellwait 0`) | 39.8 | +1.23 | +0.10, worse on 19–21 Dec |
+| `copysellwait 30` | 40.8 | +1.31 | +0.18, worse on 19–21 Dec |
+| `copysellwait 60` | 40.9 | +1.09 | −0.04 |
+| Everything checked every 5 s | 45.4 | +1.37 | +0.24, worse on 19–21 Dec |
+| **Live stop-loss and crash exit** | 43.6 | +1.36 | **+0.24, better in all three periods** |
+| Live take-profit too | 46.9 | +1.27 | +0.15, worse on 19–21 Dec |
+
+Wins are averages over 20 check timings. The gain is small: 8 trades better, 4 worse, about half of it from one coin, and nothing is left without the best three.
+A few of these trades were already in a pool; for launch-curve coins alone the gain is +0.18. `copysellwait` stays as it was: shorter waits also failed the larger, older replay.
+
+- Tests: `test/live-stop.test.js` (LS1–LS10).
+
 ## v4.11.0 (22 Dec 2026): Leaderboard of the copied traders
 
 New screen in the menu: **Leaderboard**. It ranks the traders you copy by what the bot itself made from copying them, in the current mode.

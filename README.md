@@ -111,6 +111,11 @@ Copying memecoins is risky, and **no bot can promise a profit**. These protectio
 
 ---
 
+## New in v4.12.0: Live stop-loss
+
+`/set livestop 1` (or Settings → Selling): for open coins still on their pump.fun launch curve, the bot sees every trade, so the stop-loss and
+the crash exit act at once instead of at the next 20-second check. Off by default. The replay behind it is in CHANGES.md.
+
 ## New in v4.11.0: Leaderboard
 
 **Leaderboard** in the menu ranks the traders you copy by the bot's own results from copying them: profit in SOL, won and lost, win rate.
@@ -260,6 +265,7 @@ Details and every rule on its own: CHANGES.md. 0 turns any of these off.
 - **Copy the traders' sells** (`copysells`): 0 = never; only your own exits sell (stop-loss, take-profit, ladder, trailing stop, time stop). 1 = copy them (the default).
 - **Copy only sells of at least % of their bag** (`copysellmin`): small sells (a trader taking a little profit) are not copied; their last sell always is. 0 = copy every sell.
 - **Wait before copying an early sell** (`copysellwait`, seconds): a trader's sell in the first seconds after the bot's buy is copied only once the coin is this old, at the price then. Your stop-loss, take-profit and crash exit still work meanwhile. 0 = copy at once.
+- **Live stop-loss** (`livestop`): 1 = between the 20-second checks, the stop-loss and the crash exit also react to every trade of an open coin on its pump.fun launch curve (practice mode). Coins in a pool, and the take-profit, keep the 20-second check. 0 = off.
 - **Time stop** (`timestop` minutes, `timestoppct` %): after that many minutes, sells a coin that is not up that %. 0 minutes = off.
 - **Ladder: % sold** (`laddersize`): how much the take-profit ladder sells. 50 = half (the default), 100 = all of it.
 

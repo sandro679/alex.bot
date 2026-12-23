@@ -13,6 +13,7 @@ import { judgeMint, judgeSellBack, describeChecks, VERDICT_LABEL, SAFE_CACHE_MS,
 import { LIVE_LOCK, liveLocked, liveSwitchRefusal, recordBlockedExit, blockedExitAlert, alertButton } from './wallet-identity.js';
 import { readTraderBuy, judgeTraderBuy, judgeRugCheck, exposureBlock, crashed, isRugLoss } from './rug-guard.js';
 import { LAUNCHPAD_SUPPLY_RAW, launchpadOf, coinTypeBlock, marketCapSol, marketCapBlock, usesCurve, poolTokensIn, rise5, riseBlock } from './entry-rules.js';
+import { curveAddress, readCurve, curveValueSol } from './curve-price.js';
 
 const LAMPORTS_PER_SOL = 1e9;
 export const MODES = ['live', 'practice'];
@@ -134,6 +135,9 @@ export class CopyTrader extends EventEmitter {
     this.solBalance = null; // lamports in the bot wallet
     this.timers = [];
     this.checkingExits = false;
+    this.exitBusy = new Set(); // v4.12.0: "mode:mint" whose exit is being decided (20-second check or live price)
+    this.liveWait = new Map(); // v4.12.0: "mode:mint" -> no new live check before this time
+    this.watchedCurves = '';
     this.reconciling = false;
     this.mintCache = new Map(); // mint -> { at, result } from the scam filter (PASSED 60 s, BLOCKED 10 min)
     this.summaryHour = summaryHour; // evening summary in Telegram (-1 = off)
@@ -171,6 +175,7 @@ export class CopyTrader extends EventEmitter {
     this.timers.push(setInterval(safe(this.refreshSolPrice, 'sol price'), 10 * 60_000));
     this.timers.push(setInterval(safe(this.refreshBalance, 'balance'), 30_000));
     this.timers.push(setInterval(safe(this.checkExits, 'stop-loss/take-profit'), 20_000));
+    this.timers.push(setInterval(() => this.syncPriceWatch(), 1000)); // v4.12.0
     this.timers.push(setInterval(safe(this.samplePrices, 'price samples'), 60_000));
     this.timers.push(setInterval(safe(this.reconcile, 'reconcile'), 3 * 60_000));
     this.timers.push(setInterval(safe(this.refreshWatchAccounts, 'watch accounts'), 30 * 60_000));
@@ -1742,6 +1747,78 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
     if (n) this.store.save();
   }
 
+  // ---------------------------------------------------------------- v4.12.0 live stop-loss
+
+  /** The launch curves of the open practice coins, while the live stop-loss has something to watch for. */
+  priceWatchList() {
+    const s = this.settings();
+    if (!Number(s.liveStop ?? 0) || !(s.stopLossPct > 0 || Number(s.crashExitPct) > 0)) return [];
+    return this.positionsList('practice').filter((p) => p.mint.endsWith('pump')).map((p) => curveAddress(p.mint)).filter(Boolean);
+  }
+
+  /** Every second: tells the feed which curves to watch, when that changed. */
+  syncPriceWatch() {
+    const list = this.priceWatchList();
+    const key = list.join();
+    if (key === this.watchedCurves) return;
+    this.watchedCurves = key;
+    this.emit('price-watch', list);
+  }
+
+  /** The live exit due at `value` SOL: { crash } or { stop }, or null. Never a take-profit (see CHANGES.md, v4.12.0). */
+  liveExit(pos, value) {
+    const s = this.settings();
+    const crash = crashed(pos, value, pos.lastValueSol ?? null, s); // against the last 20-second check, as always
+    if (crash) return { crash };
+    const d = exitDecision(pos, value, { stopLossPct: s.stopLossPct }, { trailArm: TRAIL_ARM });
+    return d ? { stop: d } : null;
+  }
+
+  /**
+   * A trade on the launch curve of an open coin. When the curve says the stop-loss or the crash exit is
+   * passed, Jupiter is asked at once, and the coin is sold only if Jupiter's price says so too. Jupiter can
+   * be a moment behind, so it is asked up to 4 times while the curve still says so, then not for 5 seconds.
+   */
+  async onCurve(address, data) {
+    if (!Number(this.settings().liveStop ?? 0) || this.emergencyStop()) return;
+    const curve = readCurve(data);
+    if (!curve) return;
+    const mode = 'practice';
+    const pos = this.positionsList(mode).find((p) => p.mint.endsWith('pump') && curveAddress(p.mint) === address);
+    if (!pos || !(pos.costSol > 0)) return;
+    const key = `${mode}:${pos.mint}`;
+    this.curves ??= new Map();
+    this.curves.set(key, curve);
+    if (this.curves.size > 200) this.curves.delete(this.curves.keys().next().value);
+    const due = () => this.liveExit(pos, curveValueSol(this.curves.get(key) ?? curve, pos.amount));
+    if (!due() || this.exitBusy.has(key) || this.inFlight.has(key) || this.sellBackoff(pos) || this.now() < (this.liveWait.get(key) ?? 0)) return;
+    this.exitBusy.add(key);
+    try {
+      for (let i = 0; i < 4; i++) {
+        if (i) await sleep(this.liveRetryMs ?? 500);
+        if (this.book(mode)[pos.mint] !== pos || this.emergencyStop() || !due()) return;
+        const out = await this.jupiter.quoteOut(pos.mint, SOL_MINT, pos.amount).catch(() => null);
+        const value = out == null ? null : Number(out) / LAMPORTS_PER_SOL;
+        const exit = value == null ? null : this.liveExit(pos, value);
+        if (!exit) continue;
+        if (this.book(mode)[pos.mint] !== pos) return;
+        if (exit.crash) await this.crashExit(mode, pos, exit.crash);
+        else await this.sellPosition(mode, pos.mint, 1, `stop-loss hit (${pct(exit.stop.change)}), live price`, { auto: true, kind: 'stop-loss' });
+        return;
+      }
+      this.liveWait.set(key, this.now() + 5000);
+      if (this.liveWait.size > 200) this.liveWait.delete(this.liveWait.keys().next().value);
+    } finally {
+      this.exitBusy.delete(key);
+    }
+  }
+
+  /** Sells a crashed coin at once and trips its trader's circuit breaker. */
+  async crashExit(mode, pos, crash) {
+    await this.sellPosition(mode, pos.mint, 1, `🧯 rug shield: crash exit (${crash.why}; now ${pct(crash.fromCost)})`, { auto: true, kind: 'crash' });
+    await this.rugBreaker(mode, pos.source, `${plainName(pos)} ${crash.why}`, pos.mint);
+  }
+
   async checkExits() {
     const s = this.settings();
     const exitsOn = !(!s.stopLossPct && !s.takeProfitPct && !s.trailingStopPct && !s.ladderPct && !Number(s.crashExitPct) && !(Number(s.timeStopMin ?? 0) > 0));
@@ -1757,12 +1834,13 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
           const prevValue = pos.lastValueSol ?? null; // v4.9.0: the value at the previous check, for the crash exit
           const value = await this.positionValue(pos).catch(() => null);
           if (value == null || !(pos.costSol > 0)) continue;
+          // v4.12.0: the live stop-loss is deciding this coin, or sold it while the price was asked.
+          if (this.exitBusy.has(`${mode}:${pos.mint}`) || this.book(mode)[pos.mint] !== pos) continue;
           // v4.9.0 crash exit: a sudden fall (a rug, or one that happened while the computer slept) sells at
           // once and trips the trader's circuit breaker, whatever the stop-loss says.
           const crash = crashed(pos, value, prevValue, s);
           if (crash) {
-            await this.sellPosition(mode, pos.mint, 1, `🧯 rug shield: crash exit (${crash.why}; now ${pct(crash.fromCost)})`, { auto: true, kind: 'crash' });
-            await this.rugBreaker(mode, pos.source, `${plainName(pos)} ${crash.why}`, pos.mint);
+            await this.crashExit(mode, pos, crash);
             continue;
           }
           // The rule (shared with the emergency stop's resume summary): emergency.js exitDecision.

@@ -187,6 +187,11 @@ async function startLocked(config, { log, locks, rugcheck = null }) {
   stream.on('transaction', ({ signature, tx, receivedAt }) => {
     trader.onTransaction(tx, signature, receivedAt).catch((e) => log.error(`trade handling: ${e.stack || e.message}`));
   });
+  // v4.12.0 live stop-loss: every trade of an open pump.fun coin, from its launch curve.
+  trader.on('price-watch', (list) => stream.setAccounts(list));
+  stream.on('account', ({ address, data }) => {
+    trader.onCurve(address, data).catch((e) => log.error(`live stop-loss: ${e.message}`));
+  });
   let warnedSubscribe = false;
   stream.on('subscribeError', ({ kind, error }) => {
     if (warnedSubscribe) return;

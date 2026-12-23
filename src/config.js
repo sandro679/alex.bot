@@ -49,6 +49,8 @@ export const SETTINGS = {
   copysells: { key: 'copySells', label: "Copy the traders' sells (1 = on, 0 = off: only the bot's own exits sell)", group: 'sell', short: "Copy the traders' sells", hint: "Off = a trader selling never sells your coin. Only your stop-loss, take-profit, ladder, trailing stop, time stop and the rug shield sell. Set at least one of them before turning this off.", min: 0, max: 1, int: true, toggle: true },
   copysellmin: { key: 'copySellMinPct', label: "Copy a trader's sell only if it sells at least this % of their coins, or the last of them (0 = copy every sell)", group: 'sell', short: 'Copy only sells of at least % of their bag', hint: 'Small sells (a trader taking a little profit) are not copied; their last sell, which empties their bag, always is. 0 = copy every sell.', min: 0, max: 100 },
   copysellwait: { key: 'copySellWaitSec', label: "Wait before copying an early sell: a trader's sell in the first N seconds after our buy is copied only once our coin is N seconds old (0 = off)", group: 'sell', short: 'Copy an early sell only after N seconds', hint: 'A trader who sells seconds after buying often shakes copiers out. Their sell is carried out once our coin is this old, at the price then; your stop-loss, take-profit and crash exit still work meanwhile. 0 = off.', min: 0, max: 3600, int: true },
+  // v4.12.0 (src/curve-price.js): between the 20-second checks, a fall past the stop-loss is seen live.
+  livestop: { key: 'liveStop', label: 'Live stop-loss: watch every trade of an open pump.fun coin, so the stop-loss and the crash exit act at once, not at the next 20-second check (1 = on, 0 = off)', group: 'sell', short: 'Live stop-loss', hint: 'For coins still on their pump.fun launch curve, in practice mode. Coins in a pool, and the take-profit, keep the 20-second check. In the replay this lost less. Off = only the 20-second check.', min: 0, max: 1, int: true, toggle: true },
   timestop: { key: 'timeStopMin', label: 'Time stop: sell a coin after this many minutes if it is not up the time stop % (0 = off)', group: 'sell', short: 'Time stop: after N minutes', hint: 'Sells a coin that went nowhere: after this many minutes, if it is not up at least "Time stop: must be up %". 0 = off.', min: 0, max: 10080 },
   timestoppct: { key: 'timeStopPct', label: 'Time stop: the % a coin must be up by then, or it is sold (0 = sold unless in profit)', group: 'sell', short: 'Time stop: must be up %', hint: 'Used only when the time stop is on. 0 = sold unless it is in profit; 5 = sold unless it is up 5%; -20 = sold only if it is down more than 20%.', min: -99, max: 1000 },
   // v4.9.0 Rug shield (src/rug-guard.js). Defaults: RUG_DEFAULTS, chosen from the replay of 149 logged trades.
@@ -168,6 +170,7 @@ export function loadConfig({ env = process.env, envFile = path.join(ROOT, '.env'
       copySells: num('COPY_SELLS', 1),
       copySellMinPct: num('COPY_SELL_MIN_PCT', 0),
       copySellWaitSec: num('COPY_SELL_WAIT_SEC', 0),
+      liveStop: num('LIVE_STOP', 0), // v4.12.0
       timeStopMin: num('TIME_STOP_MIN', 0),
       timeStopPct: num('TIME_STOP_PCT', 0),
       ladderSellPct: num('LADDER_SELL_PCT', 50),
