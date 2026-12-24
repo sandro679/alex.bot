@@ -1105,6 +1105,9 @@ function viewWallets() {
               h('div', { class: 'sub' }, scoreLine(w.score)),
               h('div', { class: 'sub' }, `${w.size ? fmt.sol(w.size.sol) : w.buySol ?? normalBuy()} SOL per copied buy (${w.size?.why ?? (w.buySol ? 'its own size' : 'normal size')}) · `, h('a', { href: '#', onclick: (e) => (e.preventDefault(), changeSize(w)) }, 'change'), ' · ', h('a', { href: '#', onclick: (e) => (e.preventDefault(), runReport(w.address)) }, 'report card'), ' · ', h('a', { href: '#', onclick: (e) => (e.preventDefault(), renameWallet(w)) }, 'rename')),
               h('div', { class: 'sub' }, `Price limit +${w.chasePct ?? normalChase()}% (${w.chasePct != null ? 'its own' : 'normal'}) · `, h('a', { href: '#', onclick: (e) => (e.preventDefault(), changeChase(w)) }, 'change')),
+              w.coinRules?.pools != null || w.coinRules?.mcap != null || w.coinRules?.mcapMin != null
+                ? h('div', { class: 'sub' }, ['Own coin rules:', w.coinRules.pools != null ? `pool coins ${w.coinRules.pools ? 'copied' : 'skipped'}` : null, w.coinRules.mcapMin != null ? `market cap from ${w.coinRules.mcapMin} SOL` : null, w.coinRules.mcap != null ? `market cap under ${w.coinRules.mcap} SOL` : null].filter(Boolean).join(' · ').replace(': ·', ':'))
+                : null,
               w.paused
                 ? h(
                     'div',

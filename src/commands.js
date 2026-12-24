@@ -58,7 +58,7 @@ const coinName = (c) => `${c.symbol ? `$${esc(c.symbol)}` : 'a coin'} (<code>${s
 const coinNames = (coins) => coins.map(coinName).join(', ');
 
 // Stage D: what may run again after an interruption, and what only reduces risk.
-const RERUNNABLE = new Set(['pause', 'resume', 'set', 'size', 'rename', 'add', 'remove', 'practice', 'stop', 'firstentry', 'chase']);
+const RERUNNABLE = new Set(['pause', 'resume', 'set', 'size', 'rename', 'add', 'remove', 'practice', 'stop', 'firstentry', 'chase', 'pools', 'mcap']);
 const STOP_NOT_LIFTED = '🛑 The emergency stop is on. /resume and ▶️ Resume buys don\'t lift it: tap ▶️ Resume automatic trading… and confirm (two taps).';
 const MANUAL_SALE_NOTE = '🛑 <i>The emergency stop is on. This is a manual sale of this one position; the button works once, within 10 minutes.</i>';
 const SAFETY = { pause: 'paused', practice: 'mode' }; // re-applied after an interruption even when old
@@ -164,6 +164,8 @@ export class Commands {
       size: this.size,
       firstentry: this.firstEntry,
       chase: this.chase,
+      pools: (a) => this.coinRule('pools', a), // v4.15.0
+      mcap: (a) => this.coinRule('mcap', a),
       sell: this.sell,
       pause: this.pause,
       resume: this.resume,
@@ -536,7 +538,7 @@ export class Commands {
       const sc = t.state.walletStats?.[t.mode]?.[addr];
       const closed = sc ? sc.wins + sc.losses : 0;
       const score = sc && (sc.buys || sc.skipped) ? `\n    ${closed ? `${fmtSigned(sc.realizedSol)} SOL · won ${sc.wins}/${closed}` : `${sc.buys} copied, none closed yet`}${sc.skipped ? ` · ${sc.skipped} skipped` : ''}` : '';
-      const size = `${w.buySol ? ` · ${w.buySol} SOL per buy` : ''}${w.maxChasePct != null ? ` · price limit +${w.maxChasePct}%` : ''}`;
+      const size = `${w.buySol ? ` · ${w.buySol} SOL per buy` : ''}${w.maxChasePct != null ? ` · price limit +${w.maxChasePct}%` : ''}${w.noPool != null ? ` · pool coins ${w.noPool ? 'off' : 'on'}` : ''}${w.minMcapSol != null ? ` · market cap from ${w.minMcapSol} SOL` : ''}${w.maxMcapSol != null ? ` · market cap under ${w.maxMcapSol} SOL` : ''}`;
       const why = w.pausedWhy === 'rug' ? 'rug shield' : w.pausedWhy === 'wincap' ? `won ${w.feWins ?? 0} under the first-entry rule` : 'kept losing';
       const paused = w.paused ? ` · ⏸ <b>paused</b> (${why})` : '';
       const fe = w.firstEntry ? ` · 🥇 first entry only · wins ${w.feWins ?? 0}/${t.firstEntryCap()}` : '';
@@ -715,6 +717,41 @@ export class Commands {
   }
 
   /**
+   * v4.15.0  /pools NAME on → that wallet's coins are copied even when they already trade in a pool; off → never;
+   * normal → the nopool setting again.  /mcap NAME 1000 → its own market-cap limit in SOL; 400-1000 → only coins between
+   * the two; normal → maxmcap again, no minimum.
+   */
+  async coinRule(kind, args = []) {
+    const t = this.trader;
+    const s = t.settings();
+    const raw = String(args.at(-1) ?? '').toLowerCase();
+    const address = args.length >= 2 ? t.findWallet(args.slice(0, -1).join(' ')) : null;
+    const pools = kind === 'pools';
+    if (!address || (pools && !/^(on|off|normal)$/.test(raw))) {
+      return this.reply(
+        pools
+          ? `Usage: <code>/pools NAME on</code> copies one wallet's coins even when they already trade in a pool. <code>/pools NAME off</code> skips them, <code>/pools NAME normal</code> follows the normal setting (pool coins ${s.noPool > 0 ? 'skipped' : 'copied'}).`
+          : `Usage: <code>/mcap NAME 1000</code> gives one wallet its own market-cap limit in SOL, <code>/mcap NAME 400-1000</code> copies only its coins between the two. <code>/mcap NAME normal</code> goes back to the normal limit (${s.maxMcapSol > 0 ? `${s.maxMcapSol} SOL` : 'off'}).`,
+      );
+    }
+    const who = esc(t.walletName(address));
+    try {
+      const r = t.setWalletCoinRules(address, pools ? { pools: raw === 'normal' ? null : raw === 'on' } : (([a, b]) => (b === undefined ? { mcap: raw === 'normal' ? 0 : a, mcapMin: 0 } : { mcap: b, mcapMin: a }))(raw.split('-')));
+      if (pools) {
+        await this.reply(
+          r.pools == null
+            ? `✅ <b>${who}</b> follows the normal pool-coin setting again.`
+            : r.pools
+              ? `✅ <b>${who}</b>: pool coins are copied too. The live stop-loss can't watch a pool coin, so its stop-loss works on the regular price check. Other traders keep the normal setting.`
+              : `✅ <b>${who}</b>: pool coins are skipped.`,
+        );
+      } else await this.reply(r.mcap != null ? `✅ <b>${who}</b>: coins ${r.mcapMin != null ? `from ${r.mcapMin} to` : 'under'} ${r.mcap} SOL market cap are copied. Other traders keep the normal limit.` : `✅ <b>${who}</b> uses the normal market-cap limit again.`);
+    } catch (e) {
+      await this.reply(`❌ ${esc(e.message)}`);
+    }
+  }
+
+  /**
    * v4.9.5  /firstentry NAME [on|off]: the first-entry rule for one wallet. On: only its first buy of each
    * coin is copied, that coin is never bought again, and after N wins (/set wincap 1 or 2) it is paused
    * until /resume NAME.
@@ -866,6 +903,9 @@ export class Commands {
         return args.length >= 2 ? `wallet-size:${wallet(args.slice(0, -1).join(' '))}` : null;
       case 'chase':
         return args.length >= 2 ? `wallet-chase:${wallet(args.slice(0, -1).join(' '))}` : null;
+      case 'pools':
+      case 'mcap':
+        return args.length >= 2 ? `wallet-${cmd}:${wallet(args.slice(0, -1).join(' '))}` : null;
       case 'firstentry': {
         const name = (/^(on|off)$/i.test(String(args.at(-1) ?? '')) ? args.slice(0, -1) : args).join(' ');
         return name ? `wallet-firstentry:${wallet(name)}` : null;

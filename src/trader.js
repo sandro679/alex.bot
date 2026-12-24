@@ -244,6 +244,9 @@ export class CopyTrader extends EventEmitter {
       ...(existing?.firstEntry ? { firstEntry: true } : {}),
       ...(existing?.feSeen ? { feSeen: existing.feSeen } : {}),
       ...(existing?.feBought ? { feBought: existing.feBought } : {}),
+      ...(existing?.noPool != null ? { noPool: existing.noPool } : {}), // v4.15.0: its own coin rules
+      ...(existing?.maxMcapSol != null ? { maxMcapSol: existing.maxMcapSol } : {}),
+      ...(existing?.minMcapSol != null ? { minMcapSol: existing.minMcapSol } : {}),
     };
     const accounts = await this.loadTokenAccounts(address);
     if (accounts) this.state.wallets[address].tokenAccounts = accounts;
@@ -284,6 +287,41 @@ export class CopyTrader extends EventEmitter {
   chaseLimitFor(owner) {
     const own = this.state.wallets[owner]?.maxChasePct;
     return own != null ? { pct: own, own: true } : { pct: this.settings().maxChasePct, own: false };
+  }
+
+  /**
+   * v4.15.0: a wallet's own coin rules. rules.pools: true = copy its pool coins too, false = never, null = the
+   * normal setting (nopool). rules.mcap: its own market-cap limit in SOL (1-1000000), null, '' or 0 = the
+   * normal one (maxmcap). rules.mcapMin: copy only coins at or above this market cap, null, '' or 0 = no minimum.
+   * A rule left out stays as it is. Other wallets keep the normal rules.
+   */
+  setWalletCoinRules(address, rules = {}) {
+    const w = this.state.wallets[address];
+    if (!w) throw new Error('Not copying that wallet');
+    const { pools, mcap, mcapMin } = rules;
+    if (pools !== undefined && pools !== null && typeof pools !== 'boolean') throw new Error('Pool coins must be on, off or normal');
+    const cap = (x) => {
+      const v = x == null || x === '' ? 0 : Number(x);
+      if (!Number.isFinite(v) || (v !== 0 && (v < 1 || v > 1_000_000))) throw new Error('Market-cap limit must be between 1 and 1000000 SOL (0 = use the normal limit)');
+      return Math.round(v);
+    };
+    const max = mcap === undefined ? (w.maxMcapSol ?? 0) : cap(mcap);
+    const min = mcapMin === undefined ? (w.minMcapSol ?? 0) : cap(mcapMin);
+    if (min > 0 && max > 0 && min >= max) throw new Error('The lowest market cap must be below the highest');
+    if (pools === null) delete w.noPool;
+    else if (pools !== undefined) w.noPool = pools ? 0 : 1;
+    if (max > 0) w.maxMcapSol = max;
+    else delete w.maxMcapSol;
+    if (min > 0) w.minMcapSol = min;
+    else delete w.minMcapSol;
+    this.store.save();
+    return this.coinRulesFor(address);
+  }
+
+  /** v4.15.0: the wallet's own coin rules; null = it uses the normal setting. */
+  coinRulesFor(owner) {
+    const w = this.state.wallets[owner];
+    return { pools: w?.noPool == null ? null : !w.noPool, mcap: w?.maxMcapSol ?? null, mcapMin: w?.minMcapSol ?? null };
   }
 
   removeWallet(address) {
@@ -653,6 +691,10 @@ export class CopyTrader extends EventEmitter {
     // A wallet can have its own buy size (e.g. more on your best trader); otherwise the global one.
     const base = this.settings();
     const s = { ...base, buySol: this.buySizeFor(mode, owner).sol, maxChasePct: this.chaseLimitFor(owner).pct }; // v4.9.6: and its own price limit
+    const own = this.coinRulesFor(owner); // v4.15.0: and its own coin rules
+    if (own.pools != null) s.noPool = own.pools ? 0 : 1;
+    if (own.mcap != null) s.maxMcapSol = own.mcap;
+    s.minMcapSol = own.mcapMin ?? 0;
     const book = this.book(mode);
     const who = esc(this.walletName(owner));
     const key = `${mode}:${ev.mint}`;
@@ -700,7 +742,7 @@ export class CopyTrader extends EventEmitter {
       const paid = ev.sizeSol > 0 && ev.amount > 0n ? ev.sizeSol / Number(ev.amount) : null;
       const capBlock = marketCapBlock(marketCapSol(paid, LAUNCHPAD_SUPPLY_RAW), s);
       if (capBlock) return this.skipBuy(mode, owner, ev, signature, capBlock, { kind: 'market-cap' });
-    }
+    } else if (s.minMcapSol > 0) return this.skipBuy(mode, owner, ev, signature, `market cap: unknown for this coin, and you copy only ${this.walletName(owner)}'s coins from ${s.minMcapSol} SOL up`, { kind: 'market-cap' });
     // Step 1: the hard limits win over every setting (per buy and per coin: the bot buys a coin once).
     const hl = this.hardLimits;
     const buyCap = Math.min(hl.maxBuySol, hl.maxCoinSol);

@@ -1,5 +1,18 @@
 # Alex Bot v4.9.9: changes since v4.7.0
 
+## v4.15.0 (24 Dec 2026): Coin rules per wallet
+
+One wallet can have its own coin rules, while every other trader keeps the normal ones:
+
+- `/pools NAME on` copies its coins even when they already trade in a pool (`off` = never, `normal` = the `nopool` setting).
+- `/mcap NAME 400-1000` copies only its coins between 400 and 1000 SOL market cap (`/mcap NAME 1000` = only a maximum, `normal` = the `maxmcap` setting).
+  With a minimum, a coin whose market cap can't be read is not copied.
+- `/wallets` and the Wallets panel show them. Adding the wallet again keeps them. They are saved with the wallet, not in .env.
+- Every other check stays: buy size, daily limits, price limit, rug shield, "already up", take-profit and stop-loss.
+- The live stop-loss can't watch a coin in a pool: there the stop-loss works on the regular price check, so a crash can cost more than the stop-loss %.
+
+- Tests: `test/v4150-wallet-coin-rules.test.js` (WR1–WR5).
+
 ## v4.14.0 (24 Dec 2026): No pool coins
 
 **New setting `nopool`** (Settings → Protection, `NO_POOL_COINS` in .env, **on by default**): a coin that already left its pump.fun or letsbonk launch curve

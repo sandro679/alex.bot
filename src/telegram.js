@@ -122,6 +122,8 @@ export const COMMAND_MENU = [
   { command: 'size', description: 'Own buy size for one wallet: /size <name> 0.2' },
   { command: 'firstentry', description: 'Copy only first buys, stop after wins: /firstentry <name>' },
   { command: 'chase', description: 'Own price limit for one wallet: /chase <name> 50' },
+  { command: 'pools', description: 'Copy one wallet\'s pool coins: /pools <name> on' },
+  { command: 'mcap', description: 'Own market-cap limit for one wallet: /mcap <name> 400-1000' },
   { command: 'rename', description: 'Rename a wallet: /rename <old> <new>' },
   { command: 'check', description: 'Report card for a wallet: /check <address>' },
   { command: 'positions', description: 'Open trades and their profit' },

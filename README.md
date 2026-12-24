@@ -170,6 +170,13 @@ Measured on 340 buys by 18 traders: the price 1, 3 or 5 slots (0.4–2 s) after 
 same (median +18%). Most of the jump happens inside the trader's own slot, which no copy can reach, so a
 faster copy hardly gets a better price. Details: `docs/superpowers/specs/2026-12-18-v4.9.7-copy-speed-design.md`.
 
+## New in v4.15.0: Coin rules per wallet
+
+A trader who does well with bigger coins can be copied on those without opening them for everyone.
+`/pools NAME on` copies that wallet's pool coins; `/mcap NAME 400-1000` copies only its coins between 400 and
+1000 SOL market cap. `/pools NAME normal` and `/mcap NAME normal` go back to the normal settings.
+The live stop-loss can't watch a pool coin, so a sudden crash there can cost more than your stop-loss %.
+
 ## New in v4.9.6: A price limit per wallet
 
 The "no chasing" limit can be different for one wallet. `/chase NFTBoi 50` (Telegram or the app's chat)

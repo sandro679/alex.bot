@@ -30,8 +30,13 @@ export function marketCapSol(price, supplyRaw) {
 
 const sol = (n) => (n >= 100 ? String(Math.round(n)) : n.toFixed(1));
 
-/** maxmcap: why this coin isn't copied at market cap `cap` (SOL), or null (off, unknown, or below the limit). */
+/**
+ * maxmcap: why this coin isn't copied at market cap `cap` (SOL), or null (off, unknown, or below the limit).
+ * v4.15.0: minMcapSol is one wallet's own lowest market cap (/mcap NAME 400-1000); there an unknown cap blocks.
+ */
 export function marketCapBlock(cap, s) {
+  const min = Number(s?.minMcapSol ?? 0);
+  if (min > 0 && !(cap >= min)) return `market cap: ${cap == null ? 'unknown' : `${sol(cap)} SOL at the price they paid`} (you copy this trader only from ${min} SOL up)`;
   const max = Number(s?.maxMcapSol ?? 0);
   if (!(max > 0) || cap == null || !(cap >= max)) return null;
   return `market cap: ${sol(cap)} SOL at the price they paid (your limit is ${max} SOL)`;
