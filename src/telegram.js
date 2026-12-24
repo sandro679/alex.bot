@@ -124,6 +124,7 @@ export const COMMAND_MENU = [
   { command: 'chase', description: 'Own price limit for one wallet: /chase <name> 50' },
   { command: 'pools', description: 'Copy one wallet\'s pool coins: /pools <name> on' },
   { command: 'mcap', description: 'Own market-cap limit for one wallet: /mcap <name> 400-1000' },
+  { command: 'takeprofit', description: 'Own take-profit for one wallet: /takeprofit <name> 60 70 30' },
   { command: 'rename', description: 'Rename a wallet: /rename <old> <new>' },
   { command: 'check', description: 'Report card for a wallet: /check <address>' },
   { command: 'positions', description: 'Open trades and their profit' },

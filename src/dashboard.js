@@ -272,6 +272,7 @@ export function botView(bot, ctx) {
       buySol: w.buySol ?? null,
       chasePct: w.maxChasePct ?? null, // v4.9.6: its own price limit (null = the normal one)
       coinRules: t.coinRulesFor(address), // v4.15.0: { pools, mcap, mcapMin }, null = the normal setting
+      exitRule: t.exitRuleFor(address), // v4.16.0: its own take-profit { at, share, trail }, null = the normal one
       paused: !!w.paused,
       pausedWhy: w.pausedWhy ?? null, // v4.9.0: 'rug' = paused by the rug shield; v4.9.5: 'wincap' = by the first-entry rule
       rugWhy: w.rugWhy ?? null,
@@ -415,6 +416,17 @@ async function route(ctx, method, pathname, body) {
       if (!t.state.wallets[body.address]) fail('Wallet not found.');
       try {
         return t.setWalletCoinRules(body.address, { pools: body.pools, mcap: body.mcap, mcapMin: body.mcapMin });
+      } catch (e) {
+        fail(e.message);
+      }
+      break;
+    case '/api/wallets/exit':
+      // v4.16.0: one wallet's own take-profit: { rule: { at, share, trail } } in %, or { rule: null } = the normal one.
+      needBot();
+      if (!t.state.wallets[body.address]) fail('Wallet not found.');
+      if (body.rule === undefined || (body.rule !== null && typeof body.rule !== 'object')) fail('Give a rule, or null for the normal take-profit.');
+      try {
+        return { exitRule: t.setWalletExit(body.address, body.rule) };
       } catch (e) {
         fail(e.message);
       }

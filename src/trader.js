@@ -247,6 +247,7 @@ export class CopyTrader extends EventEmitter {
       ...(existing?.noPool != null ? { noPool: existing.noPool } : {}), // v4.15.0: its own coin rules
       ...(existing?.maxMcapSol != null ? { maxMcapSol: existing.maxMcapSol } : {}),
       ...(existing?.minMcapSol != null ? { minMcapSol: existing.minMcapSol } : {}),
+      ...(existing?.ownExit ? { ownExit: existing.ownExit } : {}), // v4.16.0: its own take-profit
     };
     const accounts = await this.loadTokenAccounts(address);
     if (accounts) this.state.wallets[address].tokenAccounts = accounts;
@@ -322,6 +323,39 @@ export class CopyTrader extends EventEmitter {
   coinRulesFor(owner) {
     const w = this.state.wallets[owner];
     return { pools: w?.noPool == null ? null : !w.noPool, mcap: w?.maxMcapSol ?? null, mcapMin: w?.minMcapSol ?? null };
+  }
+
+  /**
+   * v4.16.0: a wallet's own take-profit, or null = the normal one. rule.at: at this % up, sell rule.share % of the
+   * coin (100 = all of it). The rest is sold when the trader sells or, with rule.trail > 0, once it falls that %
+   * from its peak. The stop-loss, the crash exit and copied sells stay as they are.
+   */
+  setWalletExit(address, rule) {
+    const w = this.state.wallets[address];
+    if (!w) throw new Error('Not copying that wallet');
+    if (rule == null) delete w.ownExit;
+    else {
+      const [at, share, trail] = [rule.at, rule.share ?? 100, rule.trail ?? 0].map((x) => (x === '' || typeof x === 'boolean' ? NaN : Number(x)));
+      if (!(at >= 1 && at <= 100_000)) throw new Error('The take-profit must be between 1 and 100000 %');
+      if (!(share >= 1 && share <= 100)) throw new Error('The share to sell must be between 1 and 100 %');
+      if (!(trail >= 0 && trail <= 99)) throw new Error('The fall from the peak must be between 0 and 99 % (0 = off)');
+      w.ownExit = { at, share, trail: share === 100 ? 0 : trail };
+    }
+    this.store.save();
+    return this.exitRuleFor(address);
+  }
+
+  /** v4.16.0: the wallet's own take-profit { at, share, trail }, or null = the normal one. */
+  exitRuleFor(owner) {
+    return this.state.wallets[owner]?.ownExit ?? null;
+  }
+
+  /** v4.16.0: the exit settings for one open coin: the normal ones, with its trader's own take-profit if it has one. */
+  exitSettings(pos, s = this.settings()) {
+    const own = this.exitRuleFor(pos.source);
+    if (!own) return s;
+    if (own.share >= 100) return { ...s, takeProfitPct: own.at, ladderPct: 0, trailingStopPct: 0 };
+    return { ...s, takeProfitPct: 0, ladderPct: own.at, ladderSellPct: own.share, trailingStopPct: pos.ladderDone ? own.trail : 0 };
   }
 
   removeWallet(address) {
@@ -1280,7 +1314,7 @@ export class CopyTrader extends EventEmitter {
     const key = `sellrule:${mode}:${pos.mint}:${pos.openedAt}`;
     if (this.daily().notified[key]) return;
     this.log.info(`Not copying a sell of ${pos.mint}: ${what}, but ${why}`);
-    const s = this.settings();
+    const s = this.exitSettings(pos);
     const ownExit = s.stopLossPct > 0 || s.takeProfitPct > 0 || s.trailingStopPct > 0 || (s.ladderPct > 0 && !pos.ladderDone) || Number(s.timeStopMin ?? 0) > 0 || Number(s.crashExitPct ?? 0) > 0;
     await this.notifyOnce(
       key,
@@ -1448,7 +1482,7 @@ export class CopyTrader extends EventEmitter {
     for (const mode of MODES) {
       for (const pos of this.positionsList(mode)) {
         held++;
-        const d = exitDecision(pos, pos.lastValueSol ?? null, s, { trailArm: TRAIL_ARM, now: this.now() });
+        const d = exitDecision(pos, pos.lastValueSol ?? null, this.exitSettings(pos, s), { trailArm: TRAIL_ARM, now: this.now() });
         if (d) due.push({ mode, mint: pos.mint, symbol: pos.symbol ?? null, kind: d.kind, change: d.change });
         // v4.9.8: a copied sell that waited (copysellwait) and is now due also runs at once.
         else if (pos.pendingCopySell && this.now() - pos.openedAt >= this.copySellWaitMs()) {
@@ -1867,7 +1901,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
 
   async checkExits() {
     const s = this.settings();
-    const exitsOn = !(!s.stopLossPct && !s.takeProfitPct && !s.trailingStopPct && !s.ladderPct && !Number(s.crashExitPct) && !(Number(s.timeStopMin ?? 0) > 0));
+    const exitsOn = !(!s.stopLossPct && !s.takeProfitPct && !s.trailingStopPct && !s.ladderPct && !Number(s.crashExitPct) && !(Number(s.timeStopMin ?? 0) > 0)) || MODES.some((m) => this.positionsList(m).some((p) => this.exitRuleFor(p.source)));
     const waiting = MODES.some((m) => this.positionsList(m).some((p) => p.pendingCopySell)); // v4.9.8 copysellwait
     if ((!exitsOn && !waiting) || this.checkingExits) return;
     if (this.emergencyStop()) return; // 4e: no automatic exit during an emergency stop
@@ -1890,7 +1924,7 @@ To copy them again: <code>/resume ${esc(w.name)}</code> or Wallets in the app.`)
             continue;
           }
           // The rule (shared with the emergency stop's resume summary): emergency.js exitDecision.
-          const d = exitDecision(pos, value, s, { trailArm: TRAIL_ARM, now: this.now() });
+          const d = exitDecision(pos, value, this.exitSettings(pos, s), { trailArm: TRAIL_ARM, now: this.now() });
           if (!d) continue;
           const { change, fromPeak } = d;
           if (d.kind === 'stop-loss') {

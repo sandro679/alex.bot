@@ -170,6 +170,11 @@ Measured on 340 buys by 18 traders: the price 1, 3 or 5 slots (0.4–2 s) after 
 same (median +18%). Most of the jump happens inside the trader's own slot, which no copy can reach, so a
 faster copy hardly gets a better price. Details: `docs/superpowers/specs/2026-12-18-v4.9.7-copy-speed-design.md`.
 
+## New in v4.16.0: Own take-profit per wallet
+
+`/takeprofit NAME 60 70 30` sells 70% of that wallet's coins at +60% and keeps the rest until the trader sells or it falls
+30% from its peak. `/takeprofit NAME 60` sells everything at +60%. `/takeprofit NAME normal` goes back to the normal take-profit.
+
 ## New in v4.15.0: Coin rules per wallet
 
 A trader who does well with bigger coins can be copied on those without opening them for everyone.

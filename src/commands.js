@@ -58,7 +58,7 @@ const coinName = (c) => `${c.symbol ? `$${esc(c.symbol)}` : 'a coin'} (<code>${s
 const coinNames = (coins) => coins.map(coinName).join(', ');
 
 // Stage D: what may run again after an interruption, and what only reduces risk.
-const RERUNNABLE = new Set(['pause', 'resume', 'set', 'size', 'rename', 'add', 'remove', 'practice', 'stop', 'firstentry', 'chase', 'pools', 'mcap']);
+const RERUNNABLE = new Set(['pause', 'resume', 'set', 'size', 'rename', 'add', 'remove', 'practice', 'stop', 'firstentry', 'chase', 'pools', 'mcap', 'takeprofit']);
 const STOP_NOT_LIFTED = '🛑 The emergency stop is on. /resume and ▶️ Resume buys don\'t lift it: tap ▶️ Resume automatic trading… and confirm (two taps).';
 const MANUAL_SALE_NOTE = '🛑 <i>The emergency stop is on. This is a manual sale of this one position; the button works once, within 10 minutes.</i>';
 const SAFETY = { pause: 'paused', practice: 'mode' }; // re-applied after an interruption even when old
@@ -120,6 +120,9 @@ export function reportCardText(address, r) {
     .join('\n');
 }
 
+/** v4.16.0: a wallet's own take-profit in words. */
+const exitText = (r) => (r.share >= 100 ? `take-profit +${r.at}%` : `sells ${r.share}% at +${r.at}%, the rest when it sells${r.trail > 0 ? ` or ${r.trail}% below the peak` : ''}`);
+
 export class Commands {
   constructor({ trader, tg, keypair, rpc, stream, log = console, getAi = () => null, getBot = () => null }) {
     this.getAi = getAi;
@@ -166,6 +169,7 @@ export class Commands {
       chase: this.chase,
       pools: (a) => this.coinRule('pools', a), // v4.15.0
       mcap: (a) => this.coinRule('mcap', a),
+      takeprofit: this.takeProfit, // v4.16.0
       sell: this.sell,
       pause: this.pause,
       resume: this.resume,
@@ -538,7 +542,7 @@ export class Commands {
       const sc = t.state.walletStats?.[t.mode]?.[addr];
       const closed = sc ? sc.wins + sc.losses : 0;
       const score = sc && (sc.buys || sc.skipped) ? `\n    ${closed ? `${fmtSigned(sc.realizedSol)} SOL · won ${sc.wins}/${closed}` : `${sc.buys} copied, none closed yet`}${sc.skipped ? ` · ${sc.skipped} skipped` : ''}` : '';
-      const size = `${w.buySol ? ` · ${w.buySol} SOL per buy` : ''}${w.maxChasePct != null ? ` · price limit +${w.maxChasePct}%` : ''}${w.noPool != null ? ` · pool coins ${w.noPool ? 'off' : 'on'}` : ''}${w.minMcapSol != null ? ` · market cap from ${w.minMcapSol} SOL` : ''}${w.maxMcapSol != null ? ` · market cap under ${w.maxMcapSol} SOL` : ''}`;
+      const size = `${w.buySol ? ` · ${w.buySol} SOL per buy` : ''}${w.maxChasePct != null ? ` · price limit +${w.maxChasePct}%` : ''}${w.ownExit ? ` · ${exitText(w.ownExit)}` : ''}${w.noPool != null ? ` · pool coins ${w.noPool ? 'off' : 'on'}` : ''}${w.minMcapSol != null ? ` · market cap from ${w.minMcapSol} SOL` : ''}${w.maxMcapSol != null ? ` · market cap under ${w.maxMcapSol} SOL` : ''}`;
       const why = w.pausedWhy === 'rug' ? 'rug shield' : w.pausedWhy === 'wincap' ? `won ${w.feWins ?? 0} under the first-entry rule` : 'kept losing';
       const paused = w.paused ? ` · ⏸ <b>paused</b> (${why})` : '';
       const fe = w.firstEntry ? ` · 🥇 first entry only · wins ${w.feWins ?? 0}/${t.firstEntryCap()}` : '';
@@ -752,6 +756,31 @@ export class Commands {
   }
 
   /**
+   * v4.16.0  /takeprofit NAME 60 → sell its coins at +60%.  60 70 → sell 70% there, the rest when it sells.
+   * 60 70 30 → and the rest also once it falls 30% from its peak.  normal → the normal take-profit again.
+   */
+  async takeProfit(args = []) {
+    const t = this.trader;
+    const normal = () => (t.settings().takeProfitPct > 0 ? `+${t.settings().takeProfitPct}%` : 'off');
+    const isNum = (x) => /^\+?\d+(\.\d+)?%?$/.test(String(x));
+    let name = [...args];
+    const nums = [];
+    if (/^normal$/i.test(String(args.at(-1) ?? ''))) name = args.slice(0, -1);
+    else while (name.length > 1 && nums.length < 3 && isNum(name.at(-1)) && !t.findWallet(name.join(' '))) nums.unshift(Number(String(name.pop()).replace(/[+%]/g, '')));
+    const address = name.length < args.length ? t.findWallet(name.join(' ')) : null;
+    if (!address) {
+      return this.reply(`Usage: <code>/takeprofit NAME 60</code> sells one wallet's coins at +60%. <code>/takeprofit NAME 60 70 30</code> sells 70% at +60% and keeps the rest until the trader sells or it falls 30% from its peak. <code>/takeprofit NAME normal</code> goes back to the normal take-profit (${normal()}).`);
+    }
+    const who = esc(t.walletName(address));
+    try {
+      const r = t.setWalletExit(address, nums.length ? { at: nums[0], share: nums[1], trail: nums[2] } : null);
+      await this.reply(r ? `✅ <b>${who}</b>: ${exitText(r)}. The stop-loss still works, and other traders keep the normal take-profit (${normal()}).` : `✅ <b>${who}</b> uses the normal take-profit again (${normal()}).`);
+    } catch (e) {
+      await this.reply(`❌ ${esc(e.message)}`);
+    }
+  }
+
+  /**
    * v4.9.5  /firstentry NAME [on|off]: the first-entry rule for one wallet. On: only its first buy of each
    * coin is copied, that coin is never bought again, and after N wins (/set wincap 1 or 2) it is paused
    * until /resume NAME.
@@ -903,6 +932,11 @@ export class Commands {
         return args.length >= 2 ? `wallet-size:${wallet(args.slice(0, -1).join(' '))}` : null;
       case 'chase':
         return args.length >= 2 ? `wallet-chase:${wallet(args.slice(0, -1).join(' '))}` : null;
+      case 'takeprofit': {
+        const name = [...args];
+        while (name.length > 1 && (/^normal$/i.test(name.at(-1)) || /^\+?\d+(\.\d+)?%?$/.test(name.at(-1))) && !this.trader.findWallet(name.join(' '))) name.pop();
+        return name.length ? `wallet-takeprofit:${wallet(name.join(' '))}` : null;
+      }
       case 'pools':
       case 'mcap':
         return args.length >= 2 ? `wallet-${cmd}:${wallet(args.slice(0, -1).join(' '))}` : null;

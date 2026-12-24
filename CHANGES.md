@@ -1,5 +1,18 @@
 # Alex Bot v4.9.9: changes since v4.7.0
 
+## v4.16.0 (24 Dec 2026): Own take-profit per wallet
+
+One wallet can have its own take-profit, while every other trader keeps the normal one:
+
+- `/takeprofit NAME 60` sells its coins at +60%.
+- `/takeprofit NAME 60 70 30` sells 70% at +60%. The rest is sold when the trader sells, or once it falls 30% from its peak.
+- `/takeprofit NAME normal` goes back to the normal take-profit, ladder and trailing stop.
+- It also counts for that wallet's coins already open. The stop-loss, live stop-loss, crash exit, time stop and copied sells stay as they are.
+- `/wallets` and the Wallets panel show it. Adding the wallet again keeps it. It is saved with the wallet, not in .env.
+- Off until you set it: no wallet has one after the update.
+
+- Tests: `test/v4160-wallet-take-profit.test.js` (WT1–WT6).
+
 ## v4.15.0 (24 Dec 2026): Coin rules per wallet
 
 One wallet can have its own coin rules, while every other trader keeps the normal ones:
